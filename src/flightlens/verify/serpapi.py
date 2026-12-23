@@ -1,0 +1,113 @@
+"""Minimal SerpApi Google Flights client (search, return legs, booking options).
+
+Every call spends one search from the monthly quota, so the client counts calls and enforces
+an optional budget. Errors never include the request URL (it carries the API key).
+"""
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable
+from typing import Protocol
+
+import httpx
+
+from flightlens.models import CarryOn
+
+URL = "https://serpapi.com/search.json"
+
+
+class SerpApiError(Exception):
+    pass
+
+
+class BudgetExceeded(SerpApiError):
+    pass
+
+
+def carry_on_from_baggage(items: list[str]) -> CarryOn:
+    """Google Flights' per-fare baggage strings, e.g. '1 free carry-on', 'Carry-on bag: 35'."""
+    text = " ".join(items).lower()
+    if "free carry-on" in text:
+        return CarryOn.INCLUDED
+    if "carry-on" in text:
+        return CarryOn.EXCLUDED
+    return CarryOn.UNKNOWN
+
+
+def flight_code(serp_flight_number: str) -> str:
+    return re.sub(r"\s+", "", serp_flight_number)
+
+
+class ResponseCache(Protocol):
+    def get(self, key: str) -> dict | None: ...
+    def put(self, key: str, data: dict) -> None: ...
+
+
+def cache_key(params: dict) -> str:
+    return json.dumps({k: v for k, v in sorted(params.items()) if k not in ("api_key", "no_cache")})
+
+
+class SerpApiClient:
+    """`calls` counts paid HTTP requests only; cache hits are free.
+
+    cache:   optional response cache (FlightLens keeps one in SQLite) so the same query isn't paid twice.
+    on_call: optional callback(params) invoked for every paid request (the monthly ledger).
+    """
+
+    def __init__(self, api_key: str, http: httpx.Client | None = None, max_calls: int | None = None,
+                 cache: ResponseCache | None = None, on_call: Callable[[dict], None] | None = None):
+        if not api_key:
+            raise SerpApiError("SERPAPI_API_KEY is not set")
+        self._key = api_key
+        self._http = http or httpx.Client(timeout=60)
+        self.max_calls = max_calls
+        self.calls = 0
+        self.cache_hits = 0
+        self._cache = cache
+        self._on_call = on_call
+
+    def flights(self, **params) -> dict:
+        """One google_flights request. Returns {} when Google has no results for the query."""
+        key = cache_key(params)
+        if self._cache is not None and "no_cache" not in params and (hit := self._cache.get(key)) is not None:
+            self.cache_hits += 1
+            return hit
+        data = self._request(params)
+        if self._cache is not None:
+            self._cache.put(key, data)  # the cache ignores empty results
+        return data
+
+    def _request(self, params: dict) -> dict:
+        if self.max_calls is not None and self.calls >= self.max_calls:
+            raise BudgetExceeded(f"SerpApi call budget of {self.max_calls} reached")
+        self.calls += 1
+        if self._on_call:
+            self._on_call(params)
+        query = {"engine": "google_flights", "hl": "en", "gl": "us", "currency": "USD", **params, "api_key": self._key}
+        try:
+            r = self._http.get(URL, params=query)
+        except httpx.HTTPError as e:
+            raise SerpApiError(f"network error: {type(e).__name__}") from None
+        if r.status_code != 200:
+            raise SerpApiError(f"HTTP {r.status_code}: {_safe_error(r)}")
+        data = r.json()
+        if err := data.get("error"):
+            if "hasn't returned any results" in err:
+                return {}
+            raise SerpApiError(err)
+        return data
+
+    def account(self) -> dict:
+        """Plan and remaining searches (free; does not count against the quota)."""
+        r = self._http.get("https://serpapi.com/account.json", params={"api_key": self._key})
+        if r.status_code != 200:
+            raise SerpApiError(f"HTTP {r.status_code}")
+        return r.json()
+
+
+def _safe_error(r: httpx.Response) -> str:
+    try:
+        return str(r.json().get("error", ""))[:200]
+    except ValueError:
+        return r.text[:200]

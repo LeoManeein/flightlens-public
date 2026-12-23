@@ -1,0 +1,93 @@
+{
+  "best_flights": [
+    {
+      "flights": [
+        {
+          "flight_number": "AS 500",
+          "airline": "Alaska",
+          "departure_airport": {
+            "name": "Boston Logan International Airport",
+            "id": "BOS",
+            "time": "2038-01-08 07:00"
+          },
+          "arrival_airport": {
+            "name": "Salt Lake City International Airport",
+            "id": "SLC",
+            "time": "2038-01-08 09:41"
+          }
+        },
+        {
+          "flight_number": "AS 600",
+          "airline": "Alaska",
+          "departure_airport": {
+            "name": "Salt Lake City International Airport",
+            "id": "SLC",
+            "time": "2038-01-08 11:29"
+          },
+          "arrival_airport": {
+            "name": "Denver International Airport",
+            "id": "DEN",
+            "time": "2038-01-08 13:35"
+          }
+        }
+      ],
+      "price": 270,
+      "type": "One way",
+      "booking_token": "example-booking-token-1"
+    }
+  ],
+  "other_flights": [
+    {
+      "flights": [
+        {
+          "flight_number": "AS 510",
+          "airline": "Alaska",
+          "departure_airport": {
+            "name": "Boston Logan International Airport",
+            "id": "BOS",
+            "time": "2038-01-08 15:00"
+          },
+          "arrival_airport": {
+            "name": "Denver International Airport",
+            "id": "DEN",
+            "time": "2038-01-08 19:00"
+          }
+        }
+      ],
+      "price": 310,
+      "type": "One way",
+      "booking_token": "example-booking-token-2"
+    },
+    {
+      "flights": [
+        {
+          "flight_number": "WS 100",
+          "airline": "WestJet",
+          "departure_airport": {
+            "id": "BOS",
+            "time": "2038-01-08 08:15"
+          },
+          "arrival_airport": {
+            "id": "ORD",
+            "time": "2038-01-08 12:05"
+          }
+        },
+        {
+          "flight_number": "WS 200",
+          "airline": "WestJet",
+          "departure_airport": {
+            "id": "ORD",
+            "time": "2038-01-08 14:15"
+          },
+          "arrival_airport": {
+            "id": "DEN",
+            "time": "2038-01-08 15:00"
+          }
+        }
+      ],
+      "price": 210,
+      "type": "One way",
+      "booking_token": "example-booking-token-3"
+    }
+  ]
+}

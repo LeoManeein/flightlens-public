@@ -1,0 +1,27 @@
+# Local: `docker compose up -d --build`, then http://127.0.0.1:8000.
+# The port binds to localhost only. On a server, drop `ports` and add a cloudflared service behind
+# Cloudflare Access and set FLIGHTLENS_REQUIRE_ACCESS=1. The API can spend SerpApi quota and edit trips.
+x-logging: &default-logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+services:
+  flightlens:
+    build: .
+    image: flightlens:${DEPLOYED_GIT_SHA:-dev}
+    container_name: flightlens
+    logging: *default-logging
+    env_file: .env          # SERPAPI_API_KEY (see .env.example)
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - flightlens-data:/app/data
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    restart: unless-stopped
+
+volumes:
+  flightlens-data:

@@ -1,0 +1,22 @@
+# Does the LOWEST fare a carrier sells (the one Google Flights usually shows — often basic
+# economy) include a standard full-size carry-on?   included | excluded | unknown
+#
+# No search provider reports this reliably, so FlightLens relies on this table.
+# Unlisted carriers are treated as `unknown` (allowed, but flagged "?").
+# `excluded` carriers are REJECTED when a trip sets carry_on_required — a higher fare on that
+# airline may still include a bag, so loosen this if you'd consider buying up.
+#
+# These entries are best-effort as of late 2026 and NOT verified against airline sites.
+# Check the airline's baggage page and set `verified` when you do; policies change and can
+# differ by route (e.g. domestic vs. transborder vs. long-haul).
+
+carriers:
+  DL: {lowest_fare: included, note: "Delta Basic Economy includes a carry-on", verified: false}
+  AA: {lowest_fare: included, note: "American Basic Economy includes a carry-on", verified: false}
+  AS: {lowest_fare: included, note: "Alaska Saver includes a carry-on", verified: false}
+  UA: {lowest_fare: excluded, note: "United Basic Economy: no full-size carry-on on most North American routes", verified: false}
+  WS: {lowest_fare: excluded, note: "WestJet UltraBasic: no full-size carry-on", verified: false}
+  AC: {lowest_fare: excluded, note: "Air Canada Basic (North America): no full-size carry-on", verified: false}
+  NK: {lowest_fare: excluded, note: "Spirit: carry-on is an add-on fee", verified: false}
+  F9: {lowest_fare: excluded, note: "Frontier: carry-on is an add-on fee", verified: false}
+  B6: {lowest_fare: unknown, note: "JetBlue Blue Basic carry-on rules have changed over time — verify", verified: false}

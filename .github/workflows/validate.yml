@@ -1,0 +1,49 @@
+name: Validate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  python:
+    name: Lint and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Guardrail - no secrets, databases or build output committed
+        run: |
+          if git ls-files | grep -E '(^|/)\.env$|\.(db|sqlite)$|^data/|^web/out/|node_modules/'; then exit 1; fi
+      - uses: astral-sh/setup-uv@v7
+      - name: Lint
+        run: uvx ruff check src tests
+      - name: Tests
+        run: uv run --frozen pytest -q
+
+  web:
+    name: Dashboard build
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: web } }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v5
+        with: { node-version: "24", cache: npm, cache-dependency-path: web/package-lock.json }
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+
+  all-green:
+    name: all-green
+    if: always()
+    needs: [python, web]
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          if [ "${{ needs.python.result }}" != success ] || [ "${{ needs.web.result }}" != success ]; then exit 1; fi

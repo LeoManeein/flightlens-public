@@ -1,0 +1,137 @@
+"""Run a configured trip: one-way discovery + round-trip searches, combine, evaluate, rank."""
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from datetime import date, datetime
+from enum import StrEnum
+
+from pydantic import BaseModel, Field
+
+from flightlens.carry_on import CarryOnRules
+from flightlens.combine import combine_one_ways
+from flightlens.config import TripConfig
+from flightlens.dates import expand_date_pairs
+from flightlens.filters import Evaluation, evaluate_itinerary, evaluate_offer
+from flightlens.models import SearchOutcome, SearchStatus, Ticketing
+from flightlens.providers.base import CashProvider
+from flightlens.workdays import WorkCalendar
+
+# How long to wait before re-running failed searches. Google's throttling of a burst usually clears within a minute.
+RETRY_AFTER_S = 60.0
+
+
+class PairStatus(StrEnum):
+    OK = "ok"                      # matches found, every search succeeded
+    PARTIAL = "partial"            # matches found, but at least one search failed
+    NO_MATCH = "no_match"          # flights found, none meet the hard constraints
+    NO_RESULTS = "no_results"      # every search succeeded and returned nothing
+    SOURCE_ERROR = "source_error"  # nothing usable AND a search failed — unknown, not "no flights"
+
+
+class PairResult(BaseModel):
+    dates: tuple[date, date]
+    status: PairStatus
+    passing: list[Evaluation] = Field(default_factory=list)
+    rejected: list[Evaluation] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+    @property
+    def best(self) -> Evaluation | None:
+        return self.passing[0] if self.passing else None
+
+    def best_by(self, ticketing: Ticketing) -> Evaluation | None:
+        return next((e for e in self.passing if e.offer.ticketing == ticketing), None)
+
+
+class TripSearchResult(BaseModel):
+    trip: TripConfig
+    started_at: datetime
+    finished_at: datetime
+    outcomes: list[SearchOutcome]
+    pairs: list[PairResult]
+    outbound_only: list[tuple[date, SearchOutcome]] = Field(default_factory=list)
+    inbound_only: list[tuple[date, SearchOutcome]] = Field(default_factory=list)
+
+
+def _rank_key(e: Evaluation):
+    """Best value first (price traded off against PTO and time there), then cheaper, then shorter."""
+    return (e.rank_cost, e.offer.price, sum(i.duration_min for i in e.offer.itineraries))
+
+
+def _dedupe(evals: list[Evaluation]) -> list[Evaluation]:
+    best: dict[tuple, Evaluation] = {}
+    for e in evals:
+        k = (e.offer.key, e.offer.ticketing)
+        if k not in best or e.offer.price < best[k].offer.price:  # same flights + ticketing: keep the cheaper quote
+            best[k] = e
+    return sorted(best.values(), key=_rank_key)
+
+
+def run_trip_search(trip: TripConfig, provider: CashProvider, rules: CarryOnRules, *,
+                    include_round_trip: bool = True, top_n: int = 5, today: date | None = None,
+                    progress=None, cal: WorkCalendar | None = None, retry_after: float | None = None,
+                    sleep: Callable[[float], None] = time.sleep) -> TripSearchResult:
+    """Search every date pair. With `retry_after`, searches that failed are re-run once after that many seconds."""
+    started = datetime.now()
+    cal = cal or WorkCalendar()
+    pairs = expand_date_pairs(trip.dates, today=today, cal=cal)
+    legs, prefs = [trip.outbound, trip.return_], trip.prefs
+    tick = progress or (lambda msg: None)
+
+    # Every search as (key, label, call), so a failed one can be re-run in the retry pass.
+    jobs: list[tuple[tuple, str, Callable[[], SearchOutcome]]] = []
+    extra_dates = {d for d in trip.outbound_dates if d >= (today or date.today())}
+    inbound_dates = {d for d in trip.inbound_dates if d >= (today or date.today())}
+    for d in sorted({p[0] for p in pairs} | extra_dates):
+        jobs.append((("out", d), f"one-way {trip.origin}→{trip.destination} {d}",
+                     lambda d=d: provider.search_one_way(trip.origin, trip.destination, d, max_stops=prefs.max_stops)))
+    for d in sorted({p[1] for p in pairs} | inbound_dates):
+        jobs.append((("ret", d), f"one-way {trip.destination}→{trip.origin} {d}",
+                     lambda d=d: provider.search_one_way(trip.destination, trip.origin, d, max_stops=prefs.max_stops)))
+    if include_round_trip:
+        for p in pairs:
+            jobs.append((("rt", p), f"round trip {p[0]} – {p[1]}",
+                         lambda p=p: provider.search_round_trip(trip.origin, trip.destination, p[0], p[1],
+                                                                max_stops=prefs.max_stops, out_leg=trip.outbound,
+                                                                ret_leg=trip.return_, top_n=top_n)))
+    done: dict[tuple, SearchOutcome] = {}
+    for key, label, call in jobs:
+        tick(label)
+        done[key] = call()
+    # Google throttles bursts; a failure often clears after a pause. One retry pass, then it stays unknown.
+    failed = [j for j in jobs if done[j[0]].status == SearchStatus.SOURCE_ERROR]
+    if failed and retry_after:
+        tick(f"{len(failed)} searches failed; retrying in {retry_after:.0f}s")
+        sleep(retry_after)
+        for key, label, call in failed:
+            tick(f"retry {label}")
+            done[key] = call()
+    outs = {k[1]: o for k, o in done.items() if k[0] == "out"}
+    rets = {k[1]: o for k, o in done.items() if k[0] == "ret"}
+    rts = {k[1]: o for k, o in done.items() if k[0] == "rt"}
+
+    results = []
+    for p in pairs:
+        relevant = [outs[p[0]], rets[p[1]]] + ([rts[p]] if p in rts else [])
+        errors = [f"{o.kind} {o.query}: {o.error}" for o in relevant if o.status == SearchStatus.SOURCE_ERROR]
+        o_ok, r_ok = outs[p[0]].offers, rets[p[1]].offers
+        good_o = [o for o in o_ok if not evaluate_itinerary(o.itineraries[0], legs[0], prefs)]
+        good_r = [r for r in r_ok if not evaluate_itinerary(r.itineraries[0], legs[1], prefs)]
+        candidates = rts[p].offers if p in rts else []
+        candidates = candidates + combine_one_ways(good_o, good_r, limit=15) + combine_one_ways(o_ok, r_ok, limit=10)
+        evals = _dedupe([evaluate_offer(c, legs, prefs, rules, cal) for c in candidates])
+        passing = [e for e in evals if e.passes]
+        rejected = [e for e in evals if not e.passes]
+        if passing:
+            status = PairStatus.PARTIAL if errors else PairStatus.OK
+        elif errors:
+            status = PairStatus.SOURCE_ERROR
+        else:
+            status = PairStatus.NO_MATCH if candidates else PairStatus.NO_RESULTS
+        results.append(PairResult(dates=p, status=status, passing=passing, rejected=rejected, errors=errors))
+
+    outcomes = list(outs.values()) + list(rets.values()) + list(rts.values())
+    return TripSearchResult(trip=trip, started_at=started, finished_at=datetime.now(), outcomes=outcomes, pairs=results,
+                            outbound_only=[(d, outs[d]) for d in sorted(extra_dates)],
+                            inbound_only=[(d, rets[d]) for d in sorted(inbound_dates)])

@@ -1,0 +1,287 @@
+"""SQLite: trips, search history (including failures), seller checks, SerpApi cache + ledger, job runs, settings."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from flightlens.config import TripConfig, load_trips
+from flightlens.models import CashOffer
+from flightlens.search import TripSearchResult
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, trip TEXT, started_at TEXT, finished_at TEXT);
+CREATE TABLE IF NOT EXISTS searches (
+  id INTEGER PRIMARY KEY, run_id INTEGER REFERENCES runs(id), provider TEXT, kind TEXT, query TEXT,
+  status TEXT, error TEXT, observed_at TEXT, n_offers INTEGER);
+CREATE TABLE IF NOT EXISTS pair_results (
+  run_id INTEGER REFERENCES runs(id), trip TEXT, depart TEXT, ret TEXT, status TEXT,
+  best_price REAL, best_ticketing TEXT, best_carriers TEXT, best_summary TEXT, errors TEXT);
+CREATE TABLE IF NOT EXISTS offers (
+  run_id INTEGER REFERENCES runs(id), depart TEXT, ret TEXT, price REAL, ticketing TEXT, passes INTEGER,
+  carry_on TEXT, reasons TEXT, offer TEXT);
+CREATE TABLE IF NOT EXISTS outbound_results (
+  run_id INTEGER, depart TEXT, status TEXT, error TEXT, offers TEXT);
+CREATE TABLE IF NOT EXISTS inbound_results (
+  run_id INTEGER, depart TEXT, status TEXT, error TEXT, offers TEXT);
+CREATE TABLE IF NOT EXISTS oneway_verifications (
+  id INTEGER PRIMARY KEY, trip TEXT, run_id INTEGER, checked_at TEXT, status TEXT, search_price REAL,
+  verified_price REAL, sellers TEXT, fares TEXT, carry_on TEXT, calls INTEGER, error TEXT, offer_key TEXT, detail TEXT);
+CREATE TABLE IF NOT EXISTS verifications (
+  id INTEGER PRIMARY KEY, trip TEXT, run_id INTEGER, checked_at TEXT, status TEXT, search_price REAL,
+  verified_price REAL, sellers TEXT, fares TEXT, carry_on TEXT, calls INTEGER, error TEXT, offer_key TEXT, detail TEXT);
+CREATE TABLE IF NOT EXISTS trips (name TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS serp_cache (key TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS serp_calls (id INTEGER PRIMARY KEY, at TEXT NOT NULL, month TEXT NOT NULL, purpose TEXT, query TEXT);
+CREATE INDEX IF NOT EXISTS serp_calls_month ON serp_calls (month);
+CREATE TABLE IF NOT EXISTS job_runs (
+  id INTEGER PRIMARY KEY, job TEXT NOT NULL, trip TEXT, trigger TEXT NOT NULL, started_at TEXT NOT NULL,
+  finished_at TEXT, status TEXT NOT NULL, detail TEXT, serp_calls INTEGER DEFAULT 0, run_id INTEGER);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS alerts (
+  key TEXT PRIMARY KEY, kind TEXT NOT NULL, trip TEXT, price REAL, title TEXT, sent_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS quotes (
+  id INTEGER PRIMARY KEY, trip TEXT, depart TEXT, ret TEXT, price REAL, seller TEXT, note TEXT,
+  freshness TEXT, created_at TEXT, flights TEXT);
+"""
+
+
+class Store:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        # One Store per thread/request; autocommit-style `with self.db` blocks for writes.
+        self.db = sqlite3.connect(path, check_same_thread=False, timeout=30)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(quotes)")}
+        if "flights" not in cols:
+            with self.db:
+                self.db.execute("ALTER TABLE quotes ADD COLUMN flights TEXT")
+
+    def save_run(self, res: TripSearchResult) -> int:
+        with self.db:
+            run_id = self.db.execute("INSERT INTO runs (trip, started_at, finished_at) VALUES (?,?,?)",
+                                     (res.trip.name, res.started_at.isoformat(), res.finished_at.isoformat())).lastrowid
+            self.db.executemany(
+                "INSERT INTO searches (run_id, provider, kind, query, status, error, observed_at, n_offers) VALUES (?,?,?,?,?,?,?,?)",
+                [(run_id, o.provider, o.kind, json.dumps(o.query), o.status, o.error, o.observed_at.isoformat(), len(o.offers))
+                 for o in res.outcomes])
+            for day, outcome in res.outbound_only:
+                self.db.execute("INSERT INTO outbound_results VALUES (?,?,?,?,?)",
+                                (run_id, day.isoformat(), outcome.status, outcome.error,
+                                 json.dumps([o.model_dump(mode="json") for o in outcome.offers])))
+            for day, outcome in res.inbound_only:
+                self.db.execute("INSERT INTO inbound_results VALUES (?,?,?,?,?)",
+                                (run_id, day.isoformat(), outcome.status, outcome.error,
+                                 json.dumps([o.model_dump(mode="json") for o in outcome.offers])))
+            for p in res.pairs:
+                b = p.best
+                self.db.execute(
+                    "INSERT INTO pair_results VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (run_id, res.trip.name, p.dates[0].isoformat(), p.dates[1].isoformat(), p.status,
+                     b.offer.price if b else None, b.offer.ticketing if b else None,
+                     ",".join(b.offer.carriers) if b else None,
+                     " / ".join(i.summary() for i in b.offer.itineraries) if b else None, json.dumps(p.errors)))
+                self.db.executemany(
+                    "INSERT INTO offers VALUES (?,?,?,?,?,?,?,?,?)",
+                    [(run_id, p.dates[0].isoformat(), p.dates[1].isoformat(), e.offer.price, e.offer.ticketing,
+                      int(e.passes), e.carry_on, json.dumps(e.reasons), e.offer.model_dump_json())
+                     for e in p.passing + p.rejected])
+        return run_id
+
+    def best_price_history(self, trip: str) -> list[dict]:
+        rows = self.db.execute(
+            """SELECT pr.depart, pr.ret, r.started_at AS run_at, pr.status, pr.best_price, pr.best_carriers
+               FROM pair_results pr JOIN runs r ON r.id = pr.run_id WHERE pr.trip = ?
+               ORDER BY pr.depart, pr.ret, r.started_at""", (trip,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_quote(self, trip: str, depart: date, ret: date, price: float, seller: str, note: str | None = None,
+                  flights: str | None = None) -> None:
+        with self.db:
+            self.db.execute("INSERT INTO quotes (trip, depart, ret, price, seller, note, freshness, created_at, flights) "
+                            "VALUES (?,?,?,?,?,?,?,?,?)",
+                            (trip, depart.isoformat(), ret.isoformat(), price, seller, note, "user_reported",
+                             datetime.now().isoformat(timespec="seconds"), flights))
+
+    def delete_quote(self, quote_id: int) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM quotes WHERE id = ?", (quote_id,))
+
+    def quotes(self, trip: str) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT * FROM quotes WHERE trip = ? ORDER BY depart, created_at", (trip,))]
+
+    def latest_run(self, trip: str) -> tuple[int, str, list[CashOffer]] | None:
+        """(run_id, started_at, unique offers) of the most recent saved search for a trip."""
+        row = self.db.execute("SELECT id, started_at FROM runs WHERE trip = ? ORDER BY id DESC LIMIT 1", (trip,)).fetchone()
+        if not row:
+            return None
+        seen, offers = set(), []
+        for (blob,) in self.db.execute("SELECT offer FROM offers WHERE run_id = ? ORDER BY price", (row["id"],)):
+            o = CashOffer.model_validate_json(blob)
+            if (o.key, o.ticketing) not in seen:
+                seen.add((o.key, o.ticketing))
+                offers.append(o)
+        return row["id"], row["started_at"], offers
+
+    def save_verification(self, trip: str, run_id: int | None, v, *, oneway: bool = False) -> None:
+        table = "oneway_verifications" if oneway else "verifications"
+        with self.db:
+            self.db.execute(
+                f"""INSERT INTO {table} (trip, run_id, checked_at, status, search_price, verified_price, sellers, fares,
+                    carry_on, calls, error, offer_key, detail) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (trip, run_id, v.checked_at.isoformat(timespec="seconds"), v.status, v.offer.price, v.price,
+                 v.verified_offer.seller_name if v.verified_offer else None, v.fares, v.carry_on, v.calls, v.error,
+                 v.offer.key, v.model_dump_json()))
+
+    def verifications(self, trip: str) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            "SELECT checked_at, status, search_price, verified_price, sellers, fares, carry_on, offer_key FROM verifications "
+            "WHERE trip = ? ORDER BY checked_at", (trip,))]
+
+    # ---- trips -------------------------------------------------------------------------------
+    def trips(self, seed: Path | None = None) -> dict[str, TripConfig]:
+        """All trips. On a fresh database, trips are imported once from `seed` (config/trips.yaml) if that file exists."""
+        if seed and seed.exists() and not self.db.execute("SELECT 1 FROM trips LIMIT 1").fetchone():
+            for t in load_trips(seed).values():
+                self.save_trip(t)
+        rows = self.db.execute("SELECT body FROM trips ORDER BY name").fetchall()
+        return {t.name: t for t in (TripConfig.model_validate_json(r[0]) for r in rows)}
+
+    def save_trip(self, trip: TripConfig) -> None:
+        with self.db:
+            self.db.execute("INSERT INTO trips (name, body, updated_at) VALUES (?,?,?) ON CONFLICT(name) DO UPDATE "
+                            "SET body = excluded.body, updated_at = excluded.updated_at",
+                            (trip.name, json.dumps(trip.to_json()), datetime.now().isoformat(timespec="seconds")))
+
+    def rename_trip(self, old: str, new: str) -> None:
+        """Rename a trip and carry its history (runs, checks, jobs, quotes) over to the new name."""
+        if old == new:
+            return
+        if self.db.execute("SELECT 1 FROM trips WHERE name = ?", (new,)).fetchone():
+            raise ValueError(f"a trip named {new!r} already exists")
+        row = self.db.execute("SELECT body FROM trips WHERE name = ?", (old,)).fetchone()
+        if not row:
+            raise KeyError(old)
+        body = json.loads(row[0]) | {"name": new}
+        with self.db:
+            self.db.execute("UPDATE trips SET name = ?, body = ?, updated_at = ? WHERE name = ?",
+                            (new, json.dumps(body), datetime.now().isoformat(timespec="seconds"), old))
+            for table in ("runs", "pair_results", "verifications", "oneway_verifications", "job_runs", "quotes"):
+                self.db.execute(f"UPDATE {table} SET trip = ? WHERE trip = ?", (new, old))  # noqa: S608 — fixed table names
+
+    def delete_trip(self, name: str) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM trips WHERE name = ?", (name,))
+
+    # ---- SerpApi cache + ledger --------------------------------------------------------------
+    def serp_cache(self, ttl: timedelta) -> _SerpCache:
+        return _SerpCache(self, ttl)
+
+    def serp_ledger(self, purpose: str):
+        return lambda params: self.record_serp_call(purpose, params, datetime.now())
+
+    def record_serp_call(self, purpose: str, params: dict, at: datetime) -> None:
+        safe = {k: v for k, v in params.items() if k != "api_key" and not k.endswith("_token")}
+        with self.db:
+            self.db.execute("INSERT INTO serp_calls (at, month, purpose, query) VALUES (?,?,?,?)",
+                            (at.isoformat(timespec="seconds"), at.strftime("%Y-%m"), purpose, json.dumps(safe)))
+
+    def serp_usage(self, month: str) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM serp_calls WHERE month = ?", (month,)).fetchone()[0]
+
+    def serp_daily_usage(self, month: str) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            "SELECT substr(at, 1, 10) AS day, COUNT(*) AS calls FROM serp_calls WHERE month = ? GROUP BY day ORDER BY day",
+            (month,))]
+
+    # ---- job runs ----------------------------------------------------------------------------
+    def start_job(self, job: str, trip: str | None, trigger: str) -> int:
+        with self.db:
+            return self.db.execute(
+                "INSERT INTO job_runs (job, trip, trigger, started_at, status) VALUES (?,?,?,?, 'running')",
+                (job, trip, trigger, datetime.now().isoformat(timespec="seconds"))).lastrowid
+
+    def finish_job(self, job_id: int, status: str, detail: str, serp_calls: int = 0, run_id: int | None = None) -> None:
+        with self.db:
+            self.db.execute("UPDATE job_runs SET finished_at = ?, status = ?, detail = ?, serp_calls = ?, run_id = ? "
+                            "WHERE id = ?", (datetime.now().isoformat(timespec="seconds"), status, detail[:4000],
+                                             serp_calls, run_id, job_id))
+
+    def job_runs(self, limit: int = 50, trip: str | None = None) -> list[dict]:
+        q, args = "SELECT * FROM job_runs", []
+        if trip:
+            q, args = q + " WHERE trip = ?", [trip]
+        return [dict(r) for r in self.db.execute(q + " ORDER BY id DESC LIMIT ?", (*args, limit))]
+
+    def job_run(self, job_id: int) -> dict | None:
+        r = self.db.execute("SELECT * FROM job_runs WHERE id = ?", (job_id,)).fetchone()
+        return dict(r) if r else None
+
+    def mark_interrupted_jobs(self) -> None:
+        """Jobs left 'running' by a previous process (crash, Mac shutdown) are closed out."""
+        with self.db:
+            self.db.execute("UPDATE job_runs SET status = 'failed', detail = 'interrupted (process stopped)', "
+                            "finished_at = started_at WHERE status = 'running'")
+
+    # ---- alerts ------------------------------------------------------------------------------
+    def alert_state(self, key: str) -> float | None:
+        """Price at the last alert for this key (0.0 for price-less alerts), or None if never sent."""
+        r = self.db.execute("SELECT price FROM alerts WHERE key = ?", (key,)).fetchone()
+        return None if r is None else (r[0] if r[0] is not None else 0.0)
+
+    def record_alert(self, key: str, kind: str, trip: str, price: float | None, title: str, at: datetime) -> None:
+        with self.db:
+            self.db.execute("INSERT INTO alerts (key, kind, trip, price, title, sent_at) VALUES (?,?,?,?,?,?) "
+                            "ON CONFLICT(key) DO UPDATE SET price = excluded.price, title = excluded.title, sent_at = excluded.sent_at",
+                            (key, kind, trip, price, title, at.isoformat(timespec="seconds")))
+
+    def recent_alerts(self, limit: int = 30) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT * FROM alerts ORDER BY sent_at DESC LIMIT ?", (limit,))]
+
+    def last_checks(self, trip: str, *, oneway: bool = False) -> dict:
+        """Latest seller check per option (offer key + ticketing) for a trip."""
+        from flightlens.recheck import LastCheck
+        out = {}
+        table = "oneway_verifications" if oneway else "verifications"
+        for r in self.db.execute("SELECT offer_key, detail, checked_at, search_price, status, verified_price "
+                                 f"FROM {table} WHERE trip = ? ORDER BY id", (trip,)):
+            ticketing = json.loads(r["detail"])["offer"]["ticketing"]
+            out[(r["offer_key"], ticketing)] = LastCheck(checked_at=datetime.fromisoformat(r["checked_at"]), search_price=r["search_price"],
+                                                         status=r["status"], verified_price=r["verified_price"])
+        return out
+
+    # ---- settings ----------------------------------------------------------------------------
+    def get_setting(self, key: str, default=None):
+        r = self.db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return json.loads(r[0]) if r else default
+
+    def put_setting(self, key: str, value) -> None:
+        with self.db:
+            self.db.execute("INSERT INTO settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (key, json.dumps(value)))
+
+
+class _SerpCache:
+    def __init__(self, store: Store, ttl: timedelta):
+        self.store, self.ttl = store, ttl
+
+    def get(self, key: str) -> dict | None:
+        r = self.store.db.execute("SELECT fetched_at, body FROM serp_cache WHERE key = ?", (key,)).fetchone()
+        if not r or datetime.fromisoformat(r[0]) < datetime.now() - self.ttl:
+            return None
+        return json.loads(r[1])
+
+    def put(self, key: str, data: dict) -> None:
+        if not data or not any(data.get(k) for k in ("best_flights", "other_flights", "booking_options")):
+            return  # never cache empty answers: they are usually transient
+        with self.store.db:
+            self.store.db.execute("INSERT INTO serp_cache (key, fetched_at, body) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE "
+                                  "SET fetched_at = excluded.fetched_at, body = excluded.body",
+                                  (key, datetime.now().isoformat(timespec="seconds"), json.dumps(data)))

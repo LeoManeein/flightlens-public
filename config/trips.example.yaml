@@ -1,0 +1,44 @@
+# Example trips. Your real trips live in the database (data/flightlens.db) and are edited in the
+# dashboard. To try these: `uv run flightlens import config/trips.example.yaml`.
+# To seed a fresh install from your own file, put it at config/trips.yaml (git-ignored).
+#
+# Time windows are LOCAL airport time, inclusive: ["HH:MM", "HH:MM"]; null = open end.
+
+trips:
+  example-long-weekend:
+    origin: JFK
+    destination: MIA
+    dates:
+      start: 2027-09-01          # departure dates considered
+      end: 2027-09-30
+      patterns:
+        - {depart: fri, return: sun}
+        - {depart: fri, return: mon}
+      extend_through_holidays: true
+    outbound:
+      depart_between: ["06:00", "10:00"]
+      arrive_same_day: true
+    return:
+      arrive_between: ["16:00", "23:59"]
+      arrive_same_day: true
+    prefs:
+      max_stops: 1
+      max_duration_hours: 8
+      carry_on_required: true
+      min_hours_at_destination: 48
+      pto_day_cost: 150
+      extra_day_value: 100
+    monitor:
+      enabled: false
+      times: ["07:00"]
+      verify_top: 3
+
+  example-fixed-dates:
+    origin: ORD
+    destination: LHR
+    dates:
+      pairs:
+        - [2027-10-08, 2027-10-17]
+    prefs:
+      max_stops: 1
+      max_duration_hours: 14

@@ -1,0 +1,47 @@
+# Data source notes
+
+From live testing in December 2026. The fixtures in `tests/fixtures/` follow the same response shapes with invented data.
+
+## Cash
+
+| Provider | Status | Findings |
+|---|---|---|
+| **Fli** (`flights` 0.11.1, unofficial Google Flights) | ✅ **Primary discovery** | Works with no key, about 1 s per search (FlightLens spaces searches 2–4 s apart; see below). Returns flight numbers, operating carrier, local times, duration, stops, aircraft and the total price. Round trips return (outbound, return) pairs; the return row carries the round-trip total. Server-side **time windows work** (whole hours). |
+| Fli: `bags` / `exclude_basic_economy` filters | ❌ Ignored | Google's search transport drops them with a warning. Carry-on comes from `config/carry_on.yaml`. |
+| Fli: `get_booking_options` (seller / OTA vs airline) | ❌ Blocked | Google now requires a browser-signed header (fli#223). Fli prices therefore have seller = UNKNOWN. |
+| **SerpApi** Google Flights + Booking Options | ✅ **Seller check** (2026-12-05) | Booking options list every seller with `airline: true` for airline-direct, the fare name (Saver/Main/Econo…) and **that fare's baggage** ("1 free carry-on"). This settles seller *and* carry-on for each fare. Cost: 2 searches per one-way ticket, 3 per round trip, on a free plan of 250/month. |
+| Fast Flights 3.1.0 | ⏸ Skipped | Reads the same Google Flights data as Fli. It's a fallback only if Fli breaks. |
+| Prices you saw yourself | Manual | `flightlens quote … --seller "<name>"` |
+
+### Observations from the first real run
+
+- Two one-ways came in about 11% cheaper than the best round trip, so searching both was worth it.
+- The cheapest raw fares were basic fares without a carry-on, so they're rejected when `carry_on_required: true`.
+- A round-trip search only expands the `--expand` cheapest outbounds (default 5) into returns. Discovery
+  breadth comes from the one-way searches.
+
+### Google throttles bursts (seen live 2026-12-06)
+
+- A scheduled run fired 33 searches about 0.3 s apart. After roughly 17, Google started answering with
+  an `ErrorResponse` page, and 7 searches failed with `SearchParseError: … no ds:1 payload`. Fli's own retry
+  (3 tries, about 2 s in total) is too short to get past it. The same search worked again minutes later.
+- From a home IP, Google sometimes serves a "Verifying…" page first. Fli resets cookies, and the search passes
+  on a later try.
+- Fix: `FliProvider` keeps a random 2–4 s gap between requests (one pacer per process, shared by concurrent
+  jobs). `run_trip_search` re-runs failed searches once after 60 s (`RETRY_AFTER_S`). A full trip now takes
+  about 1.5–2.5 minutes instead of 40 s. A search that fails twice stays a `SOURCE_ERROR`.
+
+## SerpApi quirks (seen live 2026-12-05)
+
+- Adding `stops` + `show_hidden` made some queries return **no results** for flights that
+  exist. FlightLens sends plain queries and matches flights itself.
+- Google sometimes returns an empty result, and SerpApi **caches it for about 1 hour**. A retry
+  with `no_cache=true` usually succeeds, so FlightLens retries once. An empty result after the
+  retry is a SOURCE_ERROR, never "no flights".
+- Repeating a cached query is free, but `no_cache` retries cost a search.
+
+## What the first seller check showed
+
+- The fare shown in Google's search row didn't match either of the airline's own fares. The airline sold a cheaper one directly.
+- Two airlines had been rejected by the carry-on rules table, but the check found fares on both that included a bag and
+  together beat the best option from search alone. This is why options rejected *only* for carry-on are still checked.

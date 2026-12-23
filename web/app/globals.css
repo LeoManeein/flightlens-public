@@ -1,0 +1,14 @@
+@import "tailwindcss";
+
+/* Dark mode follows the `dark` class on <html> (set from the theme toggle, or the OS when on "system"). */
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+:root { color-scheme: light; }
+:root.dark { color-scheme: dark; }
+body { @apply bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100; }
+.num { font-variant-numeric: tabular-nums; }

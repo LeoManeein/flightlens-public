@@ -1,0 +1,96 @@
+{
+  "baggage_prices": {
+    "together": [
+      "1 free carry-on",
+      "1st checked bag: 45"
+    ]
+  },
+  "booking_options": [
+    {
+      "together": {
+        "book_with": "Alaska",
+        "marketed_as": [
+          "AS 500",
+          "AS 600"
+        ],
+        "price": 250,
+        "baggage_prices": [
+          "1 free carry-on",
+          "1st checked bag: 45"
+        ],
+        "airline": true,
+        "option_title": "Saver",
+        "extensions": [
+          "No ticket changes",
+          "No refunds"
+        ]
+      }
+    },
+    {
+      "together": {
+        "book_with": "Alaska",
+        "marketed_as": [
+          "AS 500",
+          "AS 600"
+        ],
+        "price": 340,
+        "baggage_prices": [
+          "1 free carry-on",
+          "1st checked bag: 45"
+        ],
+        "airline": true,
+        "option_title": "Main",
+        "extensions": [
+          "Free change, possible fare difference"
+        ]
+      }
+    },
+    {
+      "together": {
+        "book_with": "Alaska",
+        "marketed_as": [
+          "AS 500",
+          "AS 600"
+        ],
+        "price": 560,
+        "baggage_prices": [
+          "1 free carry-on",
+          "2 free checked bags"
+        ],
+        "airline": true,
+        "option_title": "First",
+        "extensions": [
+          "Priority boarding"
+        ]
+      }
+    },
+    {
+      "together": {
+        "book_with": "Farewell Travel",
+        "marketed_as": [
+          "AS 500",
+          "AS 600"
+        ],
+        "price": 265,
+        "baggage_prices": [
+          "1 free carry-on",
+          "1st checked bag: 45"
+        ]
+      }
+    },
+    {
+      "together": {
+        "book_with": "Example Trips",
+        "marketed_as": [
+          "AS 500",
+          "AS 600"
+        ],
+        "price": 275,
+        "baggage_prices": [
+          "1 free carry-on",
+          "1st checked bag: 45"
+        ]
+      }
+    }
+  ]
+}

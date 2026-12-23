@@ -1,0 +1,139 @@
+// Typed client for the FlightLens FastAPI backend.
+// In dev (`npm run dev`), set NEXT_PUBLIC_API=http://127.0.0.1:8000 and run `flightlens serve --dev`.
+export const API = process.env.NEXT_PUBLIC_API ?? "";
+
+export type Window = { start: string | null; end: string | null } | null;
+export type LegPrefs = { depart_between: Window; arrive_between: Window; arrive_same_day: boolean };
+export type Trip = {
+  name: string;
+  origin: string;
+  destination: string;
+  outbound_dates: string[];
+  inbound_dates: string[];
+  dates: {
+    start: string | null;
+    end: string | null;
+    patterns: { depart: string; return: string }[];
+    pairs: [string, string][];
+    exclude_dates: string[];
+    extend_through_holidays: boolean;
+  };
+  outbound: LegPrefs;
+  return: LegPrefs;
+  prefs: {
+    max_stops: number; max_duration_hours: number | null; carry_on_required: boolean; exclude_carriers: string[];
+    min_hours_at_destination: number | null; pto_day_cost: number; extra_day_value: number;
+  };
+  target_price: number | null;
+  reference_observations: { price: number; description: string; observed: string | null }[];
+  monitor: {
+    enabled: boolean; times: string[]; verify_top: number; max_calls_per_run: number;
+    recheck_after_days: number; recheck_price_move: number; alerts: boolean; alert_min_drop: number;
+  };
+  watch: Watch[];
+};
+
+export type Watch = { label: string; out_date: string; out_flights: string[]; ret_date: string | null; ret_flights: string[] };
+export type Beat = {
+  price: number; seller: string; source: "user_reported" | "airline_direct"; at: string; depart: string; ret: string;
+  flights: string | null; note: string | null;
+};
+export type WatchStatus = Watch & {
+  flights: string; in_latest_search: boolean; search_price: number | null;
+  latest_check: { verified_price: number | null; sellers: string | null; fares: string | null; checked_at: string; status: string } | null;
+  history: { at: string; price: number }[];
+};
+
+export type Job = {
+  id: number; job: string; trip: string | null; trigger: string; started_at: string; finished_at: string | null;
+  status: "running" | "ok" | "partial" | "failed" | "skipped"; detail: string | null; serp_calls: number; run_id: number | null;
+};
+
+export type TripSummary = {
+  trip: Trip; last_search: string | null; best_price: number | null; best_verified_price: number | null; last_job: Job | null;
+  price_to_beat: Beat | null;
+};
+
+export type Itinerary = {
+  origin: string; destination: string; depart: string; arrive: string; stops: number; duration_min: number;
+  flights: string[]; via: string[]; carriers: string[]; summary: string;
+};
+export type Offer = {
+  price: number; currency: string; ticketing: "single_ticket" | "separate_tickets"; provider: string; observed_at: string;
+  seller: string; seller_name: string | null; carriers: string[]; key: string; itineraries: Itinerary[];
+  carry_on?: string; reasons?: string[]; links: { label: string; url: string }[];
+  pto_days?: number | null; stay_hours?: number | null; days_there?: number | null; effective_cost?: number | null;
+  check?: OfferCheck | null;
+};
+export type OfferCheck = { status: string; price: number | null; fares: string | null; checked_at: string; outdated: boolean; carry_on?: string };
+export type Pair = {
+  depart: string; ret: string; status: string; errors: string[]; options: Offer[]; needs_fare: Offer[]; rejected: Offer[];
+  depart_holiday: string | null; ret_holiday: string | null;
+  verified: {
+    price: number; fares: string | null; checked_at: string; search_price: number; search_carry_on: string; carry_on: string; offer: Offer;
+    links: { label: string; url: string }[]; effective_cost: number | null;
+  } | null;
+  older_check: { price: number; fares: string | null; checked_at: string; why: string; flights: string; in_search: boolean; carry_on: string; offer: Offer; links: { label: string; url: string }[] } | null;
+  n_passing: number; n_needs_fare: number; n_rejected: number;
+};
+export type FareQuote = {
+  seller: string; airline_direct: boolean; price: number; fare_name: string | null; carry_on: string;
+  baggage: string[]; conditions: string[];
+};
+export type Verification = {
+  id: number; checked_at: string; status: string; search_price: number; verified_price: number | null;
+  now_search_price: number | null; outdated: boolean;
+  sellers: string | null; fares: string | null; carry_on: string; error: string | null; offer: Offer;
+  pto_days: number; stay_hours: number | null; days_there: number | null; effective_cost: number | null; rule_reasons: string[]; watched: boolean;
+  tickets: { flights: string[]; found: boolean; chosen: FareQuote | null; quotes: FareQuote[] }[];
+};
+export type Results = {
+  run: { id: number; started_at: string; finished_at: string } | null;
+  pairs: Pair[]; outbound_only: { depart: string; status: string; error: string | null; options: Offer[] }[];
+  inbound_only: { depart: string; status: string; error: string | null; options: Offer[] }[];
+  verifications: Verification[]; searches?: { kind: string; status: string; error: string | null }[];
+  reference: { price: number; description: string; observed: string | null }[]; target_price?: number | null;
+  price_to_beat: Beat | null; watched: WatchStatus[];
+};
+export type History = {
+  runs: { id: number; started_at: string; best_price: number | null; best_verified: number | null }[];
+  quotes: { id: number; depart: string; ret: string; price: number; seller: string; note: string | null; created_at: string; flights: string | null }[];
+};
+export type Budget = {
+  month: string; cap: number; reserve: number; used: number; ledger_used: number; provider_used: number | null;
+  remaining: number; runs_left: number; per_run_allowance: number; manual_available: number;
+  settings: { monthly_cap: number; reserve: number }; daily: { day: string; calls: number }[]; key_configured: boolean;
+};
+
+export class ApiError extends Error {
+  constructor(public status: number, public body: unknown) {
+    super(typeof body === "object" && body && "detail" in body ? JSON.stringify((body as { detail: unknown }).detail) : `HTTP ${status}`);
+  }
+}
+
+export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API}${path}`, {
+    ...init,
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    cache: "no-store",
+  });
+  const body = res.headers.get("content-type")?.includes("json") ? await res.json() : await res.text();
+  if (!res.ok) throw new ApiError(res.status, body);
+  return body as T;
+}
+
+export const startJob = (trip: string, kind: "search" | "verify" | "track", extra: { verify_top?: number; max_calls?: number } = {}) =>
+  api<Job>(`/api/trips/${encodeURIComponent(trip)}/jobs`, { method: "POST", body: JSON.stringify({ kind, ...extra }) });
+
+export async function waitForJob(id: number, onUpdate?: (j: Job) => void): Promise<Job> {
+  for (;;) {
+    const j = await api<Job>(`/api/jobs/${id}`);
+    onUpdate?.(j);
+    if (j.status !== "running") return j;
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+}
+
+export type WorkCalendar = { country: string; subdiv: string | null; extra_days_off: string[]; worked_holidays: string[] };
+
+export type SentAlert = { key: string; kind: string; trip: string | null; price: number | null; title: string; sent_at: string };

@@ -1,0 +1,28 @@
+[
+  {
+    "legs": [
+      {
+        "airline": "WestJet",
+        "flight_number": "100",
+        "departure_airport": "General Edward Lawrence Logan International Airport",
+        "arrival_airport": "Chicago O'Hare International Airport",
+        "departure_datetime": "2038-01-08T08:15:00",
+        "arrival_datetime": "2038-01-08T12:05:00",
+        "duration": 290
+      },
+      {
+        "airline": "WestJet",
+        "flight_number": "200",
+        "departure_airport": "Chicago O'Hare International Airport",
+        "arrival_airport": "Denver International Airport",
+        "departure_datetime": "2038-01-08T14:15:00",
+        "arrival_datetime": "2038-01-08T15:00:00",
+        "duration": 105
+      }
+    ],
+    "price": 210.0,
+    "currency": "USD",
+    "duration": 525,
+    "stops": 1
+  }
+]

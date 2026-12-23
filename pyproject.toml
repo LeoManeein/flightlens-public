@@ -1,0 +1,46 @@
+[project]
+name = "flightlens"
+version = "0.1.0"
+description = "Personal cash & award flight search and comparison"
+readme = "README.md"
+authors = [
+    { name = "LeoManeein", email = "99426255+LeoManeein@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "apscheduler>=3.11.3",
+    "fastapi>=0.165.1",
+    "flights>=0.11.1",
+    "holidays>=0.110",
+    "httpx>=0.29.0",
+    "pydantic>=2.14.4",
+    "pyjwt[crypto]>=2.15.1",
+    "python-dotenv>=1.2.4",
+    "pyyaml>=6.0.4",
+    "rich>=15.0.0",
+    "typer>=0.29.3",
+    "tzdata>=2026.6",
+    "uvicorn>=0.55.0",
+]
+
+[project.scripts]
+flightlens = "flightlens.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.11.15,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.ruff]
+line-length = 140
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]

@@ -1,0 +1,52 @@
+# FlightLens trips. Every preference here is yours to edit; re-run `flightlens search <trip>`.
+#
+# Time windows are LOCAL airport time, inclusive: ["HH:MM", "HH:MM"]; use null for an open end.
+#   depart_between  – when the first flight of that direction leaves
+#   arrive_between  – when the last flight of that direction lands
+#   arrive_same_day – reject itineraries that land the next calendar day
+# Everything under outbound/return/prefs is a HARD filter; `flightlens search --all` shows what
+# was rejected and why, so you can loosen a rule if a near-miss is worth it.
+
+trips:
+  weekend-trip:
+    origin: BOS
+    destination: DEN
+    dates:
+      start: 2038-01-01          # departure dates considered
+      end: 2038-01-31
+      patterns:
+        - {depart: fri, return: sun}
+        - {depart: fri, return: mon}
+      exclude_dates: []          # e.g. [2038-01-01] to skip New Year's Day
+    outbound:
+      depart_between: ["05:00", "09:00"]
+      arrive_between: [null, "15:00"]
+      arrive_same_day: true
+    return:
+      # "Return home 5 PM – midnight, same day" read as LANDING in BOS in that window.
+      # To mean leaving DEN in that window instead, move it to depart_between.
+      depart_between: null
+      arrive_between: ["17:00", "23:59"]
+      arrive_same_day: true
+    prefs:
+      max_stops: 1
+      max_duration_hours: 10     # per direction
+      carry_on_required: true    # uses config/carry_on.yaml
+      exclude_carriers: []       # IATA codes, e.g. [NK, F9]
+    target_price: 250            # round trip, USD
+    reference_observations:      # historical context only — never shown as current fares
+      - {price: 210, description: "Mixed-airline round trip (separate tickets)", observed: "before 2026-12"}
+      - {price: 480, description: "Alaska round trip", observed: "before 2026-12"}
+
+  fixed-dates:
+    origin: BOS
+    destination: LHR
+    dates:
+      pairs:
+        - [2038-02-06, 2038-02-15]
+    outbound: {}
+    return: {}
+    prefs:
+      max_stops: 1
+      max_duration_hours: 30
+      carry_on_required: true

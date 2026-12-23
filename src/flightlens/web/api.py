@@ -1,0 +1,503 @@
+"""FastAPI backend for the dashboard. Serves /api/* and the exported Next.js UI at /.
+
+Local-only by default (bind 127.0.0.1). Before exposing it on a domain, put it behind Cloudflare
+Access (see web/auth.py): the API can spend SerpApi quota and edit trips.
+"""
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Literal
+
+import jwt
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ValidationError
+
+from flightlens import services
+from flightlens.budget import BudgetSettings
+from flightlens.config import TripConfig
+from flightlens.filters import Evaluation, evaluate_offer
+from flightlens.links import booking_links
+from flightlens.models import CashOffer, Itinerary
+from flightlens.watch import matches_watch, price_to_beat
+from flightlens.workdays import WorkCalendar
+
+UI_DIR = Path(__file__).parents[3] / "web" / "out"
+CHECK_WINDOW = timedelta(hours=48)  # seller checks shown/counted as current
+
+
+class JobRequest(BaseModel):
+    kind: Literal["search", "verify", "track"] = "track"
+    verify_top: int | None = None
+    max_calls: int | None = None
+
+
+class RenameIn(BaseModel):
+    name: str
+
+
+class QuoteIn(BaseModel):
+    depart: str
+    ret: str
+    price: float
+    seller: str
+    note: str | None = None
+    flights: str | None = None   # e.g. "WS100 WS200 / AC300 AC400"
+
+
+def itinerary_json(it: Itinerary) -> dict:
+    return {"origin": it.origin, "destination": it.destination, "depart": it.depart.isoformat(),
+            "arrive": it.arrive.isoformat(), "stops": it.stops, "duration_min": it.duration_min,
+            "flights": [s.code for s in it.segments], "via": [s.destination for s in it.segments[:-1]],
+            "carriers": it.carriers, "summary": it.summary()}
+
+
+def offer_json(o: CashOffer) -> dict:
+    return {"price": o.price, "currency": o.currency, "ticketing": o.ticketing, "provider": o.provider,
+            "observed_at": o.observed_at.isoformat(), "seller": o.seller, "seller_name": o.seller_name,
+            "carriers": o.carriers, "key": o.key, "itineraries": [itinerary_json(i) for i in o.itineraries],
+            "links": booking_links(o)}
+
+
+def checks_for(s, trip: str) -> list[dict]:
+    return services.check_rows(s, trip)
+
+
+def beat_json(s, t: TripConfig) -> dict | None:
+    return price_to_beat(s.quotes(t.name), checks_for(s, t.name), datetime.now())
+
+
+def evaluation_json(e: Evaluation) -> dict:
+    v = e.value
+    return {**offer_json(e.offer), "carry_on": e.carry_on, "reasons": e.reasons,
+            "pto_days": v.pto_days if v else None, "stay_hours": round(v.stay_hours, 1) if v and v.stay_hours else None,
+            "days_there": v.days_there if v else None,
+            "effective_cost": v.effective_cost if v else None}
+
+
+def _same_origin(request: Request) -> bool:
+    origin = request.headers.get("origin") or request.headers.get("referer")
+    if not origin:
+        return True  # non-browser clients (curl through Access) send no Origin
+    from urllib.parse import urlsplit
+    return urlsplit(origin).netloc == request.url.netloc
+
+
+def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., None] | None = None,
+               dev_cors: bool = False, require_access: bool = False, verifier=None) -> FastAPI:
+    """require_access (server): every route but /health needs a valid Cloudflare Access JWT, and
+    writes must be same-origin. Fails closed: required but unconfigured → 503, never an open 200."""
+    app = FastAPI(title="FlightLens", docs_url="/api/docs", openapi_url="/api/openapi.json")
+
+    if require_access:
+        @app.middleware("http")
+        async def access_gate(request: Request, call_next):
+            if request.url.path == "/health":
+                return await call_next(request)
+            if verifier is None:
+                return Response("Cloudflare Access is not configured; refusing to serve.", status_code=503)
+            token = request.headers.get("Cf-Access-Jwt-Assertion") or request.cookies.get("CF_Authorization")
+            if not token:
+                return Response("Sign in through Cloudflare Access.", status_code=403)
+            try:
+                request.state.identity = verifier.verify(token)
+            except (jwt.PyJWTError, jwt.PyJWKClientError):
+                return Response("Access token rejected.", status_code=403)
+            if request.method not in ("GET", "HEAD") and not _same_origin(request):
+                return Response("Cross-site request refused.", status_code=403)
+            return await call_next(request)
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="flightlens-job")
+    submit = submit or (lambda fn, *a, **kw: pool.submit(fn, *a, **kw))
+    if dev_cors:
+        app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+                           allow_methods=["*"], allow_headers=["*"])
+
+    def store():
+        return services.open_store(paths)
+
+    def trip_or_404(s, name: str) -> TripConfig:
+        t = services.all_trips(s, paths).get(name)
+        if t is None:
+            raise HTTPException(404, f"unknown trip {name!r}")
+        return t
+
+    def reload_schedule():
+        if scheduler:
+            scheduler.reload()
+
+    @app.get("/health")
+    def health():
+        return {"ok": True}
+
+    # ---- trips ---------------------------------------------------------------------------------
+    @app.get("/api/trips")
+    def list_trips():
+        s = store()
+        out = []
+        latest_jobs = {}
+        for j in s.job_runs(limit=200):
+            latest_jobs.setdefault(j["trip"], j)
+        for t in services.all_trips(s, paths).values():
+            run = s.db.execute("SELECT id, started_at FROM runs WHERE trip = ? ORDER BY id DESC LIMIT 1", (t.name,)).fetchone()
+            best = s.db.execute("SELECT MIN(best_price) FROM pair_results WHERE run_id = ?", (run["id"],)).fetchone()[0] if run else None
+            # Same rule as the trip page: only checks on flights the latest search lists, not below today's lowest fare.
+            ver = min((p["verified"]["price"] for p in results(t.name)["pairs"] if p["verified"]), default=None) if run else None
+            out.append({"trip": t.to_json(), "last_search": run["started_at"] if run else None, "best_price": best,
+                        "price_to_beat": beat_json(s, t),
+                        "best_verified_price": ver, "last_job": latest_jobs.get(t.name)})
+        return out
+
+    @app.get("/api/trips/{name}")
+    def get_trip(name: str):
+        return trip_or_404(store(), name).to_json()
+
+    @app.put("/api/trips/{name}")
+    def put_trip(name: str, body: dict):
+        body = {**body, "name": name}
+        try:
+            trip = TripConfig.model_validate(body)
+        except ValidationError as e:
+            raise HTTPException(422, json.loads(e.json(include_url=False))) from None
+        store().save_trip(trip)
+        reload_schedule()
+        return trip.to_json()
+
+    @app.post("/api/trips/{name}/rename")
+    def rename_trip(name: str, body: RenameIn):
+        new = body.name.strip().lower().replace(" ", "-")
+        if not new:
+            raise HTTPException(422, "name is required")
+        s = store()
+        trip_or_404(s, name)
+        try:
+            s.rename_trip(name, new)
+        except ValueError as e:
+            raise HTTPException(409, str(e)) from None
+        reload_schedule()
+        return trip_or_404(s, new).to_json()
+
+    @app.get("/api/settings/defaults")
+    def get_defaults():
+        from flightlens.settings import Defaults
+        d = Defaults.load(store())
+        return {"defaults": d.model_dump(mode="json"), "new_trip": d.new_trip()}
+
+    @app.put("/api/settings/defaults")
+    def put_defaults(body: dict):
+        from flightlens.settings import Defaults
+        try:
+            d = Defaults.model_validate(body)
+        except ValidationError as e:
+            raise HTTPException(422, json.loads(e.json(include_url=False))) from None
+        d.save(store())
+        return d.model_dump(mode="json")
+
+    @app.get("/api/export")
+    def export_all():
+        from flightlens.settings import export_bundle
+        s = store()
+        services.all_trips(s, paths)  # make sure a fresh install's seed is included
+        return export_bundle(s)
+
+    @app.post("/api/import")
+    def import_all(bundle: dict):
+        from flightlens.settings import import_bundle
+        try:
+            summary = import_bundle(store(), bundle)
+        except ValidationError as e:
+            raise HTTPException(422, json.loads(e.json(include_url=False))) from None
+        reload_schedule()
+        return summary
+
+    @app.get("/api/alerts")
+    def alerts(limit: int = 30):
+        return {"alerts": store().recent_alerts(limit), "webhook_configured": bool(services.discord_url(paths))}
+
+    @app.post("/api/alerts/test")
+    def test_alert():
+        from flightlens.alerts import Alert
+        if not services.discord_url(paths):
+            raise HTTPException(400, "DISCORD_WEBHOOK_URL is not set")
+        ok = services.notifier_for(paths).send(Alert(kind="test", title="✅ FlightLens test alert",
+                                                     lines=["Alerts from FlightLens will arrive in this channel."],
+                                                     url=os.environ.get("FLIGHTLENS_PUBLIC_URL")))
+        if not ok:
+            raise HTTPException(502, "Discord rejected the webhook call; check the URL")
+        return {"sent": True}
+
+    @app.get("/api/settings/calendar")
+    def get_calendar(days: int = 120):
+        from datetime import date
+        cal = services.work_calendar(store())
+        today = date.today()
+        upcoming = [{"date": (today + timedelta(days=i)).isoformat(), "name": cal.holiday_name(today + timedelta(days=i))}
+                    for i in range(days) if cal.holiday_name(today + timedelta(days=i))]
+        return {"calendar": cal.model_dump(mode="json"), "upcoming": upcoming}
+
+    @app.put("/api/settings/calendar")
+    def put_calendar(cal: WorkCalendar):
+        try:
+            cal.holiday_name(datetime.now().date())  # validates country / subdivision codes
+        except NotImplementedError as e:
+            raise HTTPException(422, str(e)) from None
+        store().put_setting("calendar", cal.model_dump(mode="json"))
+        return cal.model_dump(mode="json")
+
+    @app.delete("/api/trips/{name}")
+    def delete_trip(name: str):
+        s = store()
+        trip_or_404(s, name)
+        s.delete_trip(name)
+        reload_schedule()
+        return {"deleted": name}
+
+    # ---- results -------------------------------------------------------------------------------
+    @app.get("/api/trips/{name}/results")
+    def results(name: str, rejected: int = 5):
+        s = store()
+        t = trip_or_404(s, name)
+        run = s.db.execute("SELECT * FROM runs WHERE trip = ? ORDER BY id DESC LIMIT 1", (name,)).fetchone()
+        if not run:
+            return {"run": None, "pairs": [], "outbound_only": [], "inbound_only": [], "verifications": [],
+                    "reference": [r.model_dump() for r in t.reference_observations],
+                    "price_to_beat": beat_json(s, t), "watched": [], "target_price": t.target_price}
+        # Re-evaluate stored offers against the trip's CURRENT rules and calendar, so edits apply at once.
+        rules, cal = services.rules(paths), services.work_calendar(s)
+        legs = [t.outbound, t.return_]
+        pairs = []
+        in_search: dict[str, Evaluation] = {}  # "key|ticketing" → the option at its lowest price in the latest search
+        for pr in s.db.execute("SELECT * FROM pair_results WHERE run_id = ? ORDER BY depart, ret", (run["id"],)).fetchall():
+            evals = []
+            for r in s.db.execute("SELECT offer FROM offers WHERE run_id = ? AND depart = ? AND ret = ? ORDER BY price",
+                                  (run["id"], pr["depart"], pr["ret"])):
+                o = CashOffer.model_validate_json(r["offer"])
+                if f"{o.key}|{o.ticketing}" not in in_search:
+                    evals.append(e := evaluate_offer(o, legs, t.prefs, rules, cal))
+                    in_search[f"{o.key}|{o.ticketing}"] = e
+            passing = sorted((e for e in evals if e.passes), key=lambda e: (e.rank_cost, e.offer.price))
+            # Rejected only because the lowest fare has no carry-on: a higher fare fixes it, so these are real candidates.
+            needs_fare = sorted((e for e in evals if e.carry_on_blocked and len(e.reasons) == 1),
+                                key=lambda e: (e.rank_cost, e.offer.price))
+            failing = sorted((e for e in evals if not e.passes and e not in needs_fare), key=lambda e: e.offer.price)
+            status = pr["status"]
+            if status in ("ok", "partial") and not passing:
+                status = "no_match"
+            elif status == "no_match" and passing:
+                status = "ok"
+            dep, ret = datetime.fromisoformat(pr["depart"]).date(), datetime.fromisoformat(pr["ret"]).date()
+            pairs.append({
+                "depart": pr["depart"], "ret": pr["ret"], "status": status, "errors": json.loads(pr["errors"] or "[]"),
+                "depart_holiday": cal.holiday_name(dep), "ret_holiday": cal.holiday_name(ret),
+                "options": [evaluation_json(e) for e in passing[:8]],
+                "needs_fare": [evaluation_json(e) for e in needs_fare[:rejected]],
+                "rejected": [evaluation_json(e) for e in failing[:rejected]],
+                "n_passing": len(passing), "n_needs_fare": len(needs_fare), "n_rejected": len(failing)})
+        pairs.sort(key=lambda p: (p["options"][0]["effective_cost"] if p["options"] else float("inf")))
+        latest: dict[str, dict] = {}  # newest check per option in the window; older attempts stay in the database
+        since = (datetime.now() - CHECK_WINDOW).isoformat(timespec="seconds")
+        for r in s.db.execute("SELECT * FROM verifications WHERE trip = ? AND (checked_at >= ? OR run_id = ?) ORDER BY id",
+                              (name, since, run["id"])):
+            latest[r["offer_key"] + "|" + json.loads(r["detail"])["offer"]["ticketing"]] = r
+        vers = []
+        for r in latest.values():
+            d = json.loads(r["detail"])
+            vo = CashOffer.model_validate(d["offer"])
+            if r["verified_price"] is not None:
+                vo = vo.model_copy(update={"price": r["verified_price"]})
+            ve = evaluate_offer(vo, legs[:len(vo.itineraries)], t.prefs, rules, cal)
+            vers.append({"id": r["id"], "checked_at": r["checked_at"], "status": r["status"], "search_price": r["search_price"],
+                         "pto_days": ve.value.pto_days, "stay_hours": round(ve.value.stay_hours, 1) if ve.value.stay_hours else None,
+                         "days_there": ve.value.days_there,
+                         "effective_cost": ve.value.effective_cost if r["verified_price"] is not None else None,
+                         "rule_reasons": [x for x in ve.reasons if "carry-on" not in x],
+                         "watched": any(matches_watch(vo, w) for w in t.watch),
+                         "verified_price": r["verified_price"], "sellers": r["sellers"], "fares": r["fares"],
+                         "carry_on": r["carry_on"], "error": r["error"], "offer": offer_json(CashOffer.model_validate(d["offer"])),
+                         "tickets": [{"flights": tk["flights"], "found": tk["found"], "chosen": tk["chosen"],
+                                      "quotes": tk["quotes"]} for tk in d["tickets"]]})
+        searches = [dict(r) for r in s.db.execute("SELECT kind, status, error, n_offers FROM searches WHERE run_id = ?", (run["id"],))]
+        vers.sort(key=lambda v: (v["effective_cost"] is None, v["effective_cost"] or 0))
+        # A check is current only if the latest search still lists those flights and its price is not below their
+        # lowest fare today: an airline-direct fare checked below today's lowest fare was priced before a move.
+        def search_eval(v):
+            return in_search.get(f"{v['offer']['key']}|{v['offer']['ticketing']}")
+
+        def outdated(v):
+            e = search_eval(v)
+            return v["verified_price"] is not None and e is not None and v["verified_price"] < e.offer.price
+
+        for v in vers:
+            e = search_eval(v)
+            v["now_search_price"] = e.offer.price if e else None  # None: the latest search does not list these flights
+            v["outdated"] = outdated(v)
+        by_option = {f"{v['offer']['key']}|{v['offer']['ticketing']}": v for v in vers}
+        for p in pairs:
+            for o in p["options"] + p["needs_fare"] + p["rejected"]:
+                v = by_option.get(f"{o['key']}|{o['ticketing']}")
+                o["check"] = {"status": v["status"], "price": v["verified_price"], "fares": v["fares"],
+                              "checked_at": v["checked_at"], "outdated": v["outdated"]} if v else None
+            ok = [v for v in vers if v["verified_price"] is not None and not v["rule_reasons"]
+                  and v["offer"]["itineraries"][0]["depart"][:10] == p["depart"]
+                  and v["offer"]["itineraries"][-1]["depart"][:10] == p["ret"]]
+            current = [v for v in ok if search_eval(v) and not outdated(v)]
+            best = min(current, key=lambda v: v["verified_price"], default=None)
+            p["verified"] = {"price": best["verified_price"], "fares": best["fares"], "checked_at": best["checked_at"],
+                             "search_price": search_eval(best).offer.price, "search_carry_on": search_eval(best).carry_on,
+                             "carry_on": best["carry_on"], "offer": best["offer"], "links": best["offer"]["links"],
+                             "effective_cost": best["effective_cost"]} if best else None
+            older = min((v for v in ok if v not in current), key=lambda v: v["verified_price"], default=None)
+            p["older_check"] = {"price": older["verified_price"], "fares": older["fares"], "checked_at": older["checked_at"],
+                                "why": f"lowest fare now ${search_eval(older).offer.price:.0f}" if search_eval(older)
+                                else "not in latest search",
+                                "flights": " / ".join(" ".join(i["flights"]) for i in older["offer"]["itineraries"]),
+                                "in_search": search_eval(older) is not None, "carry_on": older["carry_on"],
+                                "offer": older["offer"], "links": older["offer"]["links"]} \
+                if older and (not best or older["verified_price"] < best["verified_price"]) else None
+        # Rank date pairs by their best value, using the airline-direct price where one was checked.
+        def pair_value(p):
+            vals = [o["effective_cost"] for o in p["options"][:1] if o["effective_cost"] is not None]
+            if p["verified"] and p["verified"]["effective_cost"] is not None:
+                vals.append(p["verified"]["effective_cost"])
+            return min(vals, default=float("inf"))
+        pairs.sort(key=pair_value)
+        # Watched flights: latest airline-direct check + price history, and whether today's search still lists them.
+        checks = checks_for(s, name)
+        watched = []
+        for w in t.watch:
+            mine = [c for c in checks if matches_watch(c["offer"], w)]
+            in_search = [CashOffer.model_validate_json(r["offer"]) for r in s.db.execute(
+                "SELECT offer FROM offers WHERE run_id = ? AND depart = ? AND ret = ?",
+                (run["id"], w.out_date.isoformat(), (w.ret_date or w.out_date).isoformat()))]
+            hits = [o for o in in_search if matches_watch(o, w)]
+            latest = mine[-1] if mine else None
+            keys = ("verified_price", "sellers", "fares", "checked_at", "status")
+            watched.append({**w.model_dump(mode="json"), "flights": " / ".join(" ".join(x) for x in (w.out_flights, w.ret_flights) if x),
+                            "in_latest_search": bool(hits), "search_price": min((o.price for o in hits), default=None),
+                            "latest_check": {k: latest[k] for k in keys} if latest else None,
+                            "history": [{"at": c["checked_at"], "price": c["verified_price"]}
+                                        for c in mine if c["verified_price"] is not None]})
+        one_way_checks = {}
+        for row in s.db.execute("SELECT * FROM oneway_verifications WHERE trip = ? AND checked_at >= ? ORDER BY id", (name, since)):
+            detail = json.loads(row["detail"])
+            one_way_checks[(row["offer_key"], detail["offer"]["ticketing"])] = row
+
+        def one_way_results(table, dates, leg):
+            results = []
+            for row in s.db.execute(f"SELECT * FROM {table} WHERE run_id = ? ORDER BY depart", (run["id"],)):
+                if datetime.fromisoformat(row["depart"]).date() not in dates:
+                    continue
+                offers = []
+                for raw in json.loads(row["offers"]):
+                    offer = CashOffer.model_validate(raw)
+                    ev = evaluate_offer(offer, [leg], t.prefs, rules)
+                    if any("carry-on" not in reason for reason in ev.reasons):
+                        continue
+                    checked = one_way_checks.get((offer.key, offer.ticketing))
+                    check = ({"status": checked["status"], "price": checked["verified_price"], "fares": checked["fares"],
+                              "carry_on": checked["carry_on"], "checked_at": checked["checked_at"],
+                              "outdated": checked["verified_price"] is not None and checked["verified_price"] < offer.price}
+                             if checked else None)
+                    offers.append({**offer_json(offer), "carry_on": "unknown", "check": check})
+                results.append({"depart": row["depart"], "status": row["status"], "error": row["error"],
+                                "options": sorted(offers, key=lambda o: o["price"])[:10]})
+            return results
+
+        outbound_only = one_way_results("outbound_results", t.outbound_dates, t.outbound)
+        inbound_only = one_way_results("inbound_results", t.inbound_dates, t.return_)
+        return {"run": dict(run), "pairs": pairs, "outbound_only": outbound_only, "inbound_only": inbound_only,
+                "verifications": vers, "searches": searches,
+                "price_to_beat": beat_json(s, t), "watched": watched,
+                "reference": [r.model_dump() for r in t.reference_observations], "target_price": t.target_price}
+
+    @app.get("/api/trips/{name}/history")
+    def history(name: str):
+        s = store()
+        trip_or_404(s, name)
+        runs = [dict(r) for r in s.db.execute(
+            """SELECT r.id, r.started_at, MIN(pr.best_price) AS best_price,
+                      (SELECT MIN(v.verified_price) FROM verifications v WHERE v.run_id = r.id AND v.status = 'verified') AS best_verified
+               FROM runs r LEFT JOIN pair_results pr ON pr.run_id = r.id WHERE r.trip = ? GROUP BY r.id ORDER BY r.id""", (name,))]
+        return {"runs": runs, "pairs": s.best_price_history(name), "quotes": s.quotes(name)}
+
+    @app.post("/api/trips/{name}/quotes")
+    def add_quote(name: str, q: QuoteIn):
+        s = store()
+        trip_or_404(s, name)
+        s.add_quote(name, datetime.fromisoformat(q.depart).date(), datetime.fromisoformat(q.ret).date(), q.price, q.seller, q.note,
+                    q.flights)
+        return {"ok": True}
+
+    @app.delete("/api/trips/{name}/quotes/{quote_id}")
+    def delete_quote(name: str, quote_id: int):
+        s = store()
+        trip_or_404(s, name)
+        s.delete_quote(quote_id)
+        return {"deleted": quote_id}
+
+    # ---- jobs ----------------------------------------------------------------------------------
+    @app.post("/api/trips/{name}/jobs")
+    def start_job(name: str, req: JobRequest):
+        s = store()
+        trip_or_404(s, name)
+        job_id = s.start_job(req.kind, name, "manual")
+        submit(services.run_job, paths, req.kind, name, "manual", job_id=job_id,
+               verify_top=req.verify_top, max_calls=req.max_calls)
+        return s.job_run(job_id)
+
+    @app.get("/api/jobs")
+    def jobs(limit: int = 50, trip: str | None = None):
+        return {"runs": store().job_runs(limit=limit, trip=trip), "upcoming": scheduler.upcoming() if scheduler else []}
+
+    @app.get("/api/jobs/{job_id}")
+    def job(job_id: int):
+        j = store().job_run(job_id)
+        if not j:
+            raise HTTPException(404)
+        return j
+
+    # ---- budget & settings ---------------------------------------------------------------------
+    @app.get("/api/budget")
+    def budget():
+        s = store()
+        b = services.current_budget(s, paths)
+        return {**b.model_dump(), "settings": services.budget_settings(s).model_dump(),
+                "daily": s.serp_daily_usage(b.month), "key_configured": bool(services.serpapi_key(paths))}
+
+    @app.get("/api/budget/provider")
+    def provider_budget():
+        """SerpApi's own count (free call) to reconcile with our ledger."""
+        from flightlens.verify.serpapi import SerpApiError
+        try:
+            info = services.reconcile_provider_usage(store(), paths)
+        except SerpApiError as e:
+            raise HTTPException(502, str(e)) from None
+        if info is None:
+            raise HTTPException(400, "SERPAPI_API_KEY not set")
+        return info
+
+    @app.put("/api/settings/budget")
+    def put_budget(settings: BudgetSettings):
+        store().put_setting("budget", settings.model_dump())
+        return settings
+
+    # ---- UI ------------------------------------------------------------------------------------
+    if UI_DIR.exists():
+        app.mount("/_next", StaticFiles(directory=UI_DIR / "_next"), name="next-assets")
+
+        @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+        def ui(path: str):
+            if path.startswith("api/"):
+                raise HTTPException(404)
+            for candidate in (UI_DIR / path, UI_DIR / f"{path}.html", UI_DIR / path / "index.html"):
+                if candidate.is_file() and UI_DIR in candidate.resolve().parents:
+                    return FileResponse(candidate)
+            return FileResponse(UI_DIR / "index.html")
+
+    return app

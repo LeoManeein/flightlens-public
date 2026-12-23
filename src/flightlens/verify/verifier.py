@@ -1,0 +1,252 @@
+"""Confirm who sells a shortlisted option, at what price, with which fare and baggage.
+
+Uses SerpApi's Google Flights booking options: each seller row says whether it is the airline,
+the fare brand (e.g. Saver / Main) and that fare's baggage allowance.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from enum import StrEnum
+
+from pydantic import BaseModel, Field
+
+from flightlens.filters import Evaluation
+from flightlens.models import CarryOn, CashOffer, Itinerary, SellerConfidence, Ticketing
+from flightlens.verify.serpapi import SerpApiClient, SerpApiError, carry_on_from_baggage, flight_code
+
+
+class VerifyStatus(StrEnum):
+    VERIFIED = "verified"                      # every ticket has an airline-direct fare meeting the rules
+    NO_QUALIFYING_FARE = "no_qualifying_fare"  # found, but no airline-direct fare (with carry-on, if required)
+    NOT_FOUND = "not_found"                    # SerpApi's results didn't include these exact flights
+    SOURCE_ERROR = "source_error"              # request failed / budget hit — unknown
+
+
+class FareQuote(BaseModel):
+    seller: str
+    airline_direct: bool
+    price: float
+    fare_name: str | None = None
+    carry_on: CarryOn
+    baggage: list[str] = Field(default_factory=list)
+    conditions: list[str] = Field(default_factory=list)
+
+
+class TicketCheck(BaseModel):
+    flights: list[str]
+    found: bool
+    quotes: list[FareQuote] = Field(default_factory=list)
+    chosen: FareQuote | None = None
+
+    @property
+    def cheapest_third_party(self) -> FareQuote | None:
+        return min((q for q in self.quotes if not q.airline_direct), key=lambda q: q.price, default=None)
+
+
+class Verification(BaseModel):
+    offer: CashOffer
+    status: VerifyStatus
+    tickets: list[TicketCheck] = Field(default_factory=list)
+    calls: int = 0
+    error: str | None = None
+    checked_at: datetime = Field(default_factory=datetime.now)
+
+    @property
+    def price(self) -> float | None:
+        if self.status != VerifyStatus.VERIFIED:
+            return None
+        return round(sum(t.chosen.price for t in self.tickets), 2)
+
+    @property
+    def carry_on(self) -> CarryOn:
+        if self.status != VerifyStatus.VERIFIED:
+            return CarryOn.UNKNOWN
+        order = [CarryOn.INCLUDED, CarryOn.UNKNOWN, CarryOn.EXCLUDED]
+        return max((t.chosen.carry_on for t in self.tickets), key=order.index)
+
+    @property
+    def verified_offer(self) -> CashOffer | None:
+        if self.status != VerifyStatus.VERIFIED:
+            return None
+        sellers = " + ".join(dict.fromkeys(t.chosen.seller for t in self.tickets))
+        return self.offer.model_copy(update={"price": self.price, "seller": SellerConfidence.AIRLINE_SELLER_QUOTED,
+                                             "seller_name": sellers, "observed_at": self.checked_at})
+
+    @property
+    def fares(self) -> str:
+        return " + ".join(f"{t.chosen.seller} {t.chosen.fare_name or ''}".strip() for t in self.tickets if t.chosen)
+
+
+def calls_needed(offer: CashOffer) -> int:
+    if offer.ticketing == Ticketing.SINGLE_TICKET and len(offer.itineraries) == 2:
+        return 3
+    return 2 * len(offer.itineraries)
+
+
+def select_candidates(evals: list[Evaluation], limit: int, max_calls: int,
+                      priority: list[Evaluation] | None = None) -> list[Evaluation]:
+    """Watched options first (always, if the budget allows; they don't count toward `limit`), then the
+    best-value unique options that pass, or fail only on the carry-on rules table, within budget."""
+    priority = priority or []
+    eligible = [e for e in evals if e.passes or (e.carry_on_blocked and len(e.reasons) == 1)]
+    seen, out, budget = set(), [], max_calls
+    for e in priority:
+        k = (e.offer.key, e.offer.ticketing)
+        if k not in seen and calls_needed(e.offer) <= budget:
+            seen.add(k)
+            budget -= calls_needed(e.offer)
+            out.append(e)
+    limit += len(out)
+    for e in sorted(eligible, key=lambda e: (e.rank_cost, e.offer.price)):
+        k = (e.offer.key, e.offer.ticketing)
+        if k in seen:
+            continue
+        seen.add(k)
+        cost = calls_needed(e.offer)
+        if cost > budget:
+            continue
+        budget -= cost
+        out.append(e)
+        if len(out) == limit:
+            break
+    return out
+
+
+def select_categories(groups: list[list[Evaluation]], limit: int, max_calls: int,
+                      priority: list[Evaluation] | None = None) -> list[Evaluation]:
+    """Pick watched options first, then alternate categories within a shared call budget."""
+    queues = [sorted((e for e in group if e.passes or (e.carry_on_blocked and len(e.reasons) == 1)),
+                     key=lambda e: (e.rank_cost, e.offer.price)) for group in groups]
+    selected, seen = [], set()
+    budget = max_calls
+    for e in priority or []:
+        key = (e.offer.key, e.offer.ticketing)
+        if key not in seen and calls_needed(e.offer) <= budget:
+            seen.add(key)
+            selected.append(e)
+            budget -= calls_needed(e.offer)
+    count = 0
+    while any(queues) and count < limit:
+        for queue in queues:
+            while queue and count < limit:
+                e = queue.pop(0)
+                key = (e.offer.key, e.offer.ticketing)
+                if key in seen or calls_needed(e.offer) > budget:
+                    continue
+                seen.add(key)
+                selected.append(e)
+                budget -= calls_needed(e.offer)
+                count += 1
+                break
+    return selected
+
+
+def _rows(data: dict) -> list[dict]:
+    return (data.get("best_flights") or []) + (data.get("other_flights") or [])
+
+
+def _match(rows: list[dict], it: Itinerary) -> dict | None:
+    codes = [s.code for s in it.segments]
+    dep = it.depart.strftime("%Y-%m-%d %H:%M")
+    for r in rows:
+        fl = r.get("flights") or []
+        if [flight_code(f.get("flight_number", "")) for f in fl] == codes and fl[0]["departure_airport"].get("time") == dep:
+            return r
+    return None
+
+
+def _quotes(data: dict) -> list[FareQuote]:
+    default_bags = (data.get("baggage_prices") or {}).get("together") or []
+    out = []
+    for opt in data.get("booking_options") or []:
+        t = opt.get("together")
+        if not t or t.get("price") is None:
+            continue  # departing/returning-only rows (Google splitting tickets) are skipped
+        bags = t.get("baggage_prices") or default_bags
+        out.append(FareQuote(seller=t.get("book_with") or "?", airline_direct=bool(t.get("airline")), price=float(t["price"]),
+                             fare_name=t.get("option_title"), carry_on=carry_on_from_baggage(bags), baggage=bags,
+                             conditions=t.get("extensions") or []))
+    return out
+
+
+def _choose(quotes: list[FareQuote], carry_on_required: bool) -> FareQuote | None:
+    direct = sorted((q for q in quotes if q.airline_direct), key=lambda q: q.price)
+    if not carry_on_required:
+        return direct[0] if direct else None
+    for wanted in (CarryOn.INCLUDED, CarryOn.UNKNOWN):
+        if q := next((q for q in direct if q.carry_on == wanted), None):
+            return q
+    return None
+
+
+def _base(it: Itinerary) -> dict:
+    # Deliberately unfiltered: `stops` + `show_hidden` made SerpApi return nothing for some dates (2026-12-05).
+    return {"departure_id": it.origin, "arrival_id": it.destination, "outbound_date": it.depart.date().isoformat()}
+
+
+def _search_rows(c: SerpApiClient, **params) -> list[dict]:
+    rows = _rows(c.flights(**params))
+    if not rows:
+        # SerpApi caches Google's occasional empty answer for ~1h; a fresh retry usually succeeds (seen 2026-12-05).
+        rows = _rows(c.flights(**params, no_cache="true"))
+    if not rows:
+        raise SerpApiError("SerpApi returned no flights for a route the search provider just listed — likely transient")
+    return rows
+
+
+def _check_one_way(c: SerpApiClient, it: Itinerary, carry_on_required: bool) -> TicketCheck:
+    params = {**_base(it), "type": "2"}
+    codes = [s.code for s in it.segments]
+    row = _match(_search_rows(c, **params), it)
+    if not row or not row.get("booking_token"):
+        return TicketCheck(flights=codes, found=False)
+    quotes = _quotes(c.flights(**params, booking_token=row["booking_token"]))
+    return TicketCheck(flights=codes, found=True, quotes=quotes, chosen=_choose(quotes, carry_on_required))
+
+
+def _check_round_trip(c: SerpApiClient, out: Itinerary, ret: Itinerary, carry_on_required: bool) -> TicketCheck:
+    params = {**_base(out), "type": "1", "return_date": ret.depart.date().isoformat()}
+    codes = [s.code for s in out.segments + ret.segments]
+    o_row = _match(_search_rows(c, **params), out)
+    if not o_row or not o_row.get("departure_token"):
+        return TicketCheck(flights=codes, found=False)
+    r_row = _match(_search_rows(c, **params, departure_token=o_row["departure_token"]), ret)
+    if not r_row or not r_row.get("booking_token"):
+        return TicketCheck(flights=codes, found=False)
+    quotes = _quotes(c.flights(**params, booking_token=r_row["booking_token"]))
+    return TicketCheck(flights=codes, found=True, quotes=quotes, chosen=_choose(quotes, carry_on_required))
+
+
+def verify_offer(offer: CashOffer, client: SerpApiClient, carry_on_required: bool,
+                 cache: dict | None = None) -> Verification:
+    """`cache` (shared across calls) reuses ticket checks so the same flights aren't paid for twice."""
+    cache = {} if cache is None else cache
+    start = client.calls
+    tickets: list[TicketCheck] = []
+
+    def cached(key, fn):
+        if key not in cache:
+            cache[key] = fn()
+        return cache[key]
+
+    try:
+        if offer.ticketing == Ticketing.SINGLE_TICKET and len(offer.itineraries) == 2:
+            out, ret = offer.itineraries
+            tickets.append(cached(("rt", out.key, ret.key, carry_on_required),
+                                  lambda: _check_round_trip(client, out, ret, carry_on_required)))
+        else:
+            for it in offer.itineraries:
+                t = cached(("ow", it.key, carry_on_required), lambda it=it: _check_one_way(client, it, carry_on_required))
+                tickets.append(t)
+                if not t.found:
+                    break
+    except SerpApiError as e:
+        return Verification(offer=offer, status=VerifyStatus.SOURCE_ERROR, tickets=tickets,
+                            calls=client.calls - start, error=str(e))
+    if not all(t.found for t in tickets):
+        status = VerifyStatus.NOT_FOUND
+    elif all(t.chosen for t in tickets):
+        status = VerifyStatus.VERIFIED
+    else:
+        status = VerifyStatus.NO_QUALIFYING_FARE
+    return Verification(offer=offer, status=status, tickets=tickets, calls=client.calls - start)
