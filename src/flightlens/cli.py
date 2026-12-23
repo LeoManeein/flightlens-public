@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import os
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated
 
@@ -323,6 +323,23 @@ def serve(host: str = "127.0.0.1", port: int = 8000,
     finally:
         if sched:
             sched.shutdown()
+
+
+@app.command()
+def home():
+    """Run the server's free searches from this computer (setup: README, "Home searches")."""
+    from dotenv import dotenv_values
+
+    from flightlens.home import Helper, HomeError, connect
+    from flightlens.providers.fli_provider import FliProvider
+    env = {**dotenv_values(_root() / ".env"), **os.environ}
+    if not env.get("FLIGHTLENS_URL"):
+        raise typer.BadParameter("set FLIGHTLENS_URL in .env")
+    try:
+        http = connect(env["FLIGHTLENS_URL"], env.get("HOME_ACCESS_CLIENT_ID"), env.get("HOME_ACCESS_CLIENT_SECRET"))
+    except HomeError as e:
+        raise typer.BadParameter(str(e)) from None
+    Helper(http, FliProvider()).run(lambda s: print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {s}", flush=True))
 
 
 def main():

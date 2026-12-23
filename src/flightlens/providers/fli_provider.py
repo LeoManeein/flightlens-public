@@ -6,6 +6,8 @@ LIVE_SEARCH with seller UNKNOWN.
 """
 from __future__ import annotations
 
+import json
+import logging
 import math
 import random
 import threading
@@ -15,7 +17,7 @@ from datetime import date, datetime
 from fli.models import Airport, MaxStops, PassengerInfo, SeatType, SortBy, TripType
 from fli.models.google_flights.base import FlightResult, FlightSegment, TimeRestrictions
 from fli.models.google_flights.flights import FlightSearchFilters
-from fli.search import SearchFlights
+from fli.search import SearchFlights, SearchParseError, _tfs, flights
 
 from flightlens.config import LegPrefs, TimeWindow
 from flightlens.models import CashOffer, Freshness, Itinerary, SearchOutcome, Segment, Ticketing
@@ -25,6 +27,49 @@ LOCALE = {"currency": "USD", "country": "US", "language": "en"}
 # Google throttles a burst from one IP (2026-12-06: 33 back-to-back searches from one server, 7 came back
 # as ErrorResponse after the first ~17). Space requests out; Fli's own retry only waits ~2 s in total.
 MIN_GAP_S, MAX_GAP_S = 2.0, 4.0
+
+
+log = logging.getLogger(__name__)
+_extract_payload, _fetch_payload = _tfs.extract_payload, flights.fetch_payload
+_unreadable = threading.local()  # start of the unreadable answer to the current page; Fli fetches return flights in threads
+
+
+def _results_only(html: str):
+    """Google can send an error, or something else unreadable, where the results go. Fli 0.11.1 then takes it for
+    results: it skips its own retry and reports a changed format. None makes it retry."""
+    payload = _extract_payload(html)
+    if payload is None:
+        return None
+    try:  # the same read Fli does next; real "no flights" answers have null here and pass
+        for part in (payload[2], payload[3]):
+            if isinstance(part, list):
+                iter(part[0])
+    except (IndexError, KeyError, TypeError):
+        _unreadable.answer = json.dumps(payload)[:200]
+        log.warning("Google's answer has no readable flight results: %s", _unreadable.answer)
+        return None
+    return payload
+
+
+def _fetch_or_show(client, url: str):
+    """Fli's page fetch, but when every try fails the error carries what Google sent, for the alert and the dashboard."""
+    _unreadable.answer = None
+    payload = _fetch_payload(client, url)
+    if payload is None and _unreadable.answer:
+        raise SearchParseError(f"no ds:1 payload. Google sent: {_unreadable.answer}")
+    return payload
+
+
+_tfs.extract_payload = _results_only
+flights.fetch_payload = _fetch_or_show
+
+
+def _reason(e: Exception) -> str:
+    if isinstance(e, SearchParseError) and "no ds:1 payload" in str(e):
+        _, found, answer = str(e).partition("Google sent: ")
+        return ("Google didn't return results. It usually means it is limiting requests from this address or checking "
+                f"for bots; try again in a few minutes. ({type(e).__name__})" + (f" Google sent: {answer}" if found else ""))
+    return f"{type(e).__name__}: {e}"
 
 
 class Pacer:
@@ -129,7 +174,7 @@ class FliProvider:
             offers = [offer_from_fli([r], now) for r in rows if r.price is not None]
             return SearchOutcome.success(self.name, "one_way", query, offers)
         except Exception as e:  # noqa: BLE001 — any provider failure is a SOURCE_ERROR, not "no flights"
-            return SearchOutcome.failure(self.name, "one_way", query, f"{type(e).__name__}: {e}")
+            return SearchOutcome.failure(self.name, "one_way", query, _reason(e))
 
     def search_round_trip(self, origin, dest, out_day, ret_day, *, max_stops, out_leg: LegPrefs | None = None,
                           ret_leg: LegPrefs | None = None, top_n=5) -> SearchOutcome:
@@ -144,4 +189,4 @@ class FliProvider:
             offers = [offer_from_fli(list(c), now) for c in combos if c[-1].price is not None]
             return SearchOutcome.success(self.name, "round_trip", query, offers)
         except Exception as e:  # noqa: BLE001
-            return SearchOutcome.failure(self.name, "round_trip", query, f"{type(e).__name__}: {e}")
+            return SearchOutcome.failure(self.name, "round_trip", query, _reason(e))

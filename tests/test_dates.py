@@ -30,3 +30,8 @@ def test_explicit_pairs_are_included_and_deduplicated():
     pairs = expand_date_pairs(spec(patterns=[], pairs=[(date(2038, 2, 6), date(2038, 2, 15))] * 2),
                               today=date(2026, 12, 4))
     assert pairs == [(date(2038, 2, 6), date(2038, 2, 15))]
+
+
+def test_a_return_before_its_departure_is_never_searched():
+    pairs = [(date(2038, 3, 10), date(2038, 3, 5)), (date(2038, 4, 1), date(2038, 4, 5))]
+    assert expand_date_pairs(DateSpec(pairs=pairs), today=date(2026, 12, 4)) == [pairs[1]]

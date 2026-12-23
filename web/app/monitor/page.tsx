@@ -1,106 +1,219 @@
 "use client";
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
-import { BudgetMeter } from "@/components/budget";
-import { Button, Card, Status } from "@/components/ui";
-import { api, Budget, Job, SentAlert } from "@/lib/api";
-import { when } from "@/lib/format";
+import { Button, Pill, Technical } from "@/components/kit";
+import { api, Budget, problems, RunSummary } from "@/lib/api";
+import { clock, dayAndTime, list, money, plural } from "@/lib/format";
+import { checksFailed, failedAll, notConfirmed } from "@/lib/jobs";
 
-type Jobs = { runs: Job[]; upcoming: { id: string; trip: string; next_run: string | null }[] };
+type Upcoming = { id: string; trip: string; next_run: string | null; paid_limit: number; trip_limit: number };
+type Data = { runs: RunSummary[]; alerted: RunSummary[]; upcoming: Upcoming[]; budget: Budget; home: { online: boolean; last_seen: string | null } };
 type Provider = { plan_name: string; searches_per_month: number; plan_searches_left: number; this_month_usage: number };
 
-export default function Monitor() {
-  const [jobs, setJobs] = useState<Jobs | null>(null);
-  const [budget, setBudget] = useState<Budget | null>(null);
-  const [provider, setProvider] = useState<Provider | string | null>(null);
-  const [alerts, setAlerts] = useState<SentAlert[]>([]);
+const cap = (s: string) => s[0].toUpperCase() + s.slice(1);
 
+export default function Activity() {
+  const [data, setData] = useState<Data | null>(null);
+  const [lost, setLost] = useState(false);
   const load = useCallback(() => {
-    api<Jobs>("/api/jobs?limit=100").then(setJobs);
-    api<Budget>("/api/budget").then(setBudget);
-    api<{ alerts: SentAlert[] }>("/api/alerts").then((r) => setAlerts(r.alerts));
+    Promise.all([api<Pick<Data, "runs" | "upcoming">>("/api/jobs?limit=100"), api<{ runs: RunSummary[] }>("/api/jobs?limit=100&alerts=true"), api<Budget>("/api/budget"), api<Data["home"]>("/api/home")])
+      .then(([jobs, alerted, budget, home]) => { setData({ ...jobs, alerted: alerted.runs, budget, home }); setLost(false); }).catch(() => setLost(true));
   }, []);
-  useEffect(load, [load]);
+  const running = data?.runs.some((j) => j.status === "running");
   useEffect(() => {
-    if (!jobs?.runs.some((j) => j.status === "running")) return;
+    load();
+    const back = () => { if (document.visibilityState === "visible") load(); };
+    document.addEventListener("visibilitychange", back);
+    return () => document.removeEventListener("visibilitychange", back);
+  }, [load]);
+  useEffect(() => {
+    if (!running) return;
     const t = setInterval(load, 3000);
     return () => clearInterval(t);
-  }, [jobs, load]);
-
-  const reconcile = () =>
-    api<Provider>("/api/budget/provider").then((p) => { setProvider(p); load(); }).catch((e) => setProvider(String(e)));
-
-  const maxDaily = Math.max(1, ...(budget?.daily.map((d) => d.calls) ?? [1]));
+  }, [running, load]);
 
   return (
-    <div className="space-y-5">
-      <h1 className="text-2xl font-semibold">Monitor</h1>
-      <div className="grid gap-4 md:grid-cols-3">
-        <Card title={`SerpApi budget · ${budget?.month ?? ""}`} className="md:col-span-2">
-          {budget && <BudgetMeter b={budget} />}
-          {budget && (
-            <div className="mt-4">
-              <div className="mb-1 text-xs text-slate-500">Calls per day (FlightLens ledger)</div>
-              <div className="flex h-20 items-end gap-1">
-                {budget.daily.length ? budget.daily.map((d) => (
-                  <div key={d.day} className="flex-1 rounded-t bg-sky-500" style={{ height: `${(d.calls / maxDaily) * 100}%` }} title={`${d.day}: ${d.calls}`} />
-                )) : <p className="text-sm text-slate-500">No calls recorded this month.</p>}
-              </div>
-              <p className="mt-2 text-xs text-slate-500">
-                Ledger: {budget.ledger_used} · SerpApi’s own count: {budget.provider_used ?? "not checked"} — the budget uses the higher.
-              </p>
-            </div>
-          )}
-        </Card>
-        <Card title="SerpApi">
-          <div className="space-y-3 text-sm">
-            <Button variant="secondary" onClick={reconcile} title="Free: asks SerpApi for its own count">Check with SerpApi</Button>
-            {provider && (typeof provider === "string" ? <p className="text-xs text-rose-600">{provider}</p> : (
-              <p className="text-xs text-slate-500">{provider.plan_name}: {provider.this_month_usage} used, {provider.plan_searches_left} left of {provider.searches_per_month}</p>
-            ))}
-            <p className="text-xs text-slate-500">Cap and reserve: <a className="text-sky-600" href="/settings">Settings</a></p>
-          </div>
-        </Card>
-      </div>
-
-      <Card title="Schedule">
-        {jobs?.upcoming.length ? (
-          <ul className="text-sm">
-            {jobs.upcoming.map((u) => <li key={u.id}><b>{u.trip}</b> — next run {when(u.next_run)}</li>)}
-          </ul>
-        ) : <p className="text-sm text-slate-500">Nothing scheduled. Turn on “Daily tracking” in a trip, and keep <code>flightlens serve</code> running.</p>}
-      </Card>
-
-      <Card title="Alerts sent">
-        {alerts.length ? (
-          <ul className="space-y-1 text-sm">
-            {alerts.map((a) => <li key={a.key}><span className="text-slate-500">{when(a.sent_at)}</span> · {a.title}</li>)}
-          </ul>
-        ) : <p className="text-sm text-slate-500">No alerts yet.</p>}
-      </Card>
-
-      <Card title="Job history" actions={<Button variant="secondary" onClick={load}>Refresh</Button>}>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="text-left text-xs text-slate-500">
-              <tr><th className="py-1">Started</th><th>Trip</th><th>Job</th><th>Trigger</th><th>Status</th><th className="text-right">SerpApi</th><th className="pl-3">Result</th></tr>
-            </thead>
-            <tbody>
-              {jobs?.runs.map((j) => (
-                <tr key={j.id} className="border-t border-slate-100 align-top dark:border-slate-800">
-                  <td className="whitespace-nowrap py-1.5 pr-2">{when(j.started_at)}</td>
-                  <td className="pr-2">{j.trip}</td>
-                  <td className="pr-2">{j.job}</td>
-                  <td className="pr-2">{j.trigger}</td>
-                  <td className="pr-2"><Status value={j.status} /></td>
-                  <td className="num text-right">{j.serp_calls}</td>
-                  <td className="pl-3 text-slate-600 dark:text-slate-400">{j.detail}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          {!jobs?.runs.length && <p className="py-2 text-sm text-slate-500">No jobs yet.</p>}
+    <div className="page">
+      <h1>Activity</h1>
+      {lost && <div role="alert" className="warn mt-4 flex flex-wrap items-center justify-between gap-3"><p className="font-medium">Couldn’t load the latest activity.</p><Button onClick={load}>Try again</Button></div>}
+      {!data ? !lost && <p className="mt-4 text-muted">Loading…</p> : <>
+        <div className="now">
+          <PaidChecks b={data.budget} reload={load} />
+          <Next upcoming={data.upcoming} runs={data.runs} home={data.home} />
         </div>
-      </Card>
+        <Runs runs={data.runs} alerted={data.alerted} onRefresh={load} />
+      </>}
     </div>
   );
+}
+
+function PaidChecks({ b, reload }: { b: Budget; reload: () => void }) {
+  const [asked, setAsked] = useState<{ text: string; error?: string } | null>(null);
+  const [year, month] = b.month.split("-").map(Number);
+  const name = (style: "long" | "short") => new Date(year, month - 1, 1).toLocaleDateString("en-US", { month: style });
+  const today = new Date().getDate();
+  const byDay = Array.from({ length: today }, (_, i) => b.daily.find((d) => Number(d.day.slice(8, 10)) === i + 1)?.calls ?? 0);
+  const most = Math.max(1, ...byDay);
+  const kept = Math.min(b.reserve, b.remaining);
+  const share = (n: number) => `${Math.min(100, (n / Math.max(1, b.cap)) * 100)}%`;
+  const compare = () => {
+    setAsked({ text: "Asking…" });
+    api<Provider>("/api/budget/provider").then((p) => {
+      setAsked({ text: `The provider counts ${p.this_month_usage} used, with ${p.plan_searches_left} of ${p.searches_per_month} left on your plan. FlightLens counted ${b.ledger_used}. The higher count is used.` });
+      reload();
+    }).catch((e) => setAsked({ text: "Couldn’t get the provider’s count.", error: problems(e)[0] }));
+  };
+  return (
+    <section aria-label="Paid checks">
+      <p className="text-sm text-muted">Paid checks left in {name("long")}</p>
+      <p className="num price mt-2">{b.remaining}</p>
+      <div className="meter" role="img" aria-label={`${b.used} of ${b.cap} used, ${kept} kept for searches you start`}><i style={{ width: share(b.used) }} /><u style={{ width: share(kept) }} /></div>
+      <p className="text-sm text-muted">{b.used} of {b.cap} used. {kept > 0 && `The striped part, ${kept}, is kept for searches you start yourself.`}</p>
+      <p className="mt-1 text-sm text-muted">Paid checks confirm prices with the airline. Each option takes 2 to 4.</p>
+      {b.ledger_used > 0 && <>
+        <div className="days" role="img" aria-label={`Paid checks used each day in ${name("long")}, ${byDay[today - 1]} today`}>
+          {byDay.map((n, i) => <i key={i} style={{ height: `${(n / most) * 100}%` }} title={`${name("short")} ${i + 1}: ${n}`} />)}
+        </div>
+        <p className="mt-1 flex justify-between text-sm text-muted"><span>{name("short")} 1</span><span>{byDay[today - 1]} today</span></p>
+      </>}
+      {!b.key_configured && <>
+        <p className="mt-3 text-sm font-medium">Paid checks aren’t set up, so prices can’t be confirmed with the airline.</p>
+        <Technical lines={["SERPAPI_API_KEY isn’t set."]} />
+      </>}
+      <p className="mt-3 text-sm"><button type="button" className="link" onClick={compare}>Compare with the provider’s count, free</button> <span className="text-muted">or <Link className="link" href="/settings">change the limit</Link></span></p>
+      <div role="status">{asked && <p className="mt-1.5 text-sm">{asked.text}</p>}</div>
+      {asked?.error && <Technical lines={[asked.error]} />}
+    </section>
+  );
+}
+
+function Next({ upcoming, runs, home }: { upcoming: Upcoming[]; runs: RunSummary[]; home: Data["home"] }) {
+  const soon = upcoming.filter((u) => u.next_run).sort((a, b) => a.next_run!.localeCompare(b.next_run!));
+  const city = (trip: string) => runs.find((r) => r.trip === trip)?.city ?? trip;
+  // The city, or the trip's own name when two of these trips go to the same one.
+  const name = (u: Upcoming) => (soon.some((x) => x !== u && city(x.trip) === city(u.trip)) ? u.trip : city(u.trip));
+  const first = soon.filter((u) => u.next_run === soon[0].next_run), later = soon.slice(first.length);
+  const limit = (n: number) => (n ? `up to ${plural(n, "paid check")}` : "no paid checks"), sameLimit = first.every((u) => u.paid_limit === first[0].paid_limit);
+  const paced = first.some((u) => u.paid_limit > 0 && u.paid_limit < u.trip_limit);
+  return (
+    <section aria-label="What runs next">
+      <p className="text-sm text-muted">Next automatic search</p>
+      <p className="mb-0.5 mt-1.5 text-2xl font-medium tracking-tight">{soon.length ? cap(dayAndTime(soon[0].next_run!)) : "None planned"}</p>
+      {soon.length ? <>
+        <p className="break-words text-muted">{sameLimit ? `${list(first.map(name))}. ${cap(limit(first[0].paid_limit))}${first.length > 1 && first[0].paid_limit ? " each" : ""}` : list(first.map((u) => `${name(u)} (${limit(u.paid_limit)})`))}.{paced && ` That’s fewer than ${first.length > 1 ? "a trip’s own limit" : `the trip’s limit of ${first[0].trip_limit}`}, so the month’s checks last.`}</p>
+        {later.map((u) => <p key={u.id} className="mt-1 break-words text-sm text-muted">Then {name(u)}, {dayAndTime(u.next_run!)}</p>)}
+      </> : <p className="text-muted">Turn on daily searches in a trip.</p>}
+      <div className="mb-3.5 mt-4.5 border-t border-line" />
+      <p className={`home flex items-center gap-2.5 font-medium ${home.online ? "on" : ""}`}>{home.online ? "Your home computer is connected" : "Your home computer isn’t connected"}</p>
+      <p className="mt-1 text-sm text-muted">{home.online ? "Free searches run there."
+        : `${home.last_seen ? `Last seen ${dayAndTime(home.last_seen)}. ` : ""}The server runs the free searches, which Google often leaves blank.`}</p>
+    </section>
+  );
+}
+
+const FILTERS = [["all", "Everything"], ["alerts", "Alerts"], ["missed", "Couldn’t check"]] as const;
+const SHOWN = 30;
+const nothingSaved = (r: RunSummary) => r.status === "failed" && !!r.detail?.includes("no saved search");
+/** What a run couldn't check: dates without an answer, and failed checks with the airline. */
+const missedTags = (r: RunSummary): string[] => {
+  const total = r.dates_total + r.one_way_total, failed = r.dates_failed + r.one_way_failed;
+  if (nothingSaved(r)) return [];
+  if (r.status === "failed" || failedAll(r) || (r.job === "verify" && r.checked > 0 && r.checks_failed === r.checked)) return ["Not checked"];
+  return [failed ? `${failed} of ${total} not checked` : null, checksFailed(r)].filter((t) => t !== null);
+};
+
+/** `alerted` goes further back than `runs`, so an alert doesn’t drop off the list after a few weeks of searches. */
+function Runs({ runs, alerted, onRefresh }: { runs: RunSummary[]; alerted: RunSummary[]; onRefresh: () => void }) {
+  const [filter, setFilter] = useState<(typeof FILTERS)[number][0]>("all");
+  const [all, setAll] = useState(false);
+  const matching = [...(filter === "alerts" ? alerted : runs)].sort((a, b) => b.started_at.localeCompare(a.started_at)).filter((r) => filter !== "missed" || missedTags(r).length);
+  const shown = all ? matching : matching.slice(0, SHOWN);
+  const days = new Map<string, RunSummary[]>();
+  for (const r of shown) {
+    const day = cap(dayAndTime(r.started_at).replace(/, [\d:]+ [AP]M$/, ""));
+    days.set(day, [...(days.get(day) ?? []), r]);
+  }
+  if (!runs.length) return <div className="mt-6"><p className="font-medium">Nothing has run yet</p><p className="text-muted">Each search shows up here with what it found.</p></div>;
+  return (
+    <section aria-label="What happened" className="mt-5.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2>What happened</h2>
+        <div role="group" aria-label="Show" className="flex flex-wrap items-center gap-2 text-sm">
+          {FILTERS.map(([value, name]) => <Pill key={value} on={filter === value} onClick={() => setFilter(value)}>{name}</Pill>)}
+          <button type="button" className="link ml-1" onClick={onRefresh}>Refresh</button>
+        </div>
+      </div>
+      {!shown.length && <p className="mt-4 text-muted">{filter === "alerts" ? "No alerts yet." : "Every recent search got an answer."}</p>}
+      {[...days].map(([day, items]) => (
+        <div key={day}>
+          <h3 className="mb-0.5 mt-5.5 text-sm !font-normal text-muted">{day}</h3>
+          {items.map((r) => <Run key={r.id} r={r} />)}
+        </div>
+      ))}
+      {matching.length > shown.length && <Button className="mt-4" onClick={() => setAll(true)}>Show {matching.length - shown.length} more</Button>}
+    </section>
+  );
+}
+
+function Run({ r }: { r: RunSummary }) {
+  return (
+    <details className="run">
+      <summary>
+        <span className="whitespace-nowrap text-sm text-muted">{clock(r.started_at)}</span>
+        <span className="min-w-0 break-words"><Sentence r={r} /></span>
+        <span className="flex flex-wrap justify-end gap-1.5">
+          {r.alerts.length > 0 && <span className="tag alert">You got an alert</span>}
+          {missedTags(r).map((t) => <span key={t} className="tag unknown">{t}</span>)}
+        </span>
+      </summary>
+      <div>
+        <p className="text-muted">{detailText(r)}</p>
+        {[...new Set(r.alerts)].map((a) => { const n = r.alerts.filter((x) => x === a).length; return <p key={a} className="mt-1.5 text-muted">Alert sent{n > 1 && ` ${n} times`}: {a.replace("airline-direct", "confirmed by the airline")}</p>; })}
+        {r.alerts.some((a) => /^[✈↓]/.test(a)) && <p className="mt-1.5 text-sm text-muted">An alert is about specific flights, so its price can differ from the trip’s lowest price above.</p>}
+        {r.detail && <Technical className="mt-1.5" lines={[r.detail]} />}
+        {r.city && r.trip && <Link href={`/trip?name=${encodeURIComponent(r.trip)}`} className="btn mt-3 text-sm">Open {r.trip}</Link>}
+        {!r.city && r.trip && <p className="mt-1.5 text-muted">This trip was deleted. Its history stays here.</p>}
+      </div>
+    </details>
+  );
+}
+
+/** What one run found, as a sentence. In the past tense: an older run's price isn't today's. How many dates got no answer is in the tag beside it. */
+function Sentence({ r }: { r: RunSummary }) {
+  const city = r.city ?? (r.trip ? `${r.trip} (deleted)` : "this trip");
+  const total = r.dates_total + r.one_way_total;
+  const price = (n: number) => <b className="font-semibold">{money(n)}</b>;
+  if (r.status === "running") return r.job === "verify" ? <>Confirming {city} prices with the airlines now.</> : <>Searching {city} now.</>;
+  if (r.status === "skipped") return <>Skipped {city}. Another search for it was still running.</>;
+  if (nothingSaved(r)) return <>Nothing to confirm for {city} yet. Search it first.</>;
+  if (r.status === "failed") return r.detail?.includes("interrupted") ? <>The {city} search stopped before it finished.</> : <>Couldn’t check {city}. Something went wrong, so prices are unknown.</>;
+  if (r.job === "verify") return !r.checked ? <>No {city} prices were confirmed.</>
+    : r.checks_failed === r.checked ? <>Couldn’t check {city} with the airline. Prices are unknown.</>
+    : r.confirmed_price == null && r.one_way_confirmed != null ? <>{city} was {price(r.one_way_confirmed)} one way from the airline.</>
+    : r.confirmed_price != null ? <>The lowest airline price for {city} was {price(r.confirmed_price)}.</> : <>Checked {plural(r.checked, "option")} for {city}. No airline price was confirmed.</>;
+  if (!total) return <>{city} had no dates left to search.</>;
+  if (failedAll(r)) return <>Couldn’t check {total === 1 ? city : `any of the ${total} ${city} date choices`}{r.job === "track" && !r.checked && ", so there was nothing to confirm"}. Prices are unknown.</>;
+  const found = r.confirmed_price ?? r.price, before = r.confirmed_price != null ? r.previous_confirmed : r.previous_price;
+  if (found == null) return r.dates_total ? <>Nothing for {city} fits your rules.</> : r.one_way_confirmed != null ? <>{city} was {price(r.one_way_confirmed)} one way from the airline.</> : <>Checked {plural(total, "one-way date")} for {city}.</>;
+  const lowest = <>The lowest {r.confirmed_price != null && "airline "}price for {city}</>, seller = r.confirmed_price != null ? "" : ", seller not confirmed";
+  const move = before == null ? 0 : Math.round(found) - Math.round(before);
+  if (before == null) return <>{lowest} was {price(found)}{seller}.</>;
+  if (!move) return <>{lowest} was still {price(found)}{seller}.</>;
+  return <>{lowest} {move < 0 ? "dropped" : "rose"} to {price(found)}{seller}, {money(Math.abs(move))} {move < 0 ? "less" : "more"} than last time.</>;
+}
+
+function detailText(r: RunSummary): string {
+  const failed = r.dates_failed + r.one_way_failed;
+  const searched = list([r.dates_total && plural(r.dates_total, "date choice"), r.one_way_total && plural(r.one_way_total, "one-way date")].filter((x) => typeof x === "string"));
+  return [
+    r.trigger === "schedule" ? "Automatic search." : r.job === "verify" ? "You asked to confirm prices." : "You started this search.",
+    searched && `Searched ${searched}.`,
+    failed > 0 && `${failed} got no answer, so ${failed === 1 ? "that price is" : "those prices are"} unknown.`,
+    notConfirmed(r) && `Prices weren’t confirmed with the airline, because ${notConfirmed(r)}.`,
+    r.checked > 0 && `Checked ${plural(r.checked, "option")} with the airline.`,
+    r.reused > 0 && `${r.reused === 1 ? "One earlier airline check was" : `${r.reused} earlier airline checks were`} still valid, so ${r.reused === 1 ? "it was" : "they were"} used again.`,
+    r.one_way_confirmed != null && r.dates_total > 0 && `The lowest one-way airline price was ${money(r.one_way_confirmed)}.`,
+    r.checks_failed > 0 && `${r.checks_failed === 1 ? "One of those checks" : `${r.checks_failed} of those checks`} got no answer, so ${r.checks_failed === 1 ? "that airline price is" : "those airline prices are"} unknown.`,
+    r.status !== "running" && `${r.serp_calls ? plural(r.serp_calls, "paid check") : "No paid checks"} used${r.backup_searches ? `, ${r.backup_searches} to fill in failed free searches` : ""}.`,
+  ].filter(Boolean).join(" ");
 }

@@ -44,6 +44,13 @@ CREATE TABLE IF NOT EXISTS alerts (
 CREATE TABLE IF NOT EXISTS quotes (
   id INTEGER PRIMARY KEY, trip TEXT, depart TEXT, ret TEXT, price REAL, seller TEXT, note TEXT,
   freshness TEXT, created_at TEXT, flights TEXT);
+CREATE INDEX IF NOT EXISTS offers_run ON offers (run_id, depart, ret);
+CREATE INDEX IF NOT EXISTS pair_results_run ON pair_results (run_id);
+CREATE INDEX IF NOT EXISTS searches_run ON searches (run_id);
+CREATE INDEX IF NOT EXISTS outbound_results_run ON outbound_results (run_id);
+CREATE INDEX IF NOT EXISTS inbound_results_run ON inbound_results (run_id);
+CREATE INDEX IF NOT EXISTS verifications_trip ON verifications (trip, checked_at);
+CREATE INDEX IF NOT EXISTS oneway_verifications_trip ON oneway_verifications (trip, checked_at);
 """
 
 
@@ -154,14 +161,16 @@ class Store:
         rows = self.db.execute("SELECT body FROM trips ORDER BY name").fetchall()
         return {t.name: t for t in (TripConfig.model_validate_json(r[0]) for r in rows)}
 
-    def save_trip(self, trip: TripConfig) -> None:
+    def save_trip(self, trip: TripConfig, *, create_only: bool = False) -> bool:
+        conflict = "DO NOTHING" if create_only else "DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at"
         with self.db:
-            self.db.execute("INSERT INTO trips (name, body, updated_at) VALUES (?,?,?) ON CONFLICT(name) DO UPDATE "
-                            "SET body = excluded.body, updated_at = excluded.updated_at",
-                            (trip.name, json.dumps(trip.to_json()), datetime.now().isoformat(timespec="seconds")))
+            row = self.db.execute(f"INSERT INTO trips (name, body, updated_at) VALUES (?,?,?) "
+                                  f"ON CONFLICT(name) {conflict}",  # noqa: S608 — fixed SQL clauses
+                                  (trip.name, json.dumps(trip.to_json()), datetime.now().isoformat(timespec="seconds")))
+        return row.rowcount == 1
 
     def rename_trip(self, old: str, new: str) -> None:
-        """Rename a trip and carry its history (runs, checks, jobs, quotes) over to the new name."""
+        """Rename a trip and carry its history (runs, checks, jobs, quotes, alerts) over to the new name."""
         if old == new:
             return
         if self.db.execute("SELECT 1 FROM trips WHERE name = ?", (new,)).fetchone():
@@ -173,8 +182,12 @@ class Store:
         with self.db:
             self.db.execute("UPDATE trips SET name = ?, body = ?, updated_at = ? WHERE name = ?",
                             (new, json.dumps(body), datetime.now().isoformat(timespec="seconds"), old))
-            for table in ("runs", "pair_results", "verifications", "oneway_verifications", "job_runs", "quotes"):
+            for table in ("runs", "pair_results", "verifications", "oneway_verifications", "job_runs", "quotes", "alerts"):
                 self.db.execute(f"UPDATE {table} SET trip = ? WHERE trip = ?", (new, old))  # noqa: S608 — fixed table names
+            # Alert keys (alerts.py) hold the trip's name too. Left as they were, the same deal would alert again.
+            self.db.execute("UPDATE OR REPLACE alerts SET key = kind || ':' || :new || substr(key, length(kind || ':' || :old) + 1) "
+                            "WHERE trip = :new AND substr(key, 1, length(kind || ':' || :old || ':')) = kind || ':' || :old || ':'",
+                            {"new": new, "old": old})
 
     def delete_trip(self, name: str) -> None:
         with self.db:
@@ -214,10 +227,13 @@ class Store:
                             "WHERE id = ?", (datetime.now().isoformat(timespec="seconds"), status, detail[:4000],
                                              serp_calls, run_id, job_id))
 
-    def job_runs(self, limit: int = 50, trip: str | None = None) -> list[dict]:
-        q, args = "SELECT * FROM job_runs", []
+    def job_runs(self, limit: int = 50, trip: str | None = None, alerted: bool = False) -> list[dict]:
+        """Newest first. `alerted`: only runs that sent an alert."""
+        q, args = "SELECT * FROM job_runs WHERE 1", []
         if trip:
-            q, args = q + " WHERE trip = ?", [trip]
+            q, args = q + " AND trip = ?", [trip]
+        if alerted:
+            q += " AND detail LIKE '%alert sent: %'"
         return [dict(r) for r in self.db.execute(q + " ORDER BY id DESC LIMIT ?", (*args, limit))]
 
     def job_run(self, job_id: int) -> dict | None:

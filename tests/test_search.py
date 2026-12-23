@@ -132,3 +132,23 @@ def test_inbound_only_date_reuses_return_search_and_keeps_source_error():
     assert [d for d, _ in res.inbound_only] == t.inbound_dates
     assert prov.calls.count(('ow', 'DEN', date(2038, 1, 10))) == 1
     assert res.inbound_only[1][1].status == 'source_error'
+
+
+class EveningProvider(FakeProvider):
+    """More cheap daytime flights than the search keeps, plus one dearer after-work departure."""
+
+    def search_one_way(self, origin, dest, day, *, max_stops):
+        if origin != "BOS":
+            offers = [offer(itin(seg("DL900", origin, dest, f"{day}T17:00", f"{day}T22:00")), price=100)]
+        else:
+            offers = [offer(itin(seg(f"DL{i}", origin, dest, f"{day}T09:{i:02}", f"{day}T12:00")), price=101 + i) for i in range(16)]
+            offers.append(offer(itin(seg("DL800", origin, dest, f"{day}T18:30", f"{day}T21:30")), price=140))
+        return SearchOutcome.success(self.name, "one_way", {}, offers)
+
+
+def test_a_dearer_flight_that_saves_a_pto_day_is_not_cut_before_ranking():
+    t = trip()
+    t.outbound = LegPrefs()
+    pair = run_trip_search(t, EveningProvider(), CarryOnRules(), include_round_trip=False, today=date(2026, 12, 4)).pairs[0]
+    assert (pair.best.offer.price, pair.best.value.pto_days) == (240, 0)
+    assert min(e.offer.price for e in pair.passing) == 201  # the cheapest are still kept

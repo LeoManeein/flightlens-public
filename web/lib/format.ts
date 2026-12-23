@@ -25,3 +25,31 @@ export function stay(h: number | null | undefined): string {
   const total = Math.round(h);  // round first so 71.9 h reads "3d 0h", not "2d 24h"
   return total >= 48 ? `${Math.floor(total / 24)}d ${total % 24}h` : `${total}h`;
 }
+
+export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** "Jan 1" */
+export const monthDay = (iso: string) => new Date(`${iso.slice(0, 10)}T12:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+export const weekday = (iso: string, style: "short" | "long" = "short") => new Date(`${iso.slice(0, 10)}T12:00:00`).toLocaleDateString("en-US", { weekday: style });
+export const nights = (t: { depart: string; ret: string }) => Math.round((Date.parse(t.ret) - Date.parse(t.depart)) / 864e5);
+
+/** "7 h 40 min" */
+export const longDur = (min: number) => [Math.floor(min / 60) && `${Math.floor(min / 60)} h`, min % 60 && `${min % 60} min`].filter(Boolean).join(" ") || "0 min";
+
+/** "7 AM", "7:30 AM" from "07:00" or an ISO date and time */
+export function clock(time: string): string {
+  const [h, m] = (time.includes("T") ? time.slice(11) : time).split(":").map(Number);
+  return `${h % 12 || 12}${m ? `:${String(m).padStart(2, "0")}` : ""} ${h < 12 ? "AM" : "PM"}`;
+}
+
+/** "today, 7 AM", "tomorrow, 7 AM" or "Fri, Jan 1, 7 AM" */
+export function dayAndTime(iso: string): string {
+  const t = new Date(iso);
+  const time = clock(`${t.getHours()}:${t.getMinutes()}`);
+  const start = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((start(t) - start(new Date())) / 864e5);
+  const name = days === 0 ? "today" : days === 1 ? "tomorrow" : days === -1 ? "yesterday" : t.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+  return `${name}, ${time}`;
+}
+
+export const list = (items: string[]) => items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;

@@ -49,7 +49,25 @@ export type Job = {
   status: "running" | "ok" | "partial" | "failed" | "skipped"; detail: string | null; serp_calls: number; run_id: number | null;
 };
 
+/** What one run found (summary.py). Prices are what it found then, not today's. */
+export type RunSummary = Job & {
+  city: string | null; dates_total: number; dates_failed: number; one_way_total: number; one_way_failed: number; backup_searches: number;
+  price: number | null; previous_price: number | null; checked: number; reused: number; checks_failed: number; confirmed_price: number | null; one_way_confirmed: number | null; previous_confirmed: number | null;
+  alerts: string[];
+};
+
+export type Place = { code: string; city: string | null; lat: number | null; lon: number | null };
+/** The price shown for one choice of dates. `confirmed`: a current check found the airline itself selling at this price.
+ *  `rank_price` and `rank_cost` decided its place in the list; they come from the search price when that one ranks better. */
+export type Pick = {
+  price: number; confirmed: boolean; at: string; provider: string; carry_on: string; ticketing: Offer["ticketing"]; carriers: string[];
+  rank_price: number; rank_cost: number; pto_days: number; stay_hours: number | null; days_there: number | null;
+};
+
 export type TripSummary = {
+  from: Place; to: Place; best: (Pick & { depart: string; ret: string }) | null; dates: { total: number; failed: number }; dates_left: boolean;
+  one_way: { total: number; failed: number; price: number | null };
+  recent: { at: string; price: number | null; confirmed: number | null }[];
   trip: Trip; last_search: string | null; best_price: number | null; best_verified_price: number | null; last_job: Job | null;
   price_to_beat: Beat | null;
 };
@@ -68,7 +86,7 @@ export type Offer = {
 export type OfferCheck = { status: string; price: number | null; fares: string | null; checked_at: string; outdated: boolean; carry_on?: string };
 export type Pair = {
   depart: string; ret: string; status: string; errors: string[]; options: Offer[]; needs_fare: Offer[]; rejected: Offer[];
-  depart_holiday: string | null; ret_holiday: string | null;
+  depart_holiday: string | null; ret_holiday: string | null; pick: Pick | null;
   verified: {
     price: number; fares: string | null; checked_at: string; search_price: number; search_carry_on: string; carry_on: string; offer: Offer;
     links: { label: string; url: string }[]; effective_cost: number | null;
@@ -93,10 +111,10 @@ export type Results = {
   inbound_only: { depart: string; status: string; error: string | null; options: Offer[] }[];
   verifications: Verification[]; searches?: { kind: string; status: string; error: string | null }[];
   reference: { price: number; description: string; observed: string | null }[]; target_price?: number | null;
-  price_to_beat: Beat | null; watched: WatchStatus[];
+  price_to_beat: Beat | null; watched: WatchStatus[]; from: Place; to: Place;
 };
 export type History = {
-  runs: { id: number; started_at: string; best_price: number | null; best_verified: number | null }[];
+  runs: { id: number; started_at: string; best_price: number | null; best_verified: number | null; failed: boolean; dates_failed: number }[];
   quotes: { id: number; depart: string; ret: string; price: number; seller: string; note: string | null; created_at: string; flights: string | null }[];
 };
 export type Budget = {
@@ -109,6 +127,14 @@ export class ApiError extends Error {
   constructor(public status: number, public body: unknown) {
     super(typeof body === "object" && body && "detail" in body ? JSON.stringify((body as { detail: unknown }).detail) : `HTTP ${status}`);
   }
+}
+
+/** What went wrong, one line per problem. The API names the field when a value isn't allowed. */
+export function problems(e: unknown): string[] {
+  const detail = e instanceof ApiError ? (e.body as { detail?: unknown })?.detail : null;
+  if (Array.isArray(detail)) return detail.map((d: { loc: (string | number)[]; msg: string }) => `${d.loc.filter((l) => l !== "body").join(" ").replace(/_/g, " ")}: ${d.msg}`);
+  if (typeof detail === "string") return [detail];
+  return [e instanceof ApiError ? `FlightLens answered with an error (${e.status}).` : "FlightLens didn’t answer. Check that it’s running, then try again."];
 }
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
@@ -134,6 +160,7 @@ export async function waitForJob(id: number, onUpdate?: (j: Job) => void): Promi
   }
 }
 
-export type WorkCalendar = { country: string; subdiv: string | null; extra_days_off: string[]; worked_holidays: string[] };
+export type WorkCalendar = { country: string; subdiv: string | null; extra_days_off: string[]; worked_holidays: string[];
+  free_from: string | null; back_by: string | null };
 
 export type SentAlert = { key: string; kind: string; trip: string | null; price: number | null; title: string; sent_at: string };

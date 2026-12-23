@@ -13,6 +13,11 @@ def flights_text(offer: CashOffer) -> str:
     return " / ".join(" ".join(s.code for s in it.segments) for it in offer.itineraries)
 
 
+def option_key(depart: str, ret: str, flights: str) -> str:
+    """One choice of flights. The dates count: the same flight numbers fly every week."""
+    return f"{depart} {ret} {flights}"
+
+
 def matches_watch(offer: CashOffer, w: WatchedOption) -> bool:
     its = offer.itineraries
     if [s.code for s in its[0].segments] != w.out_flights or its[0].depart.date() != w.out_date:

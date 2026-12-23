@@ -18,6 +18,8 @@ Flight search that ranks trips by what they really cost: the fare, the vacation 
 
   Weekends, public holidays and your own days off don't use PTO.
 - **Confirms the seller.** A search price may come from an agency or leave out a bag, so shortlisted options are checked for the airline's own price and what that fare includes.
+- **Fills in the trip form from a description** (optional). The assistant uses the OpenAI API. It only proposes values, and you save the trip.
+- **Keeps going when the free search fails.** Scheduled runs can fill the gaps with a few paid searches, inside the same budget.
 - **Tracks prices** on a schedule and sends Discord alerts when an airline-direct fare beats your best known price.
 
 ## How it works
@@ -29,7 +31,7 @@ flowchart LR
   API --> S[Search and ranking]
   J[Scheduler] --> S
   S --> F[Google Flights via Fli]
-  S --> V[SerpApi seller check]
+  S --> V[SerpApi seller check and backup]
   S --> DB[(SQLite)]
   J --> D[Discord alerts]
 ```
@@ -40,6 +42,8 @@ One process serves the dashboard, the API and the scheduler. A few decisions wor
 |---|---|
 | A failed search is a `SOURCE_ERROR`, never "no flights" | [`search.py`](src/flightlens/search.py), [`fli_provider.py`](src/flightlens/providers/fli_provider.py) |
 | Paid checks run only when a price moved or the last check is old, within a monthly budget and reserve | [`recheck.py`](src/flightlens/recheck.py), [`budget.py`](src/flightlens/budget.py) |
+| Paid searches stand in for failed free ones, up to a limit | [`serpapi_provider.py`](src/flightlens/providers/serpapi_provider.py) |
+| The language model never touches prices or ranking: it proposes form values, and code checks each one | [`assistant.py`](src/flightlens/assistant.py) |
 | Requests are spaced 2–4 seconds apart, after bursts of searches were throttled | [`fli_provider.py`](src/flightlens/providers/fli_provider.py) |
 | Fares rejected only for a missing carry-on still get checked, because a higher fare may include one | [`verifier.py`](src/flightlens/verify/verifier.py) |
 | When hosted, sign-in fails closed: missing settings block access instead of allowing it | [`auth.py`](src/flightlens/web/auth.py) |
@@ -89,11 +93,12 @@ cp .env.example .env
 
 Install and start it as shown in [Run it](#run-it). Skip the `import` line if you don't want the example trips.
 
-**2. Add keys (both optional).** Put them in `.env`, then restart the app.
+**2. Add keys (all optional).** Put them in `.env`, then restart the app.
 
 | Key | What it adds | Where to get it |
 |---|---|---|
-| `SERPAPI_API_KEY` | Seller checks: the airline's own price and what the fare includes | Create an account at [serpapi.com](https://serpapi.com), then copy the key from [Manage API key](https://serpapi.com/manage-api-key) |
+| `SERPAPI_API_KEY` | Seller checks (the airline's own price and what the fare includes) and backup searches | Create an account at [serpapi.com](https://serpapi.com), then copy the key from [Manage API key](https://serpapi.com/manage-api-key) |
+| `OPENAI_API_KEY` | The trip assistant. Your messages, the form and your trip names go to OpenAI | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) |
 | `DISCORD_WEBHOOK_URL` | Price alerts | In Discord: channel settings → Integrations → Webhooks → New Webhook → Copy Webhook URL |
 
 Without them, search and ranking still work. Set **Settings → SerpApi budget** to match your plan (the default cap is 250 searches a month), and use **Send test alert** to check Discord.
@@ -126,6 +131,8 @@ TZ=America/New_York
 
 Then point a Cloudflare Tunnel at `http://localhost:8000`. If the team domain or audience tag is missing, every page except `/health` is refused.
 
+**6. Search from home (optional, macOS).** Google often answers a hosted server with blank pages, but not a home connection. `flightlens home` runs on your Mac, picks up the server's free searches and sends the results back. In Cloudflare, create a service token and add a Service Auth policy for it to the app. Set `FLIGHTLENS_URL`, `HOME_ACCESS_CLIENT_ID` and `HOME_ACCESS_CLIENT_SECRET` in the Mac's `.env`, then run `scripts/home_search.sh install`. The token can only reach the home search routes. While the Mac is asleep, the server searches by itself.
+
 ## Tests
 
 ```bash
@@ -139,6 +146,7 @@ The tests run offline. Their routes, flight numbers and fares are invented.
 
 - Trips and settings live in a local SQLite database that is never committed. An export holds your travel plans, so keep it private.
 - The server binds to localhost. Don't expose it without sign-in: anyone who can reach the API can edit trips and spend your SerpApi searches.
+- Airports come from [OurAirports](https://ourairports.com/data/) (public domain), and the font is Geist (SIL Open Font License).
 - The carry-on table in `config/carry_on.yaml` is a best effort. Check the airline's page before you book.
 - FlightLens never books anything or stores airline logins.
 - This is a personal project for personal use. It reads Google Flights through [Fli](https://github.com/punitarani/fli), an unofficial library that can break at any time, and isn't affiliated with Google or any airline.

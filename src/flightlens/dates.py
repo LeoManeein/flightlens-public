@@ -7,7 +7,8 @@ from flightlens.workdays import WorkCalendar
 
 
 def expand_date_pairs(spec: DateSpec, today: date | None = None, cal: WorkCalendar | None = None) -> list[tuple[date, date]]:
-    """Expand weekday patterns over [start, end] plus explicit pairs; skip past/excluded departures.
+    """Expand weekday patterns over [start, end] plus explicit pairs; skip past/excluded departures
+    and reversed pairs.
     With a calendar and `extend_through_holidays`, a return on a day off also gets a pair returning
     on the last day of that long weekend (e.g. Sun → MLK Monday)."""
     today = today or date.today()
@@ -26,7 +27,7 @@ def expand_date_pairs(spec: DateSpec, today: date | None = None, cal: WorkCalend
     excluded = set(spec.exclude_dates)
     seen, out = set(), []
     for dep, ret in pairs:
-        if dep < today or dep in excluded or ret in excluded or (dep, ret) in seen:
+        if dep < today or ret < dep or dep in excluded or ret in excluded or (dep, ret) in seen:
             continue
         seen.add((dep, ret))
         out.append((dep, ret))

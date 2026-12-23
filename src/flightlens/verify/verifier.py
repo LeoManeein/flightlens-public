@@ -74,7 +74,10 @@ class Verification(BaseModel):
 
     @property
     def fares(self) -> str:
-        return " + ".join(f"{t.chosen.seller} {t.chosen.fare_name or ''}".strip() for t in self.tickets if t.chosen)
+        def name(q: FareQuote) -> str:  # some fare names already start with the airline: "Delta Main Basic"
+            fare = q.fare_name or ""
+            return fare if fare.lower().startswith(q.seller.lower()) else f"{q.seller} {fare}".strip()
+        return " + ".join(name(t.chosen) for t in self.tickets if t.chosen)
 
 
 def calls_needed(offer: CashOffer) -> int:

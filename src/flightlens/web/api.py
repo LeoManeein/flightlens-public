@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -20,15 +21,19 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
-from flightlens import services
+from flightlens import assistant, home, services
+from flightlens.airports import place
 from flightlens.budget import BudgetSettings
-from flightlens.config import TripConfig
+from flightlens.config import DateSpec, TripConfig
+from flightlens.dates import expand_date_pairs
 from flightlens.filters import Evaluation, evaluate_offer
 from flightlens.links import booking_links
-from flightlens.models import CashOffer, Itinerary
+from flightlens.models import CashOffer, Itinerary, SearchOutcome
+from flightlens.summary import job_summary, pick, run_prices, trip_summary
 from flightlens.watch import matches_watch, price_to_beat
 from flightlens.workdays import WorkCalendar
 
+HOME_ROUTES = re.compile(r"/api/home/(next|searches/[0-9a-f]{32})")  # all a service token may reach
 UI_DIR = Path(__file__).parents[3] / "web" / "out"
 CHECK_WINDOW = timedelta(hours=48)  # seller checks shown/counted as current
 
@@ -110,6 +115,8 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
                 request.state.identity = verifier.verify(token)
             except (jwt.PyJWTError, jwt.PyJWKClientError):
                 return Response("Access token rejected.", status_code=403)
+            if not request.state.identity.get("email") and not HOME_ROUTES.fullmatch(request.url.path):
+                return Response("This token only runs home searches.", status_code=403)
             if request.method not in ("GET", "HEAD") and not _same_origin(request):
                 return Response("Cross-site request refused.", status_code=403)
             return await call_next(request)
@@ -140,7 +147,7 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
     @app.get("/api/trips")
     def list_trips():
         s = store()
-        out = []
+        out, cal = [], services.work_calendar(s)
         latest_jobs = {}
         for j in s.job_runs(limit=200):
             latest_jobs.setdefault(j["trip"], j)
@@ -148,10 +155,12 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
             run = s.db.execute("SELECT id, started_at FROM runs WHERE trip = ? ORDER BY id DESC LIMIT 1", (t.name,)).fetchone()
             best = s.db.execute("SELECT MIN(best_price) FROM pair_results WHERE run_id = ?", (run["id"],)).fetchone()[0] if run else None
             # Same rule as the trip page: only checks on flights the latest search lists, not below today's lowest fare.
-            ver = min((p["verified"]["price"] for p in results(t.name)["pairs"] if p["verified"]), default=None) if run else None
+            res = results(t.name)
+            ver = min((p["verified"]["price"] for p in res["pairs"] if p["verified"]), default=None)
             out.append({"trip": t.to_json(), "last_search": run["started_at"] if run else None, "best_price": best,
                         "price_to_beat": beat_json(s, t),
-                        "best_verified_price": ver, "last_job": latest_jobs.get(t.name)})
+                        "best_verified_price": ver, "last_job": latest_jobs.get(t.name),
+                        **trip_summary(s.db, t, res, cal)})
         return out
 
     @app.get("/api/trips/{name}")
@@ -159,13 +168,18 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         return trip_or_404(store(), name).to_json()
 
     @app.put("/api/trips/{name}")
-    def put_trip(name: str, body: dict):
+    def put_trip(name: str, body: dict, request: Request):
         body = {**body, "name": name}
         try:
             trip = TripConfig.model_validate(body)
         except ValidationError as e:
             raise HTTPException(422, json.loads(e.json(include_url=False))) from None
-        store().save_trip(trip)
+        s = store()
+        create_only = request.headers.get("if-none-match") == "*"
+        if create_only:
+            services.all_trips(s, paths)  # make seed trips visible before checking for a conflict
+        if not s.save_trip(trip, create_only=create_only):
+            raise HTTPException(412, f"A trip named {name!r} already exists. Choose a different name.")
         reload_schedule()
         return trip.to_json()
 
@@ -182,6 +196,32 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
             raise HTTPException(409, str(e)) from None
         reload_schedule()
         return trip_or_404(s, new).to_json()
+
+    @app.post("/api/trip-dates")
+    def trip_dates(dates: DateSpec):
+        """The round trips these dates would search, for the form's live list. Same code as the search."""
+        cal = services.work_calendar(store())
+        try:
+            plain = set(expand_date_pairs(dates.model_copy(update={"extend_through_holidays": False}), cal=cal))
+            pairs = expand_date_pairs(dates, cal=cal)
+        except OverflowError:
+            raise HTTPException(422, "a date is out of range") from None
+        return {"trips": [{"depart": dep.isoformat(), "ret": ret.isoformat(),
+                           "long_weekend": None if (dep, ret) in plain else cal.holiday_name(ret) or "Long weekend"}
+                          for dep, ret in pairs]}
+
+    @app.post("/api/trip-assistant")
+    def trip_assistant(body: assistant.ChatRequest):
+        """Chat beside the trip form: returns proposed field changes. Nothing is saved here."""
+        client = assistant.make_client(services.openai_key(paths))
+        if client is None:
+            raise HTTPException(503, "The assistant isn't set up: add OPENAI_API_KEY. The form still works without it.")
+        try:
+            with client:
+                s = store()
+                return assistant.respond(client, body, set(services.all_trips(s, paths)), services.work_calendar(s))
+        except assistant.AssistantError as e:
+            raise HTTPException(502, f"{e} The form still works without it.") from None
 
     @app.get("/api/settings/defaults")
     def get_defaults():
@@ -239,7 +279,8 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         today = date.today()
         upcoming = [{"date": (today + timedelta(days=i)).isoformat(), "name": cal.holiday_name(today + timedelta(days=i))}
                     for i in range(days) if cal.holiday_name(today + timedelta(days=i))]
-        return {"calendar": cal.model_dump(mode="json"), "upcoming": upcoming}
+        return {"calendar": cal.model_dump(mode="json"), "upcoming": upcoming,
+                "worked": [{"date": d.isoformat(), "name": cal.public_holiday(d)} for d in sorted(cal.worked_holidays)]}
 
     @app.put("/api/settings/calendar")
     def put_calendar(cal: WorkCalendar):
@@ -260,14 +301,16 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
 
     # ---- results -------------------------------------------------------------------------------
     @app.get("/api/trips/{name}/results")
-    def results(name: str, rejected: int = 5):
+    def results(name: str, rejected: int = 5, full: str | None = None):
+        """`full` ("2027-01-15|2027-01-18") lists every flight for those dates instead of the best few."""
         s = store()
         t = trip_or_404(s, name)
         run = s.db.execute("SELECT * FROM runs WHERE trip = ? ORDER BY id DESC LIMIT 1", (name,)).fetchone()
         if not run:
             return {"run": None, "pairs": [], "outbound_only": [], "inbound_only": [], "verifications": [],
                     "reference": [r.model_dump() for r in t.reference_observations],
-                    "price_to_beat": beat_json(s, t), "watched": [], "target_price": t.target_price}
+                    "price_to_beat": beat_json(s, t), "watched": [], "target_price": t.target_price,
+                    "from": place(t.origin), "to": place(t.destination)}
         # Re-evaluate stored offers against the trip's CURRENT rules and calendar, so edits apply at once.
         rules, cal = services.rules(paths), services.work_calendar(s)
         legs = [t.outbound, t.return_]
@@ -292,12 +335,14 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
             elif status == "no_match" and passing:
                 status = "ok"
             dep, ret = datetime.fromisoformat(pr["depart"]).date(), datetime.fromisoformat(pr["ret"]).date()
+            every = full == f"{pr['depart']}|{pr['ret']}"
+            top, few = (None, None) if every else (8, rejected)
             pairs.append({
                 "depart": pr["depart"], "ret": pr["ret"], "status": status, "errors": json.loads(pr["errors"] or "[]"),
                 "depart_holiday": cal.holiday_name(dep), "ret_holiday": cal.holiday_name(ret),
-                "options": [evaluation_json(e) for e in passing[:8]],
-                "needs_fare": [evaluation_json(e) for e in needs_fare[:rejected]],
-                "rejected": [evaluation_json(e) for e in failing[:rejected]],
+                "options": [evaluation_json(e) for e in passing[:top]],
+                "needs_fare": [evaluation_json(e) for e in needs_fare[:few]],
+                "rejected": [evaluation_json(e) for e in failing[:few]],
                 "n_passing": len(passing), "n_needs_fare": len(needs_fare), "n_rejected": len(failing)})
         pairs.sort(key=lambda p: (p["options"][0]["effective_cost"] if p["options"] else float("inf")))
         latest: dict[str, dict] = {}  # newest check per option in the window; older attempts stay in the database
@@ -351,7 +396,7 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
             p["verified"] = {"price": best["verified_price"], "fares": best["fares"], "checked_at": best["checked_at"],
                              "search_price": search_eval(best).offer.price, "search_carry_on": search_eval(best).carry_on,
                              "carry_on": best["carry_on"], "offer": best["offer"], "links": best["offer"]["links"],
-                             "effective_cost": best["effective_cost"]} if best else None
+                             **{k: best[k] for k in ("effective_cost", "pto_days", "stay_hours", "days_there")}} if best else None
             older = min((v for v in ok if v not in current), key=lambda v: v["verified_price"], default=None)
             p["older_check"] = {"price": older["verified_price"], "fares": older["fares"], "checked_at": older["checked_at"],
                                 "why": f"lowest fare now ${search_eval(older).offer.price:.0f}" if search_eval(older)
@@ -360,6 +405,7 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
                                 "in_search": search_eval(older) is not None, "carry_on": older["carry_on"],
                                 "offer": older["offer"], "links": older["offer"]["links"]} \
                 if older and (not best or older["verified_price"] < best["verified_price"]) else None
+            p["pick"] = pick(p)
         # Rank date pairs by their best value, using the airline-direct price where one was checked.
         def pair_value(p):
             vals = [o["effective_cost"] for o in p["options"][:1] if o["effective_cost"] is not None]
@@ -414,16 +460,16 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         return {"run": dict(run), "pairs": pairs, "outbound_only": outbound_only, "inbound_only": inbound_only,
                 "verifications": vers, "searches": searches,
                 "price_to_beat": beat_json(s, t), "watched": watched,
-                "reference": [r.model_dump() for r in t.reference_observations], "target_price": t.target_price}
+                "reference": [r.model_dump() for r in t.reference_observations], "target_price": t.target_price,
+                "from": place(t.origin), "to": place(t.destination)}
 
     @app.get("/api/trips/{name}/history")
     def history(name: str):
         s = store()
-        trip_or_404(s, name)
-        runs = [dict(r) for r in s.db.execute(
-            """SELECT r.id, r.started_at, MIN(pr.best_price) AS best_price,
-                      (SELECT MIN(v.verified_price) FROM verifications v WHERE v.run_id = r.id AND v.status = 'verified') AS best_verified
-               FROM runs r LEFT JOIN pair_results pr ON pr.run_id = r.id WHERE r.trip = ? GROUP BY r.id ORDER BY r.id""", (name,))]
+        trip = trip_or_404(s, name)
+        runs = [{"id": r["id"], "started_at": r["at"], "best_price": r["price"], "best_verified": r["confirmed"],
+                 "failed": bool(r["failed"]), "dates_failed": r["missed"] or 0}
+                for r in run_prices(s.db, name, trip.monitor.recheck_after_days)]
         return {"runs": runs, "pairs": s.best_price_history(name), "quotes": s.quotes(name)}
 
     @app.post("/api/trips/{name}/quotes")
@@ -452,8 +498,16 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         return s.job_run(job_id)
 
     @app.get("/api/jobs")
-    def jobs(limit: int = 50, trip: str | None = None):
-        return {"runs": store().job_runs(limit=limit, trip=trip), "upcoming": scheduler.upcoming() if scheduler else []}
+    def jobs(limit: int = 50, trip: str | None = None, alerts: bool = False):
+        s = store()
+        trips = services.all_trips(s, paths)
+        runs = [j | job_summary(s.db, j, trips.get(j["trip"])) for j in s.job_runs(limit=limit, trip=trip, alerted=alerts)]
+        upcoming = scheduler.upcoming() if scheduler else []
+        for u in upcoming:
+            at = datetime.fromisoformat(u["next_run"]).astimezone().replace(tzinfo=None) if u["next_run"] else datetime.now()
+            u["trip_limit"] = trips[u["trip"]].monitor.max_calls_per_run if u["trip"] in trips else 0
+            u["paid_limit"] = services.scheduled_limit(s, paths, trips[u["trip"]], at) if u["trip"] in trips else 0
+        return {"runs": runs, "upcoming": upcoming}
 
     @app.get("/api/jobs/{job_id}")
     def job(job_id: int):
@@ -461,6 +515,27 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         if not j:
             raise HTTPException(404)
         return j
+
+    # ---- home searches (home.py) ---------------------------------------------------------------
+    @app.get("/api/home")
+    def home_status():
+        seen = home.QUEUE.last_seen
+        return {"online": home.QUEUE.online(), "last_seen": seen.isoformat(timespec="seconds") if seen else None}
+
+    @app.get("/api/home/next")
+    def home_next():
+        return home.QUEUE.next()
+
+    @app.post("/api/home/searches/{search_id}")
+    def home_answer(search_id: str, outcome: SearchOutcome):
+        search = home.QUEUE.search(search_id)
+        if search is None:
+            raise HTTPException(409, "nobody is waiting for this search")
+        if why := search.mismatch(outcome):
+            raise HTTPException(422, why)
+        if not home.QUEUE.answer(search_id, outcome):
+            raise HTTPException(409, "nobody is waiting for this search")
+        return {"ok": True}
 
     # ---- budget & settings ---------------------------------------------------------------------
     @app.get("/api/budget")
@@ -491,13 +566,16 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
     if UI_DIR.exists():
         app.mount("/_next", StaticFiles(directory=UI_DIR / "_next"), name="next-assets")
 
+        # Each build renames its style and script files, so a page kept from before a deploy would load without them.
+        fresh = {"Cache-Control": "no-cache"}
+
         @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
         def ui(path: str):
             if path.startswith("api/"):
                 raise HTTPException(404)
             for candidate in (UI_DIR / path, UI_DIR / f"{path}.html", UI_DIR / path / "index.html"):
                 if candidate.is_file() and UI_DIR in candidate.resolve().parents:
-                    return FileResponse(candidate)
-            return FileResponse(UI_DIR / "index.html")
+                    return FileResponse(candidate, headers=fresh)
+            return FileResponse(UI_DIR / "index.html", headers=fresh)
 
     return app

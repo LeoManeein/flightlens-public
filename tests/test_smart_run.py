@@ -97,3 +97,35 @@ def test_scheduled_category_selection_skips_unchanged_before_allocating_budget(t
                                                    gate=lambda e: (True, ''),
                                                    oneway_gate=lambda e: (e.offer.key != old.offer.key, 'unchanged'))
     assert len(skipped) == 1 and [v.offer.key for v in vs] == [new.offer.key]
+
+
+def test_alerts_remembered_without_dates_go_to_the_dates_they_were_sent_for(tmp_path):
+    """Alerts used to be remembered by flight numbers alone, which other weekends share."""
+    from conftest import itin, seg
+
+    from flightlens.alerts import AlertEngine
+    from flightlens.models import CarryOn
+    from flightlens.verify.verifier import FareQuote, TicketCheck, Verification, VerifyStatus
+    from flightlens.watch import flights_text, option_key
+
+    _, store, _ = setup(tmp_path)
+
+    def save(depart, ret, price, at):
+        o = offer(itin(seg("DL313", "BOS", "DEN", f"{depart}T08:00", f"{depart}T11:00")),
+                  itin(seg("AA786", "DEN", "BOS", f"{ret}T12:00", f"{ret}T19:00")), price=price)
+        q = FareQuote(seller="Delta", airline_direct=True, price=price, fare_name="Main", carry_on=CarryOn.INCLUDED)
+        store.save_verification("t", 1, Verification(offer=o, status=VerifyStatus.VERIFIED, checked_at=at,
+                                                     tickets=[TicketCheck(flights=[], found=True, chosen=q)]))
+        return flights_text(o)
+    save("2038-01-15", "2038-01-17", 285, NOW)
+    flights = save("2038-01-08", "2038-01-10", 260, NOW)
+    save("2038-01-22", "2038-01-24", 260, NOW + timedelta(days=5))
+    store.record_alert(f"deal:t:{flights}", "deal", "t", 260, "✈️ t: $260", NOW + timedelta(minutes=1))
+    services.date_old_alerts(store, "t")
+    services.date_old_alerts(store, "t")  # nothing left to do
+    assert [r["key"] for r in store.recent_alerts()] == [f"deal:t:{option_key('2038-01-08', '2038-01-10', flights)}"]
+    n = Capture()
+    checks = [{"key": flights, "price": p, "fares": "Delta Main", "depart": a, "ret": b}
+              for p, a, b in ((260, "2038-01-08", "2038-01-10"), (285, "2038-01-15", "2038-01-17"))]
+    AlertEngine(store, n).process("t", checks=checks, beat=300, target=None, failures=[], now=NOW)
+    assert len(n.sent) == 1 and "$285" in n.sent[0].title and "choices" not in n.sent[0].title

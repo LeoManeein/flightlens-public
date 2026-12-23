@@ -103,9 +103,11 @@ class MonitorConfig(_Model):
     @field_validator("times")
     @classmethod
     def _times(cls, v: list[str]) -> list[str]:
+        """Valid and listed once: the scheduler refuses two jobs for the same trip and time."""
+        unique: dict[time, str] = {}
         for t in v:
-            time.fromisoformat(t)
-        return v
+            unique.setdefault(time.fromisoformat(t), t)
+        return list(unique.values())
 
 
 class WatchedOption(_Model):

@@ -48,6 +48,17 @@ def test_invalid_trip_returns_422_with_field_errors(env):
     assert r.status_code == 422 and "funday" in r.text
 
 
+def test_create_only_save_keeps_existing_trips_including_seeds(env):
+    _, c = env
+    new_trip = c.get("/api/settings/defaults").json()["new_trip"] | {"destination": "MIA"}
+    headers = {"If-None-Match": "*"}
+    assert c.put("/api/trips/weekend-trip", json=new_trip, headers=headers).status_code == 412
+    assert c.get("/api/trips/weekend-trip").json()["destination"] != "MIA"
+    assert c.put("/api/trips/miami", json=new_trip, headers=headers).status_code == 200
+    assert c.put("/api/trips/miami", json=new_trip | {"destination": "SEA"}, headers=headers).status_code == 412
+    assert c.get("/api/trips/miami").json()["destination"] == "MIA"
+
+
 def test_manual_search_job_is_recorded_and_results_are_served(env):
     _, c = env
     job = c.post("/api/trips/weekend-trip/jobs", json={"kind": "track"}).json()
@@ -117,6 +128,12 @@ def test_calendar_settings_and_holiday_labels(env):
     assert cal["calendar"]["country"] == "US"
     assert c.put("/api/settings/calendar", json={"country": "US", "extra_days_off": ["2038-01-15"]}).status_code == 200
     assert c.put("/api/settings/calendar", json={"country": "ZZ"}).status_code == 422
+    # A calendar saved before these settings existed gets the defaults; a cleared time stays off.
+    saved = c.get("/api/settings/calendar").json()["calendar"]
+    assert (saved["free_from"], saved["back_by"]) == ("18:00:00", "08:00:00")
+    assert c.put("/api/settings/calendar", json={**saved, "free_from": "17:30", "back_by": None}).status_code == 200
+    saved = c.get("/api/settings/calendar").json()["calendar"]
+    assert (saved["free_from"], saved["back_by"]) == ("17:30:00", None)
 
 
 def test_price_to_beat_and_watch_endpoints(env):
@@ -372,3 +389,29 @@ def test_check_sellers_includes_saved_outbound_and_inbound_without_new_search(en
     assert result['inbound_only'][0]['options'][0]['check']['price'] == 180
     assert result['price_to_beat'] is None and result['verifications'] == []
     assert fake.calls == 4
+
+
+def test_trip_dates_lists_exactly_what_a_search_would_cover(env):
+    _, c = env
+    dates = {"start": "2038-01-15", "end": "2038-01-22", "patterns": [{"depart": "fri", "return": "sun"}]}
+    r = c.post("/api/trip-dates", json=dates).json()
+    assert r["trips"] == [  # Jan 18, 2038 is MLK Day
+        {"depart": "2038-01-15", "ret": "2038-01-17", "long_weekend": None},
+        {"depart": "2038-01-15", "ret": "2038-01-18", "long_weekend": "Martin Luther King Jr. Day"},
+        {"depart": "2038-01-22", "ret": "2038-01-24", "long_weekend": None}]
+    r = c.post("/api/trip-dates", json={**dates, "extend_through_holidays": False}).json()
+    assert [t["ret"] for t in r["trips"]] == ["2038-01-17", "2038-01-24"]
+
+
+def test_trip_dates_uses_the_work_calendar_and_skipped_dates(env):
+    _, c = env
+    c.put("/api/settings/calendar", json={"country": "US", "worked_holidays": ["2038-01-18"]})
+    r = c.post("/api/trip-dates", json={"pairs": [["2038-01-15", "2038-01-17"], ["2038-02-05", "2038-02-07"], ["2020-01-03", "2020-01-05"]],
+                                        "exclude_dates": ["2038-02-07"]})
+    assert r.json()["trips"] == [{"depart": "2038-01-15", "ret": "2038-01-17", "long_weekend": None}]
+
+
+def test_trip_dates_rejects_unusable_dates(env):
+    _, c = env
+    assert c.post("/api/trip-dates", json={"start": "soon"}).status_code == 422
+    assert c.post("/api/trip-dates", json={"start": "9999-12-01", "end": "9999-12-31"}).status_code == 422

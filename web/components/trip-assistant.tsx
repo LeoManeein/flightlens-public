@@ -1,0 +1,212 @@
+"use client";
+import { RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { jumpTo } from "@/components/changed";
+import { Button, Pill } from "@/components/kit";
+import { api, ApiError } from "@/lib/api";
+import { plural } from "@/lib/format";
+import { Change, FormState, getField, inForm, label, putField, same, show } from "@/lib/trip-fields";
+
+type Answer = { reply: string; changes: Record<string, unknown>; rejected: { field: string; reason: string }[]; suggestions: string[] };
+type Message = { role: "user" | "assistant"; content: string; filled?: Change[]; kept?: string[]; rejected?: string[]; suggestions?: string[] };
+
+// Tab (or the first card) puts the example in the box to edit; the questions are sent as they are.
+const EXAMPLE = {
+  new: "Long weekend in Denver in March, leaving Friday after work and back Sunday or Monday, nonstop, under $300",
+  edit: "Make it nonstop only, and leave after 5 PM on the way out",
+};
+const QUESTIONS = ["What’s still missing?", "Which dates will this search?", "How are flights ranked?", "What does the daily search do?"];
+const dateFields = ["date_mode", "dates.start", "dates.end", "dates.patterns", "dates.pairs"];
+
+/** Chat beside the trip form. The form owns the state: it is read fresh for every message, answers are
+ *  merged into what is on screen when they arrive, and a field edited in the meantime keeps the edit. */
+export function TripAssistant({ open, onClose, form, live, editing, ready, onAnswer, onUndo }: {
+  open: boolean; onClose: () => void; form: FormState; live: RefObject<FormState | null>; editing: string | null;
+  ready: boolean;  // nothing required is missing, so offer the way to the Save button
+  onAnswer: (f: FormState, changes: Change[]) => void; onUndo: (f: FormState) => void;
+}) {
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  // A message that got no answer: why (null when the user stopped it), and its text so it can be sent again.
+  const [unsent, setUnsent] = useState<{ why: string | null; message: string } | null>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const request = useRef<AbortController | null>(null);
+
+  // Follow the chat, but never scroll past the start of an answer.
+  useEffect(() => {
+    const box = scroller.current;
+    if (!box) return;
+    const answer = messages.at(-1)?.role === "assistant" && !unsent ? box.querySelector("[data-last]") : null;
+    const start = answer ? box.scrollTop + answer.getBoundingClientRect().top - box.getBoundingClientRect().top - 12 : Infinity;
+    box.scrollTo({ top: Math.min(start, box.scrollHeight) });
+  }, [messages, busy, unsent]);
+  useEffect(() => { if (open) input.current?.focus({ preventScroll: true }); }, [open]);
+
+  // The box grows with its text (or the example) and scrolls only once it reaches its max height.
+  useLayoutEffect(() => {
+    const box = input.current;
+    if (!box || !open) return;
+    box.style.height = "auto";
+    box.style.height = `${box.scrollHeight + box.offsetHeight - box.clientHeight}px`;
+  }, [text, open, messages.length]);
+
+  const example = messages.length ? null : EXAMPLE[editing ? "edit" : "new"];
+  const fillExample = () => { if (example) { setText(example); input.current?.focus(); } };
+  const goTo = (field: string) => {
+    if (!matchMedia("(min-width: 64rem)").matches) onClose();  // on a phone the chat covers the form
+    jumpTo(field);
+  };
+
+  const send = async (message = text) => {
+    const content = message.trim();
+    const sent = live.current;
+    if (!content || busy || !sent) return;
+    const history: Message[] = [...messages, { role: "user", content }];
+    setMessages(history); if (message === text) setText(""); setUnsent(null); setBusy(true);
+    const abort = request.current = new AbortController();
+    try {
+      const recent = history.slice(-31);  // always odd, so it starts and ends with the user
+      const a = await api<Answer>("/api/trip-assistant", {
+        method: "POST", signal: abort.signal,
+        body: JSON.stringify({ form: sent, editing, messages: recent.map((m) => ({ role: m.role, content: (m.content || "OK").slice(0, 4000) })) }),
+      });
+      const now = live.current ?? sent;
+      const wouldSwitchMode = a.changes.date_mode !== undefined && a.changes.date_mode !== now.date_mode;
+      const keepDates = now.date_mode !== sent.date_mode || (wouldSwitchMode && !same(now.dates, sent.dates));
+      const filled: Change[] = [], kept: string[] = [];
+      let next = now;
+      for (const [field, value] of Object.entries(a.changes)) {
+        const from = getField(now, field);
+        if (same(from, value)) continue;
+        if ((keepDates && dateFields.includes(field)) || !same(from, getField(sent, field))) {
+          kept.push(label(field));
+          continue;
+        }
+        next = putField(next, field, value);
+        filled.push({ field, from, to: value });
+      }
+      onAnswer(next, filled);
+      setMessages([...history, { role: "assistant", content: a.reply, filled, kept, suggestions: a.suggestions,
+        rejected: a.rejected.map((r) => `${label(r.field)} (${r.reason})`) }]);
+    } catch (e) {
+      const detail = e instanceof ApiError ? (e.body as { detail?: unknown })?.detail : null;
+      const why = abort.signal.aborted ? null : typeof detail === "string" ? detail : "The assistant didn't answer. The form still works without it.";
+      const typing = !!input.current?.value.trim();
+      setMessages(messages);
+      if (!typing) setText(content);  // back in the box to edit, unless something else is being typed there
+      if (why || typing) setUnsent({ why, message: content });
+    } finally { setBusy(false); }
+  };
+
+  const undo = (changes: Change[]) => {
+    const now = live.current;
+    if (now) onUndo(changes.filter((c) => inForm(now, c)).reduce((f, c) => putField(f, c.field, c.from), now));
+  };
+
+  const last = messages.at(-1);
+  return (
+    <aside aria-label="Trip assistant" className={`assistant ${open ? "" : "hidden"}`}>
+      <div className="assistant-panel">
+      <div className="flex items-center justify-between gap-2.5 border-b border-line px-4 py-3.5">
+        <div className="min-w-0">
+          <h2>Trip assistant</h2>
+          <p className="text-sm text-muted">{busy ? "Thinking…" : "Sees your form as you edit it"}</p>
+        </div>
+        <Button className="!px-3 !py-1.5 text-sm" onClick={onClose}>Close</Button>
+      </div>
+
+      <div ref={scroller} className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden scroll-smooth p-4 motion-reduce:scroll-auto" aria-live="polite">
+        {!messages.length && (
+          <>
+            <h2 className="mt-2">{editing ? "What should change?" : "Where to next?"}</h2>
+            <p className="text-muted">Describe the trip and I’ll fill in the form. Nothing is saved until you press Save trip.</p>
+            <button type="button" className="starter" onClick={fillExample}><span className="block font-medium">Start from an example</span><span className="block text-sm text-muted">{example}</span></button>
+            {QUESTIONS.map((q) => <button key={q} type="button" className="starter" onClick={() => send(q)}>{q}</button>)}
+          </>
+        )}
+        {messages.map((m, i) => m.role === "user" ? <p key={i} className="said rise">{m.content}</p> : (
+          <div key={i} data-last={i === messages.length - 1 || undefined} className="rise min-w-0 space-y-2.5">
+            <p className="whitespace-pre-wrap break-words">{m.content}</p>
+            {!!m.filled?.length && <ChangeCard changes={m.filled} form={form} onOpen={goTo} onUndo={() => undo(m.filled!)} />}
+            {!!m.kept?.length && <p className="text-sm text-muted">Kept your edit: {m.kept.join(", ")}</p>}
+            {!!m.rejected?.length && <p className="text-sm font-medium">Couldn’t fill in: {m.rejected.join(", ")}</p>}
+          </div>
+        ))}
+        {!busy && last?.role === "assistant" && (!!last.suggestions?.length || ready) && (
+          <div className="rise flex flex-wrap gap-2">
+            {last.suggestions?.map((s) => <Pill key={s} on={false} aria-pressed={undefined} onClick={() => send(s)}>{s}</Pill>)}
+            {ready && <Pill on={false} aria-pressed={undefined} onClick={() => goTo("save")}>Go to Save trip</Pill>}
+          </div>
+        )}
+        {busy && <Thinking />}
+        {unsent && !busy && (
+          <div role="alert" className="warn rise">
+            <p className="font-medium">{unsent.why ?? "Stopped."}</p>
+            <p className="mt-1 line-clamp-3 break-words text-sm text-muted">Not sent: “{unsent.message}”</p>
+            <button type="button" onClick={() => send(unsent.message)} className="link mt-1.5">{unsent.why ? "Try again" : "Send it again"}</button>
+          </div>
+        )}
+      </div>
+
+      <form className="border-t border-line px-4 py-3" onSubmit={(e) => { e.preventDefault(); send(); }}>
+        {messages.length > 0 && (
+          <div className="mb-2 flex gap-1.5 overflow-x-auto p-0.5 [scrollbar-width:none]">
+            {QUESTIONS.map((q) => <Pill key={q} on={false} aria-pressed={undefined} className="shrink-0 !px-2.5 !py-1 text-xs" onClick={() => send(q)} disabled={busy}>{q}</Pill>)}
+          </div>
+        )}
+        <textarea ref={input} rows={2} maxLength={4000} aria-label="Message" value={text} className="input block max-h-[40vh] resize-none"
+          placeholder={example ? `${example}  [Tab to use]` : "Ask anything, or describe a change"}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); }
+            // Only in an empty box, so Tab still moves on once there is text (Shift+Tab always does).
+            if (e.key === "Tab" && !e.shiftKey && example && !text) { e.preventDefault(); fillExample(); }
+          }} />
+        <div className="mt-2 flex items-center justify-between gap-2">
+          <span className="text-sm text-muted">Shift+Enter for a new line</span>
+          {busy ? <Button key="stop" onClick={() => request.current?.abort()}>Stop</Button>
+            : <Button key="send" kind="ink" type="submit" disabled={!text.trim()}>Send</Button>}
+        </div>
+      </form>
+      </div>
+    </aside>
+  );
+}
+
+/** What one answer changed. Each row goes to its field; rows undone or edited since are struck through. */
+function ChangeCard({ changes, form, onOpen, onUndo }: { changes: Change[]; form: FormState; onOpen: (field: string) => void; onUndo: () => void }) {
+  const current = changes.filter((c) => inForm(form, c)).length;
+  return (
+    <div className="rounded-lg border border-line">
+      <div className="flex items-center justify-between gap-2 px-3 py-2 text-sm">
+        <span className="font-medium">{plural(changes.length, "field")} updated</span>
+        {current > 0
+          ? <button type="button" onClick={onUndo} className="link">{changes.length === 1 ? "Undo" : current === changes.length ? "Undo all" : `Undo remaining ${current}`}</button>
+          : <span className="text-muted">No longer in the form</span>}
+      </div>
+      {changes.map((c) => {
+        const on = inForm(form, c);
+        return (
+          <button key={c.field} type="button" onClick={() => onOpen(c.field)} title="Show in the form" className={`block w-full border-t border-line px-3 py-2 hover:bg-panel ${on ? "" : "text-muted line-through"}`}>
+            <span className="block text-sm text-muted">{label(c.field)}</span>
+            <span className="block break-words">
+              <span className="text-muted">{show(c.field, c.from)}</span> <span aria-label="changed to">→</span> <span className="font-medium">{show(c.field, c.to)}</span>
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function Thinking() {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => { const t = setTimeout(() => setSlow(true), 8000); return () => clearTimeout(t); }, []);
+  return (
+    <div className="rise">
+      <p className="mb-2 text-sm text-muted">{slow ? "Still thinking" : "Thinking"}</p>
+      <div className="working w-30" />
+    </div>
+  );
+}

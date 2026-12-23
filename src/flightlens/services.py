@@ -18,6 +18,7 @@ from flightlens.budget import BudgetSettings, BudgetStatus, budget_status
 from flightlens.carry_on import CarryOnRules
 from flightlens.config import TripConfig
 from flightlens.filters import Evaluation, evaluate_offer
+from flightlens.providers.serpapi_provider import SerpApiProvider
 from flightlens.search import RETRY_AFTER_S, PairStatus, TripSearchResult, run_trip_search
 from flightlens.storage import Store
 from flightlens.verify.serpapi import SerpApiClient
@@ -25,6 +26,7 @@ from flightlens.verify.verifier import Verification, VerifyStatus, select_candid
 from flightlens.workdays import WorkCalendar
 
 CACHE_TTL = timedelta(hours=3)
+BACKUP_MAX_SEARCHES = 10  # paid SerpApi searches one run may spend filling in for a failed free search
 MIN_VERIFY_CALLS = 2  # one one-way ticket
 
 
@@ -80,6 +82,13 @@ def current_budget(store: Store, paths: Paths, now: datetime | None = None) -> B
     return budget_status(store, list(all_trips(store, paths).values()), budget_settings(store), now, provider_used)
 
 
+def scheduled_limit(store: Store, paths: Paths, trip: TripConfig, at: datetime) -> int:
+    """The most paid calls this trip's automatic run at `at` may use, by run_job's own rules. For display only."""
+    if trip.monitor.verify_top <= 0 or not serpapi_key(paths):
+        return 0
+    return min(trip.monitor.max_calls_per_run, current_budget(store, paths, at).per_run_allowance)
+
+
 def reconcile_provider_usage(store: Store, paths: Paths) -> dict | None:
     """Ask SerpApi for its own count (free) and remember it; the budget uses the larger of the two."""
     key = serpapi_key(paths)
@@ -94,6 +103,10 @@ def reconcile_provider_usage(store: Store, paths: Paths) -> dict | None:
 
 def serpapi_key(paths: Paths) -> str:
     return os.environ.get("SERPAPI_API_KEY") or (dotenv_values(paths.env).get("SERPAPI_API_KEY") if paths.env.exists() else "") or ""
+
+
+def openai_key(paths: Paths) -> str:
+    return os.environ.get("OPENAI_API_KEY") or (dotenv_values(paths.env).get("OPENAI_API_KEY") if paths.env.exists() else "") or ""
 
 
 def serp_client(store: Store, paths: Paths, max_calls: int, purpose: str) -> SerpApiClient:
@@ -198,12 +211,30 @@ def check_rows(store: Store, trip: str) -> list[dict]:
 
 
 def alert_baseline(store: Store, trip: TripConfig, now: datetime) -> tuple[float | None, dict[str, float]]:
-    """(price to beat, last airline-direct price per flights) as they stood *before* a run."""
-    from flightlens.watch import price_to_beat
+    """(price to beat, last airline-direct price per `option_key`) as they stood *before* a run."""
+    from flightlens.watch import option_key, price_to_beat
     rows = check_rows(store, trip.name)
     beat = price_to_beat(store.quotes(trip.name), rows, now)
-    previous = {r["flights"]: r["verified_price"] for r in rows if r["verified_price"] is not None}
+    previous = {option_key(r["depart"], r["ret"], r["flights"]): r["verified_price"] for r in rows if r["verified_price"] is not None}
     return (beat["price"] if beat else None), previous
+
+
+def date_old_alerts(store: Store, trip: str) -> None:
+    """Alerts were once remembered by flight numbers alone. Give each the dates of the check it was sent for, so it
+    neither repeats nor silences the same flights on other dates."""
+    from flightlens.watch import option_key
+    day = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] *"
+    old = store.db.execute("SELECT key, kind, price, sent_at FROM alerts WHERE trip = :trip AND kind IN ('deal', 'drop') "
+                           "AND substr(key, length(kind || ':' || :trip || ':') + 1) NOT GLOB :day", {"trip": trip, "day": day}).fetchall()
+    rows = check_rows(store, trip) if old else []
+    for a in old:
+        flights, sent = a["key"].removeprefix(f"{a['kind']}:{trip}:"), datetime.fromisoformat(a["sent_at"])
+        same = [r for r in rows if r["flights"] == flights and r["verified_price"] == a["price"]]
+        if same:
+            r = min(same, key=lambda r: abs(datetime.fromisoformat(r["checked_at"]) - sent))
+            with store.db:
+                store.db.execute("UPDATE OR IGNORE alerts SET key = ? WHERE key = ?",
+                                 (f"{a['kind']}:{trip}:{option_key(r['depart'], r['ret'], flights)}", a["key"]))
 
 
 def discord_url(paths: Paths) -> str:
@@ -254,14 +285,16 @@ def _lock_for(trip: str) -> threading.Lock:
 
 
 def default_provider():
+    from flightlens.home import HomeFirst
     from flightlens.providers.fli_provider import FliProvider
-    return FliProvider()
+    return HomeFirst(FliProvider())  # on the home computer while it is connected (home.py)
 
 
 def run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: int | None = None,
             verify_top: int | None = None, max_calls: int | None = None, provider=None,
             client: SerpApiClient | None = None, now: Callable[[], datetime] = datetime.now, notifier=None) -> int:
     """kind: 'search' (free), 'verify' (SerpApi on the last search) or 'track' (search, then verify).
+    Only 'track' may use the paid SerpApi backup for failed searches; it shares the run's limit with the seller check.
 
     trigger: 'schedule' spends at most the per-run allowance; 'manual' may also use the reserve.
     Returns the job_runs id. Never raises: failures are recorded on the job.
@@ -282,13 +315,32 @@ def run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: in
         evals: list[Evaluation] = []
         failures: list[str] = []
         vs: list[Verification] = []
+        date_old_alerts(store, trip.name)
         beat, previous = alert_baseline(store, trip, now())
+        top = trip.monitor.verify_top if verify_top is None else verify_top
+
+        def allowance() -> int:
+            b = current_budget(store, paths, now())
+            return min(max_calls or trip.monitor.max_calls_per_run,
+                       b.per_run_allowance if trigger == "schedule" else b.manual_available)
+
+        paid = kind in ("verify", "track") and top > 0 and (client or serpapi_key(paths))
+        limit = allowance() if paid else 0
+        if paid and client is None:
+            client = serp_client(store, paths, limit, f"{trigger}:{trip.name}")
         if kind in ("search", "track"):
-            res = run_trip_search(trip, provider or default_provider(), rules(paths), cal=work_calendar(store),
-                                  retry_after=RETRY_AFTER_S)
+            backup = SerpApiProvider(client, min(BACKUP_MAX_SEARCHES, limit), trip.prefs.exclude_carriers) if paid and limit > 0 else None
+            source = provider or default_provider()
+            res = run_trip_search(trip, source, rules(paths), cal=work_calendar(store),
+                                  retry_after=RETRY_AFTER_S, backup=backup)
+            calls = client.calls if client else 0
             run_id = store.save_run(res)
             evals = [e for p in res.pairs for e in p.passing + p.rejected]
             parts.append(_search_summary(res))
+            if home := getattr(source, "from_home", 0):
+                parts.append(f"{home} search(es) ran on the home computer")
+            if filled := sum(o.provider == SerpApiProvider.name for o in res.outcomes):
+                parts.append(f"free search failed, so SerpApi backup filled in {filled} search(es) for {calls} paid call(s)")
             failures += [e for p in res.pairs for e in p.errors]
             failures += [f"outbound {d}: {o.error}" for d, o in res.outbound_only if o.status == "source_error"]
             failures += [f"inbound {d}: {o.error}" for d, o in res.inbound_only if o.status == "source_error"]
@@ -303,18 +355,17 @@ def run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: in
                 return job_id
             run_id, evals = got
         if kind in ("verify", "track"):
-            top = trip.monitor.verify_top if verify_top is None else verify_top
             b = current_budget(store, paths, now())
-            ceiling = b.per_run_allowance if trigger == "schedule" else b.manual_available
-            allowed = min(max_calls or trip.monitor.max_calls_per_run, ceiling)
+            allowed = min(limit - calls, allowance())  # the backup's calls came out of the same limit
             if top <= 0:
                 pass
-            elif not serpapi_key(paths):
+            elif not paid:
                 parts.append("seller check skipped: SERPAPI_API_KEY not set")
                 status = "partial"
             elif allowed < MIN_VERIFY_CALLS:
                 parts.append(f"seller check skipped: budget allows {allowed} call(s) "
-                             f"({b.used}/{b.cap} used this month, {b.reserve} reserved)")
+                             f"({b.used}/{b.cap} used this month, {b.reserve} reserved"
+                             + (f"; the backup used {calls} of this run's {limit})" if calls else ")"))
             else:
                 gate = make_gate(store, trip, now()) if trigger == "schedule" else None
                 oneway_gate = make_gate(store, trip, now(), oneway=True) if trigger == "schedule" else None
@@ -322,7 +373,7 @@ def run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: in
                 vs, c, skipped = verify_candidates(store, paths, trip, evals, run_id, top, allowed, f"{trigger}:{trip.name}",
                                                    client, gate=gate, oneway_groups=groups, oneway_gate=oneway_gate)
                 calls = c.calls
-                parts.append(_verify_summary(vs, c))
+                parts.append(_verify_summary(vs, c) if vs or skipped else "nothing to confirm with the airline")
                 if skipped:
                     parts.append(f"{len(skipped)} option(s) unchanged, last seller check reused")
                 failures += [f"seller check: {v.error}" for v in vs if v.status == VerifyStatus.SOURCE_ERROR and v.error]
@@ -355,9 +406,11 @@ def _search_summary(res: TripSearchResult) -> str:
         b = best.best
         pto = f", {b.value.pto_days} PTO day(s)" if b.value else ""
         s += f"; best value ${b.offer.price:,.0f} ({best.dates[0]:%b %d}–{best.dates[1]:%b %d}{pto}, seller unverified)"
+    elif res.pairs and errors == len(res.pairs):
+        return s + "; no dates got an answer, so prices couldn't be checked"
     elif res.pairs:
         s += "; no round-trip options meet the rules"
-    return s + (f"; {errors} pair(s) unknown (source error)" if errors else "")
+    return s + (f"; prices for {errors} of them couldn't be checked" if errors else "")
 
 
 def _verify_summary(vs: list[Verification], c: SerpApiClient) -> str:

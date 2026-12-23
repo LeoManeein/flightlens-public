@@ -31,6 +31,21 @@ From live testing in December 2026. The fixtures in `tests/fixtures/` follow the
   jobs). `run_trip_search` re-runs failed searches once after 60 s (`RETRY_AFTER_S`). A full trip now takes
   about 1.5–2.5 minutes instead of 40 s. A search that fails twice stays a `SOURCE_ERROR`.
 
+### Hosted servers can get blank answers (since 2026-12-16)
+
+- From a hosted server, almost every search began failing in mid-December 2026, while the same version worked from a home
+  connection. Google probably treats data-center addresses differently; not confirmed.
+- The blank answer arrives where results go, so Fli took it for results and skipped its retry. `fli_provider.py` treats
+  flight lists it can't read as no answer, so Fli retries. If that fails it stays a `SOURCE_ERROR`.
+- Fix: searches run on a home computer when one is connected (`home.py`). Otherwise the server searches by itself.
+
+### SerpApi backup for failed searches
+
+- A `track` run sends the searches that still fail to SerpApi: at most 10 paid calls, inside the trip's per-run limit and
+  the monthly budget. "Search only" never spends.
+- A one-way costs 1 call. A round trip costs 2, and only for the cheapest outbound that fits the rules.
+- An empty answer is asked again once (a second call), then stays a `SOURCE_ERROR`.
+
 ## SerpApi quirks (seen live 2026-12-05)
 
 - Adding `stops` + `show_hidden` made some queries return **no results** for flights that

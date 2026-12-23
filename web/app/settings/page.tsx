@@ -1,143 +1,225 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
-import { Button, Card, Field, inputCls } from "@/components/ui";
-import { WorkCalendarCard } from "@/components/work-calendar";
-import { api, ApiError, Trip } from "@/lib/api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Check, Dollars, fullTime, ValueChips } from "@/components/form-controls";
+import { useTheme } from "@/components/header";
+import { Button, Choices, Field, Pill, Row, Technical } from "@/components/kit";
+import { api, problems, Trip, WorkCalendar } from "@/lib/api";
+import { clock, list, monthDay, plural } from "@/lib/format";
+import { chooseTheme, THEMES } from "@/lib/theme";
+import { stopsRule } from "@/lib/trips";
 
 type Defaults = { home_airport: string | null; quote_seller: string | null; prefs: Trip["prefs"]; monitor: Trip["monitor"] };
+type Holiday = { date: string; name: string };
+/** Each part is saved on its own, so one bad value doesn't hold back the others. */
+type Settings = { calendar: WorkCalendar; defaults: Defaults; budget: { monthly_cap: number; reserve: number } };
+const PATHS: Record<keyof Settings, string> = { calendar: "/api/settings/calendar", defaults: "/api/settings/defaults", budget: "/api/settings/budget" };
+const NAMES: Record<keyof Settings, string> = { calendar: "Days off", defaults: "New trips", budget: "Paid checks" };
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const isGroup = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
+/** How many settings differ, looking inside groups of settings. */
+const changes = (a: unknown, b: unknown): number => isGroup(a) && isGroup(b)
+  ? Object.keys(a).reduce((n, k) => n + changes(a[k], b[k]), 0) : Number(!same(a, b));
+/** What's on screen with newly loaded settings under it: only what was changed on screen since `before` stays. */
+const keepEdits = <T,>(screen: T, before: T, loaded: T): T => isGroup(screen) && isGroup(before) && isGroup(loaded)
+  ? Object.fromEntries(Object.keys(loaded).map((k) => [k, keepEdits(screen[k], before[k], loaded[k])])) as T : same(screen, before) ? loaded : screen;
 
 export default function SettingsPage() {
+  const [saved, setSaved] = useState<Settings | null>(null);
+  const [now, setNow] = useState<Settings | null>(null);
+  const [holidays, setHolidays] = useState<Holiday[]>([]);
+  const [alerts, setAlerts] = useState<boolean | null>(null);
+  const [lost, setLost] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [errors, setErrors] = useState<string[]>([]);
+
+  const loadHolidays = useCallback(() => api<{ calendar: WorkCalendar; upcoming: Holiday[]; worked: { date: string; name: string | null }[] }>(PATHS.calendar).then((r) => {
+    const today = new Date().toLocaleDateString("en-CA");
+    const worked = r.worked.filter((h) => h.date >= today).map((h) => ({ date: h.date, name: h.name ?? "Holiday" }));
+    setHolidays([...r.upcoming.filter((h) => !r.calendar.extra_days_off.includes(h.date)), ...worked].sort((a, b) => a.date.localeCompare(b.date)));
+    return r.calendar;
+  }), []);
+  /** `before`: the saved settings until now. Settings changed on screen since then stay as they are. */
+  const load = useCallback((before?: Settings) => Promise.all([
+    loadHolidays(), api<{ defaults: Defaults }>(PATHS.defaults), api<{ settings: Settings["budget"] }>("/api/budget"), api<{ webhook_configured: boolean }>("/api/alerts?limit=1"),
+  ]).then(([calendar, d, b, a]) => {
+    const all = { calendar, defaults: d.defaults, budget: b.settings };
+    setSaved(all); setAlerts(a.webhook_configured); setLost(false);
+    setNow((n) => (n && before ? keepEdits(n, before, all) : all));
+  }).catch(() => setLost(true)), [loadHolidays]);
+  useEffect(() => { load(); }, [load]);
+
+  if (lost) return <div className="page"><h1>Settings</h1><div role="alert" className="warn mt-4 flex flex-wrap items-center justify-between gap-3"><p className="font-medium">Couldn’t load your settings.</p><Button onClick={() => load()}>Try again</Button></div></div>;
+  if (!saved || !now) return <div className="page"><h1>Settings</h1><p className="mt-4 text-muted">Loading…</p></div>;
+
+  const { calendar: cal, defaults: d, budget } = now;
+  const edit = (next: Partial<Settings>) => { setNow({ ...now, ...next }); setMessage(null); setErrors([]); };
+  const setCal = (patch: Partial<WorkCalendar>) => edit({ calendar: { ...cal, ...patch } });
+  const setD = (patch: Partial<Defaults>) => edit({ defaults: { ...d, ...patch } });
+  const setPrefs = (patch: Partial<Trip["prefs"]>) => setD({ prefs: { ...d.prefs, ...patch } });
+  const setBudget = (patch: Partial<Settings["budget"]>) => edit({ budget: { ...budget, ...patch } });
+  const unsaved = changes(now, saved);
+  const worked = cal.worked_holidays.filter((h) => holidays.some((x) => x.date === h)).length;
+
+  const save = async () => {
+    setSaving(true); setErrors([]);
+    const done = { ...saved }, failed: string[] = [];
+    for (const part of Object.keys(PATHS) as (keyof Settings)[]) {
+      if (same(now[part], saved[part])) continue;
+      try {
+        await api(PATHS[part], { method: "PUT", body: JSON.stringify(now[part]) });
+        Object.assign(done, { [part]: now[part] });
+      } catch (e) {
+        failed.push(...(part === "calendar" && problems(e)[0].includes("not available") ? ["That country or state isn’t known. Use the 2-letter codes."] : problems(e)).map((p) => `${NAMES[part]} not saved. ${p}`));
+      }
+    }
+    setSaved(done); setErrors(failed); setSaving(false);
+    if (!failed.length) setMessage("Saved. Trips are ranked with the new settings.");
+    if (!same(done.calendar, saved.calendar)) loadHolidays().catch(() => {});
+  };
+
   return (
-    <div className="space-y-5">
-      <h1 className="text-2xl font-semibold">Settings</h1>
-      <AlertsCard />
-      <DefaultsCard />
-      <WorkCalendarCard />
-      <BudgetCard />
-      <BackupCard />
+    <div className="page">
+      <h1>Settings</h1>
+      <p className="text-muted">Each row shows what’s set now. Open one to change it, then press Save, which appears at the bottom.</p>
+      <div className="rows mt-4.5">
+        <Row title="Days off" open value={`${cal.country} holidays, ${cal.extra_days_off.length ? plural(cal.extra_days_off.length, "extra day") : "no extra days"}, ${worked || "none"} worked`}>
+          <p className="mb-4 text-sm text-muted">Decides how many days off work a trip costs you.</p>
+          <Choices label="Holidays in the next 4 months. Tap one you work.">
+            {holidays.length ? holidays.map((h) => {
+              const works = cal.worked_holidays.includes(h.date);
+              return <Pill key={h.date} on={!works} onClick={() => setCal({ worked_holidays: works ? cal.worked_holidays.filter((x) => x !== h.date) : [...cal.worked_holidays, h.date].sort() })}>
+                {monthDay(h.date)}, {h.name}{works && " (you work)"}</Pill>;
+            }) : <span className="text-sm">None coming up.</span>}
+          </Choices>
+          <span className="label mt-4.5">My extra days off</span>
+          <ValueChips type="date" label="My extra days off" values={cal.extra_days_off} onChange={(extra_days_off) => setCal({ extra_days_off })} />
+          <div className="pair-grid mt-5">
+            <Field label="Leaving after this costs no day off" hint="Leave blank to always count the day you fly.">
+              <input type="time" className="input" value={cal.free_from?.slice(0, 5) ?? ""} onChange={(e) => setCal({ free_from: fullTime(e.target.value) })} />
+            </Field>
+            <Field label="Landing home before this costs no day off" hint="Leave blank to always count the day you land.">
+              <input type="time" className="input" value={cal.back_by?.slice(0, 5) ?? ""} onChange={(e) => setCal({ back_by: fullTime(e.target.value) })} />
+            </Field>
+            <Field label="Country" hint="Two letters, like US. Its holidays show up after you save.">
+              <input className="input" maxLength={2} value={cal.country} onChange={(e) => setCal({ country: e.target.value.toUpperCase() })} />
+            </Field>
+            <Field label="State, optional" hint="Adds state holidays.">
+              <input className="input" maxLength={3} placeholder="e.g. GA" value={cal.subdiv ?? ""} onChange={(e) => setCal({ subdiv: e.target.value.toUpperCase() || null })} />
+            </Field>
+          </div>
+        </Row>
+        <Row title="New trips start with" value={`From ${d.home_airport ?? "anywhere"}, ${stopsRule(d.prefs.max_stops).toLowerCase()}${d.prefs.carry_on_required ? ", carry-on" : ""}`}>
+          <div className="pair-grid">
+            <Field label="Home airport"><input className="input" maxLength={3} value={d.home_airport ?? ""} onChange={(e) => setD({ home_airport: e.target.value.toUpperCase() || null })} /></Field>
+            <Field label="Shortest time there, in hours">
+              <input type="number" min={0} className="input" placeholder="No minimum" value={d.prefs.min_hours_at_destination ?? ""} onChange={(e) => setPrefs({ min_hours_at_destination: e.target.value ? Number(e.target.value) : null })} />
+            </Field>
+            <Choices label="Stops">{["Nonstop", "Up to 1", "Up to 2"].map((l, n) => <Pill key={l} on={d.prefs.max_stops === n} onClick={() => setPrefs({ max_stops: n })}>{l}</Pill>)}</Choices>
+            <Field label="Where you usually see prices" hint="Fills in the seller when you add a price you saw.">
+              <input className="input" value={d.quote_seller ?? ""} onChange={(e) => setD({ quote_seller: e.target.value || null })} />
+            </Field>
+          </div>
+          <div className="mt-4.5 grid gap-3">
+            <Check checked={d.prefs.carry_on_required} onChange={(carry_on_required) => setPrefs({ carry_on_required })}>Fare must include a full-size carry-on</Check>
+            <Check checked={d.monitor.enabled} onChange={(enabled) => setD({ monitor: { ...d.monitor, enabled } })}>Search new trips every day{d.monitor.times.length > 0 && ` at ${list(d.monitor.times.map(clock))}`}</Check>
+          </div>
+        </Row>
+        <Row title="How trips are ranked" value={`Day off $${d.prefs.pto_day_cost}, extra day there $${d.prefs.extra_day_value}`}>
+          <div className="pair-grid">
+            <Field label="A day off work costs me"><Dollars value={d.prefs.pto_day_cost} onChange={(v) => setPrefs({ pto_day_cost: v ?? 0 })} /></Field>
+            <Field label="An extra day there is worth"><Dollars value={d.prefs.extra_day_value} onChange={(v) => setPrefs({ extra_day_value: v ?? 0 })} /></Field>
+          </div>
+          <p className="hint !mt-3">Used for new trips. Each trip can have its own.</p>
+        </Row>
+        <Row title="Paid checks" value={`${budget.monthly_cap} a month, ${budget.reserve} kept for you`}>
+          <p className="mb-4 text-sm text-muted">Searching is free. Confirming a price with the airline uses paid checks, because a paid service looks up who sells the flight. Each option takes 2 to 4.</p>
+          <div className="pair-grid">
+            <Field label="Most paid checks a month" hint="The service’s free plan includes 250 a month, so staying under that costs nothing."><input type="number" min={0} className="input" value={budget.monthly_cap} onChange={(e) => setBudget({ monthly_cap: Number(e.target.value) })} /></Field>
+            <Field label="Kept for searches you start" hint="Automatic searches never use these."><input type="number" min={0} className="input" value={budget.reserve} onChange={(e) => setBudget({ reserve: Number(e.target.value) })} /></Field>
+          </div>
+        </Row>
+        <Alerts configured={alerts} />
+        <ThemeRow />
+        <Backup onImported={() => load(saved)} />
+      </div>
+      {unsaved > 0 ? (
+        <div className="save-bar">
+          {errors.length > 0 && <ul role="alert" className="w-full border-b border-line pb-2.5 font-medium">{errors.map((e, i) => <li key={i}>{e}</li>)}</ul>}
+          <p className="font-medium">{plural(unsaved, "unsaved change")}</p>
+          <div className="flex gap-2">
+            <Button onClick={() => { setNow(saved); setErrors([]); }}>Discard</Button>
+            <Button kind="go" disabled={saving} onClick={save}>{saving ? "Saving…" : "Save"}</Button>
+          </div>
+        </div>
+      ) : <p role="status" className="mt-4 min-h-5 text-sm text-muted">{message}</p>}
     </div>
   );
 }
 
-function DefaultsCard() {
-  const [d, setD] = useState<Defaults | null>(null);
-  const [msg, setMsg] = useState<string | null>(null);
-  useEffect(() => { api<{ defaults: Defaults }>("/api/settings/defaults").then((r) => setD(r.defaults)); }, []);
-  if (!d) return null;
-  const num = (v: string) => (v === "" ? null : Number(v));
-  const save = () => api("/api/settings/defaults", { method: "PUT", body: JSON.stringify(d) })
-    .then(() => setMsg("saved")).catch((e) => setMsg(e instanceof ApiError ? e.message : String(e)));
-  return (
-    <Card title="Defaults for new trips & quotes">
-      <div className="grid gap-3 sm:grid-cols-3">
-        <Field label="Home airport" hint="pre-fills “From” on new trips">
-          <input className={inputCls} maxLength={3} value={d.home_airport ?? ""} onChange={(e) => setD({ ...d, home_airport: e.target.value.toUpperCase() || null })} />
-        </Field>
-        <Field label="Usual quote seller" hint="pre-fills “Prices you saw yourself”, e.g. your card’s travel portal">
-          <input className={inputCls} value={d.quote_seller ?? ""} onChange={(e) => setD({ ...d, quote_seller: e.target.value || null })} />
-        </Field>
-        <Field label="Min hours at destination" hint="blank = none">
-          <input type="number" className={inputCls} value={d.prefs.min_hours_at_destination ?? ""}
-            onChange={(e) => setD({ ...d, prefs: { ...d.prefs, min_hours_at_destination: num(e.target.value) } })} />
-        </Field>
-        <Field label="Cost of one PTO day ($)">
-          <input type="number" className={inputCls} value={d.prefs.pto_day_cost} onChange={(e) => setD({ ...d, prefs: { ...d.prefs, pto_day_cost: Number(e.target.value) } })} />
-        </Field>
-        <Field label="Value of an extra day there ($)">
-          <input type="number" className={inputCls} value={d.prefs.extra_day_value} onChange={(e) => setD({ ...d, prefs: { ...d.prefs, extra_day_value: Number(e.target.value) } })} />
-        </Field>
-        <Field label="Max stops each way">
-          <select className={inputCls} value={d.prefs.max_stops} onChange={(e) => setD({ ...d, prefs: { ...d.prefs, max_stops: Number(e.target.value) } })}>
-            <option value={0}>Nonstop only</option><option value={1}>1 stop</option><option value={2}>2 stops</option>
-          </select>
-        </Field>
-        <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={d.prefs.carry_on_required} onChange={(e) => setD({ ...d, prefs: { ...d.prefs, carry_on_required: e.target.checked } })} />
-          Carry-on required
-        </label>
-        <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={d.monitor.enabled} onChange={(e) => setD({ ...d, monitor: { ...d.monitor, enabled: e.target.checked } })} />
-          Track new trips daily at {d.monitor.times.join(", ")}
-        </label>
-      </div>
-      <div className="mt-3 flex items-center gap-3"><Button onClick={save}>Save defaults</Button>{msg && <span className="text-xs text-slate-500">{msg}</span>}</div>
-    </Card>
-  );
-}
-
-function AlertsCard() {
-  const [configured, setConfigured] = useState<boolean | null>(null);
-  const [msg, setMsg] = useState<string | null>(null);
-  useEffect(() => { api<{ webhook_configured: boolean }>("/api/alerts").then((r) => setConfigured(r.webhook_configured)); }, []);
-  const test = () => api("/api/alerts/test", { method: "POST" })
-    .then(() => setMsg("sent — check your Discord channel")).catch((e) => setMsg(e instanceof ApiError ? e.message : String(e)));
-  return (
-    <Card title="Alerts (Discord)">
-      <p className="text-sm text-slate-600 dark:text-slate-300">
-        {configured == null ? "…" : configured ? "Webhook configured." : "No webhook yet — alerts are off."} Alerts fire when an airline-direct
-        price beats your price to beat (again only after a further drop), when a watched flight drops, and once a day if searches fail.
-      </p>
-      <div className="mt-3 flex items-center gap-3">
-        <Button disabled={!configured} onClick={test}>Send test alert</Button>
-        {msg && <span className="text-xs text-slate-500">{msg}</span>}
-      </div>
-      {configured === false && (
-        <p className="mt-2 text-xs text-slate-500">
-          Discord: channel settings → Integrations → Webhooks → New Webhook → Copy Webhook URL, then add it to
-          <code className="mx-1">.env</code> as <code>DISCORD_WEBHOOK_URL</code> and restart FlightLens.
-        </p>
-      )}
-    </Card>
-  );
-}
-
-function BudgetCard() {
-  const [s, setS] = useState<{ monthly_cap: number; reserve: number } | null>(null);
-  const [msg, setMsg] = useState<string | null>(null);
-  useEffect(() => { api<{ settings: { monthly_cap: number; reserve: number } }>("/api/budget").then((b) => setS(b.settings)); }, []);
-  if (!s) return null;
-  return (
-    <Card title="SerpApi budget">
-      <div className="grid gap-3 sm:grid-cols-3">
-        <Field label="Monthly cap" hint="SerpApi free plan = 250"><input type="number" className={inputCls} value={s.monthly_cap} onChange={(e) => setS({ ...s, monthly_cap: Number(e.target.value) })} /></Field>
-        <Field label="Reserve for manual checks" hint="scheduled runs never spend this"><input type="number" className={inputCls} value={s.reserve} onChange={(e) => setS({ ...s, reserve: Number(e.target.value) })} /></Field>
-      </div>
-      <div className="mt-3 flex items-center gap-3">
-        <Button onClick={() => api("/api/settings/budget", { method: "PUT", body: JSON.stringify(s) }).then(() => setMsg("saved"))}>Save budget</Button>
-        {msg && <span className="text-xs text-slate-500">{msg}</span>}
-      </div>
-    </Card>
-  );
-}
-
-function BackupCard() {
-  const file = useRef<HTMLInputElement>(null);
-  const [msg, setMsg] = useState<string | null>(null);
-  const download = async () => {
-    const bundle = await api<object>("/api/export");
-    const url = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" }));
-    const a = Object.assign(document.createElement("a"), { href: url, download: `flightlens-export-${new Date().toISOString().slice(0, 10)}.json` });
-    a.click();
-    URL.revokeObjectURL(url);
+function Alerts({ configured }: { configured: boolean | null }) {
+  const [sent, setSent] = useState<{ text: string; error?: string } | null>(null);
+  const test = () => {
+    setSent({ text: "Sending…" });
+    api("/api/alerts/test", { method: "POST" }).then(() => setSent({ text: "Sent. Check your Discord channel." })).catch((e) => setSent({ text: "That didn’t send.", error: problems(e)[0] }));
   };
-  const upload = async (f: File) => {
+  return (
+    <Row title="Discord alerts" value={configured ? "On" : "Not set up"}>
+      {configured ? <>
+        <p className="text-muted">You get a message when an airline price beats your best price or reaches your target, when a watched flight drops, and once a day if a search fails.</p>
+        <div className="mt-3 flex flex-wrap items-center gap-2.5"><Button onClick={test}>Send a test alert</Button><span role="status" className="text-sm">{sent?.text}</span></div>
+        {sent?.error && <Technical className="mt-1.5" lines={[sent.error]} />}
+      </> : <>
+        <p className="text-muted">In Discord, open the channel’s settings, then Integrations, Webhooks, New Webhook, and copy its address. Then save it with this name and restart FlightLens. The README says where:</p>
+        <code className="mt-2 block break-words font-mono text-sm">DISCORD_WEBHOOK_URL</code>
+      </>}
+    </Row>
+  );
+}
+
+function ThemeRow() {
+  const theme = useTheme();
+  return (
+    <Row title="Theme" value={THEMES.find(([t]) => t === theme)?.[1]}>
+      <p className="mb-3 text-sm text-muted">System uses Day or Night, like your computer. This changes right away.</p>
+      <div role="group" aria-label="Theme" className="flex flex-wrap gap-2">{THEMES.map(([value, name]) => <Pill key={value} on={theme === value} onClick={() => chooseTheme(value)}>{name}</Pill>)}</div>
+    </Row>
+  );
+}
+
+function Backup({ onImported }: { onImported: () => void }) {
+  const file = useRef<HTMLInputElement>(null);
+  const [message, setMessage] = useState<{ text: string; error?: string } | null>(null);
+  const download = async () => {
+    try {
+      const bundle = await api<object>("/api/export");
+      const url = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" }));
+      Object.assign(document.createElement("a"), { href: url, download: `flightlens-export-${new Date().toISOString().slice(0, 10)}.json` }).click();
+      URL.revokeObjectURL(url);
+      setMessage({ text: "Exported." });
+    } catch (e) { setMessage({ text: "The export didn’t work.", error: problems(e)[0] }); }
+  };
+  const upload = async (input: HTMLInputElement) => {
+    const f = input.files?.[0];
+    if (!f) return;
     try {
       const r = await api<{ trips: number; settings: number }>("/api/import", { method: "POST", body: await f.text() });
-      setMsg(`imported ${r.trips} trip(s) and ${r.settings} setting(s)`);
-    } catch (e) { setMsg(e instanceof ApiError ? e.message : String(e)); }
+      setMessage({ text: `Imported ${plural(r.trips, "trip")} and ${plural(r.settings, "setting")}.` });
+      onImported();
+    } catch (e) { setMessage({ text: "That file wasn’t imported.", error: problems(e).join("; ") }); }
+    input.value = ""; // so the same file can be picked again
   };
   return (
-    <Card title="Backup & move">
-      <p className="mb-3 text-sm text-slate-600 dark:text-slate-300">
-        Trips and settings live in the database, not in code. Export them as a backup or to move to a server; importing updates trips with the same name.
-        The file holds your travel plans — keep it private.
-      </p>
-      <div className="flex flex-wrap gap-2">
-        <Button onClick={download}>Export trips & settings</Button>
-        <Button variant="secondary" onClick={() => file.current?.click()}>Import…</Button>
-        <input ref={file} type="file" accept=".json,application/json" className="hidden" onChange={(e) => e.target.files?.[0] && upload(e.target.files[0])} />
+    <Row title="Backup" value="Export or import">
+      <p className="text-muted">The file holds your trips and settings, so keep it private. Importing updates trips with the same name.</p>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Button onClick={download}>Export</Button>
+        <Button onClick={() => file.current?.click()}>Import</Button>
+        <input ref={file} type="file" accept=".json,application/json" className="hidden" onChange={(e) => upload(e.target)} />
+        <span role="status" className="text-sm">{message?.text}</span>
       </div>
-      {msg && <p className="mt-2 text-xs text-slate-500">{msg}</p>}
-    </Card>
+      {message?.error && <Technical className="mt-1.5" lines={[message.error]} />}
+    </Row>
   );
 }

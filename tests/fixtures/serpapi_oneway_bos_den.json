@@ -1,4 +1,8 @@
 {
+  "search_metadata": {
+    "status": "Success",
+    "created_at": "2026-12-05 06:10:15 UTC"
+  },
   "best_flights": [
     {
       "flights": [
@@ -14,7 +18,9 @@
             "name": "Salt Lake City International Airport",
             "id": "SLC",
             "time": "2038-01-08 09:41"
-          }
+          },
+          "duration": 281,
+          "airplane": "Boeing 737"
         },
         {
           "flight_number": "AS 600",
@@ -28,12 +34,15 @@
             "name": "Denver International Airport",
             "id": "DEN",
             "time": "2038-01-08 13:35"
-          }
+          },
+          "duration": 246,
+          "airplane": "Boeing 737"
         }
       ],
       "price": 270,
       "type": "One way",
-      "booking_token": "example-booking-token-1"
+      "booking_token": "example-booking-token-1",
+      "total_duration": 515
     }
   ],
   "other_flights": [
@@ -51,12 +60,15 @@
             "name": "Denver International Airport",
             "id": "DEN",
             "time": "2038-01-08 19:00"
-          }
+          },
+          "duration": 360,
+          "airplane": "Boeing 737"
         }
       ],
       "price": 310,
       "type": "One way",
-      "booking_token": "example-booking-token-2"
+      "booking_token": "example-booking-token-2",
+      "total_duration": 360
     },
     {
       "flights": [
@@ -70,7 +82,9 @@
           "arrival_airport": {
             "id": "ORD",
             "time": "2038-01-08 12:05"
-          }
+          },
+          "duration": 350,
+          "airplane": "Boeing 737"
         },
         {
           "flight_number": "WS 200",
@@ -82,12 +96,139 @@
           "arrival_airport": {
             "id": "DEN",
             "time": "2038-01-08 15:00"
-          }
+          },
+          "duration": 105,
+          "airplane": "Boeing 737"
         }
       ],
       "price": 210,
       "type": "One way",
-      "booking_token": "example-booking-token-3"
+      "booking_token": "example-booking-token-3",
+      "total_duration": 525
+    },
+    {
+      "flights": [
+        {
+          "flight_number": "WS 100",
+          "airline": "WestJet",
+          "departure_airport": {
+            "id": "BOS",
+            "time": "2038-01-08 08:15"
+          },
+          "arrival_airport": {
+            "id": "ORD",
+            "time": "2038-01-08 12:05"
+          },
+          "duration": 290,
+          "airplane": "Boeing 737"
+        },
+        {
+          "flight_number": "WS 210",
+          "airline": "WestJet",
+          "departure_airport": {
+            "id": "ORD",
+            "time": "2038-01-08 14:10"
+          },
+          "arrival_airport": {
+            "id": "SLC",
+            "time": "2038-01-08 15:15"
+          },
+          "duration": 65,
+          "airplane": "Boeing 737"
+        },
+        {
+          "flight_number": "WS 220",
+          "airline": "WestJet",
+          "departure_airport": {
+            "id": "SLC",
+            "time": "2038-01-08 16:15"
+          },
+          "arrival_airport": {
+            "id": "DEN",
+            "time": "2038-01-08 17:05"
+          },
+          "duration": 110,
+          "airplane": "Boeing 737"
+        }
+      ],
+      "total_duration": 650,
+      "price": 195,
+      "type": "One way",
+      "booking_token": "example-booking-token-4"
+    },
+    {
+      "flights": [
+        {
+          "flight_number": "AS 500",
+          "airline": "Alaska",
+          "departure_airport": {
+            "id": "BOS",
+            "time": "2038-01-08 07:00"
+          },
+          "arrival_airport": {
+            "id": "SLC",
+            "time": "2038-01-08 09:41"
+          },
+          "duration": 281,
+          "airplane": "Boeing 737"
+        },
+        {
+          "flight_number": "AS 610",
+          "airline": "Alaska",
+          "departure_airport": {
+            "id": "SLC",
+            "time": "2038-01-08 11:20"
+          },
+          "arrival_airport": {
+            "id": "DEN",
+            "time": "2038-01-08 13:35"
+          },
+          "duration": 135,
+          "plane_and_crew_by": "SkyWest Airlines as Alaska SkyWest",
+          "airplane": "Boeing 737"
+        }
+      ],
+      "total_duration": 515,
+      "price": 240,
+      "type": "One way",
+      "booking_token": "example-booking-token-5"
+    },
+    {
+      "flights": [
+        {
+          "flight_number": "AS 500",
+          "airline": "Alaska",
+          "departure_airport": {
+            "id": "BOS",
+            "time": "2038-01-08 07:00"
+          },
+          "arrival_airport": {
+            "id": "SLC",
+            "time": "2038-01-08 09:41"
+          },
+          "duration": 281,
+          "airplane": "Boeing 737"
+        },
+        {
+          "flight_number": "AS 620",
+          "airline": "Alaska",
+          "departure_airport": {
+            "id": "SLC",
+            "time": "2038-01-08 11:45"
+          },
+          "arrival_airport": {
+            "id": "DEN",
+            "time": "2038-01-08 14:00"
+          },
+          "duration": 135,
+          "plane_and_crew_by": "Horizon Air as Alaska Horizon",
+          "airplane": "Boeing 737"
+        }
+      ],
+      "total_duration": 540,
+      "price": 255,
+      "type": "One way",
+      "booking_token": "example-booking-token-6"
     }
   ]
 }

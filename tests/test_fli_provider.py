@@ -1,12 +1,13 @@
 """Parsing tests against Fli-shaped responses with invented fares (tests/fixtures)."""
 import json
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
+import pytest
 from fli.models.google_flights.base import FlightResult
 
-from flightlens.models import Freshness, SellerConfidence, Ticketing
-from flightlens.providers.fli_provider import offer_from_fli
+from flightlens.models import Freshness, SearchStatus, SellerConfidence, Ticketing
+from flightlens.providers.fli_provider import FliProvider, Pacer, offer_from_fli
 
 FIX = Path(__file__).parent / "fixtures"
 NOW = datetime(2026, 12, 4, 21, 0)
@@ -96,3 +97,78 @@ def test_every_provider_search_waits_on_the_pacer():
     prov.search_one_way("BOS", "DEN", date(2038, 1, 15), max_stops=1)
     prov.search_round_trip("BOS", "DEN", date(2038, 1, 15), date(2038, 1, 18), max_stops=1)
     assert len(waits) == 2
+
+
+ERROR_ANSWER = '[13,null,[["type.googleapis.com/travel.frontend.flights.ErrorResponse",[[null,[[]],0,"x","y"],0]]]]'
+
+
+FULL_LENGTH_EMPTY_LIST = json.dumps([None] * 3 + [[]] + [None] * 27)  # as long as real results, but Fli can't read it
+
+
+@pytest.mark.parametrize("data", [ERROR_ANSWER, "[]", FULL_LENGTH_EMPTY_LIST])
+def test_a_google_error_sent_as_results_is_retried_and_named(monkeypatch, data):
+    """Seen live 2026-12-23: a blank answer arrived where results go, so Fli skipped its retry and blamed a format change."""
+    from fli.search import SearchFlights, _tfs
+
+    class Page:
+        url = "https://www.google.com/travel/flights"
+        text = f"AF_initDataCallback({{key: 'ds:1', isError: true, hash: '2', data:{data}, sideChannel: {{}}}});"
+
+        def raise_for_status(self):
+            pass
+
+    fetched = []
+
+    class Client:
+        def get(self, url, **kw):
+            fetched.append(url)
+            return Page()
+
+    monkeypatch.setattr(_tfs, "_sleep", lambda s: None)
+    search = SearchFlights()
+    search.client = Client()
+    out = FliProvider(search, Pacer(0, 0)).search_one_way("BOS", "MIA", date(2038, 1, 15), max_stops=0)
+    assert out.status == SearchStatus.SOURCE_ERROR
+    assert len(fetched) == _tfs.PAGE_FETCH_ATTEMPTS
+    assert "Google didn't return results" in out.error
+    assert f"Google sent: {json.dumps(json.loads(data))[:200]}" in out.error  # Discord and the dashboard show this text
+
+
+def test_the_alert_shows_what_google_sent_when_a_return_lookup_fails(monkeypatch):
+    """Return flights are looked up in Fli's worker threads; the answer must still reach the alert, within Discord's limit."""
+    from fli.search import _tfs, flights
+
+    from flightlens.alerts import AlertEngine
+
+    class Answers:
+        def get(self, url, **kw):
+            data = json.dumps([13, None, [["ErrorResponse", "x" * 5000]]])
+            return type("Page", (), {"url": url, "raise_for_status": lambda self: None,
+                                     "text": f"AF_initDataCallback({{key: 'ds:1', data:{data}, sideChannel: {{}}}});"})()
+
+    monkeypatch.setattr(_tfs, "_sleep", lambda s: None)
+    search = flights.SearchFlights()
+    search.client = Answers()
+    outbound = [FlightResult.model_validate(r) for r in load("fli_oneway_bos_den.json")[:3]]
+    real = search._fetch_flights
+    monkeypatch.setattr(search, "_fetch_flights", lambda f, **kw: outbound if kw["capture_session"] else real(f, **kw))
+    out = FliProvider(search, Pacer(0, 0)).search_round_trip("BOS", "DEN", date(2038, 1, 8), date(2038, 1, 10), max_stops=1)
+    assert out.status == SearchStatus.SOURCE_ERROR
+
+    class Store:
+        def alert_state(self, key):
+            return None
+
+        def record_alert(self, *a):
+            pass
+
+    class Discord:
+        def send(self, alert):
+            self.text = "\n".join(alert.lines)
+            return True
+
+    discord = Discord()
+    failure = f"round_trip {out.query}: {out.error}"
+    AlertEngine(Store(), discord).process("trip", checks=[], beat=None, target=None, failures=[failure] * 6, now=NOW)
+    assert discord.text.count('Google sent: [13, null, [["ErrorResponse"') == 5
+    assert len(discord.text) < 4000  # longer alerts are cut off

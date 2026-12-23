@@ -1,6 +1,8 @@
 from datetime import date
 
+import pytest
 from conftest import itin, offer, seg
+from pydantic import ValidationError
 
 from flightlens.config import DatePattern, DateSpec, TripPrefs
 from flightlens.dates import expand_date_pairs
@@ -60,3 +62,45 @@ def test_days_there_counts_calendar_days_from_landing_to_leaving():
     prefs = TripPrefs()
     assert trip_value(rt("2038-01-18", 521), US, prefs).days_there == 4   # land Fri, leave Mon: Fri Sat Sun Mon
     assert trip_value(rt("2038-01-17", 475), US, prefs).days_there == 3
+
+
+def trip(leave: str, land: str, price: float = 300):
+    """Round trip leaving home at `leave` and landing back home at `land` (home-local)."""
+    out = itin(seg("DL1", "BOS", "MIA", leave, f"{leave[:10]}T23:30"))
+    return offer(out, itin(seg("DL2", "MIA", "BOS", f"{land[:10]}T00:30", land)), price=price)
+
+
+@pytest.mark.parametrize("leave, land, pto", [
+    ("2038-01-15T17:59", "2038-01-17T20:00", 1),   # Friday, before free_from
+    ("2038-01-15T18:00", "2038-01-17T20:00", 0),   # Friday after work costs nothing
+    ("2038-01-15T18:30", "2038-01-18T20:00", 0),   # back on MLK Day
+    ("2038-01-14T19:00", "2038-01-17T20:00", 1),   # Thursday evening: Friday still counts
+    ("2038-01-15T18:30", "2038-01-19T08:00", 0),   # lands Tuesday in time for work
+    ("2038-01-15T18:30", "2038-01-19T08:01", 1),   # lands too late
+    ("2038-01-15T09:00", "2038-01-20T07:00", 2),   # Fri + Tue; Wednesday landing is in time
+])
+def test_travel_outside_work_hours_does_not_use_pto(leave, land, pto):
+    assert trip_value(trip(leave, land), US, TripPrefs()).pto_days == pto
+
+
+def test_work_hours_can_be_changed_or_turned_off():
+    t = trip("2038-01-15T18:30", "2038-01-19T07:00")
+    assert trip_value(t, WorkCalendar(free_from="19:00"), TripPrefs()).pto_days == 1
+    assert trip_value(t, WorkCalendar(back_by="06:00"), TripPrefs()).pto_days == 1
+    assert trip_value(t, WorkCalendar(free_from=None, back_by=None), TripPrefs()).pto_days == 2
+    with pytest.raises(ValidationError):
+        WorkCalendar(free_from="18:00Z")   # flight times are airport-local, without a zone
+
+
+def test_a_free_friday_evening_beats_a_saturday_departure():
+    fri = offer(itin(seg("DL1", "BOS", "MIA", "2038-01-15T18:30", "2038-01-15T20:30")),
+                itin(seg("DL2", "MIA", "BOS", "2038-01-18T18:00", "2038-01-18T20:30")), price=300)
+    sat = offer(itin(seg("DL3", "BOS", "MIA", "2038-01-16T09:00", "2038-01-16T11:00")),
+                itin(seg("DL2", "MIA", "BOS", "2038-01-18T18:00", "2038-01-18T20:30")), price=250)
+    assert trip_value(fri, US, TripPrefs()).effective_cost < trip_value(sat, US, TripPrefs()).effective_cost
+
+
+def test_one_way_fares_keep_counting_the_travel_day():
+    """Alone, a one-way doesn't say whether it starts or ends the trip, so neither exception applies."""
+    one_way = offer(itin(seg("DL1", "BOS", "MIA", "2038-01-15T18:30", "2038-01-15T20:30")), price=150)
+    assert trip_value(one_way, US, TripPrefs()).pto_days == 1
