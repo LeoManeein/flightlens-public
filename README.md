@@ -75,6 +75,57 @@ uv run flightlens verify example-long-weekend --top 3     # confirm sellers (use
 uv run flightlens history example-long-weekend
 ```
 
+## Make it yours
+
+Everything personal lives in two places that git ignores: `.env` for keys and `data/` for the database. A fork of this repo is public, so keep it that way.
+
+**1. Get your copy.** Fork the repo on GitHub, then:
+
+```bash
+git clone https://github.com/<your-username>/<your-fork>.git
+cd <your-fork>
+cp .env.example .env
+```
+
+Install and start it as shown in [Run it](#run-it). Skip the `import` line if you don't want the example trips.
+
+**2. Add keys (both optional).** Put them in `.env`, then restart the app.
+
+| Key | What it adds | Where to get it |
+|---|---|---|
+| `SERPAPI_API_KEY` | Seller checks: the airline's own price and what the fare includes | Create an account at [serpapi.com](https://serpapi.com), then copy the key from [Manage API key](https://serpapi.com/manage-api-key) |
+| `DISCORD_WEBHOOK_URL` | Price alerts | In Discord: channel settings → Integrations → Webhooks → New Webhook → Copy Webhook URL |
+
+Without them, search and ranking still work. Set **Settings → SerpApi budget** to match your plan (the default cap is 250 searches a month), and use **Send test alert** to check Discord.
+
+**3. Set your preferences** on the Settings page:
+
+- **Defaults for new trips & quotes:** home airport, stops, carry-on, what a PTO day costs you and what an extra day away is worth.
+- **Work calendar:** your country and state, extra days off, and holidays you work.
+
+Then use **New trip** to add your route, dates and time windows. Turn on tracking for a trip to search it daily while the app is running.
+
+**4. Look after your data.** There is no database to set up. FlightLens creates a SQLite file at `data/flightlens.db` the first time it runs (with Docker, in the `flightlens-data` volume).
+
+- **Back up trips and settings:** Settings → Backup & move, or `uv run flightlens export`. This leaves out price history and prices you recorded.
+- **Back up everything:** stop the app and copy the `data/` folder.
+- **Start over:** stop the app and delete the `data/` folder. This can't be undone.
+
+**5. Hosting it (optional).** The app has no login of its own. It's built to sit behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/), which handles sign-in. With Docker, add these to `.env`:
+
+```bash
+# Refuse requests that didn't sign in
+FLIGHTLENS_REQUIRE_ACCESS=1
+CF_ACCESS_TEAM_DOMAIN=your-team.cloudflareaccess.com
+CF_ACCESS_AUD=your-application-audience-tag
+# Used for links in alerts
+FLIGHTLENS_PUBLIC_URL=https://flights.example.com
+# Time zone for scheduled searches
+TZ=America/New_York
+```
+
+Then point a Cloudflare Tunnel at `http://localhost:8000`. If the team domain or audience tag is missing, every page except `/health` is refused.
+
 ## Tests
 
 ```bash
@@ -91,3 +142,7 @@ The tests run offline. Their routes, flight numbers and fares are invented.
 - The carry-on table in `config/carry_on.yaml` is a best effort. Check the airline's page before you book.
 - FlightLens never books anything or stores airline logins.
 - This is a personal project for personal use. It reads Google Flights through [Fli](https://github.com/punitarani/fli), an unofficial library that can break at any time, and isn't affiliated with Google or any airline.
+
+## License
+
+[MIT](LICENSE)

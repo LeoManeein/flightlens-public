@@ -83,8 +83,8 @@ function AlertsCard() {
       </div>
       {configured === false && (
         <p className="mt-2 text-xs text-slate-500">
-          Discord: channel settings → Integrations → Webhooks → New Webhook → Copy Webhook URL, then in the repo run
-          <code className="mx-1">scripts/set_secret.sh DISCORD_WEBHOOK_URL</code> and redeploy (or put it in <code>.env</code> locally).
+          Discord: channel settings → Integrations → Webhooks → New Webhook → Copy Webhook URL, then add it to
+          <code className="mx-1">.env</code> as <code>DISCORD_WEBHOOK_URL</code> and restart FlightLens.
         </p>
       )}
     </Card>

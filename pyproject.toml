@@ -3,6 +3,8 @@ name = "flightlens"
 version = "0.1.0"
 description = "Personal cash & award flight search and comparison"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "LeoManeein", email = "99426255+LeoManeein@users.noreply.github.com" }
 ]
