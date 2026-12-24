@@ -94,10 +94,10 @@ export function OneWayRow({ trip, res, busy, onRetry }: { trip: Trip; res: Resul
   const total = [...trip.outbound_dates, ...trip.inbound_dates].filter((d) => d >= today).length;
   if (!total) return null;
   const rows = [...res.outbound_only, ...res.inbound_only];
-  const low = Math.min(...rows.flatMap((r) => r.options.map((o) => o.price)));
+  const low = Math.min(...rows.flatMap((r) => r.options.flatMap((o) => o.fit_price ?? [])));
   const missed = rows.filter((r) => r.status === "source_error").length;
   const value = !rows.length ? `${plural(total, "date")}, not searched` : Number.isFinite(low) ? `${plural(rows.length, "date")}, from ${money(low)}${missed ? `, ${missed} not checked` : ""}`
-    : missed ? "Couldn’t check. Price unknown" : "Nothing fits your rules";
+    : missed ? "Couldn’t check. Price unknown" : rows.some((r) => r.options.length) ? "No carry-on fare" : "Nothing fits your rules";
   const side = (title: string, results: Results["outbound_only"]) => results.map((r) => (
     <div key={title + r.depart} className="mt-4 first:mt-0">
       <h3>{title}, {day(r.depart)}</h3>

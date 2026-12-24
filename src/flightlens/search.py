@@ -10,10 +10,10 @@ from pydantic import BaseModel, Field
 
 from flightlens.carry_on import CarryOnRules
 from flightlens.combine import combine_one_ways
-from flightlens.config import TripConfig
+from flightlens.config import TripConfig, TripPrefs
 from flightlens.dates import expand_date_pairs
 from flightlens.filters import Evaluation, evaluate_itinerary, evaluate_offer
-from flightlens.models import SearchOutcome, SearchStatus, Ticketing
+from flightlens.models import CarryOn, CashOffer, SearchOutcome, SearchStatus, Ticketing
 from flightlens.providers.base import CashProvider
 from flightlens.scoring import value_of
 from flightlens.workdays import WorkCalendar
@@ -67,6 +67,11 @@ def _dedupe(evals: list[Evaluation]) -> list[Evaluation]:
         if k not in best or e.offer.price < best[k].offer.price:  # same flights + ticketing: keep the cheaper quote
             best[k] = e
     return sorted(best.values(), key=_rank_key)
+
+
+def _can_pass(offer: CashOffer, prefs: TripPrefs, rules: CarryOnRules) -> bool:
+    return not set(offer.carriers) & set(prefs.exclude_carriers) and not (
+        prefs.carry_on_required and rules.for_carriers(offer.carriers) == CarryOn.EXCLUDED)
 
 
 def _fill_from_backup(backup: CashProvider, jobs, done: dict[tuple, SearchOutcome], pairs, tick) -> None:
@@ -136,8 +141,11 @@ def run_trip_search(trip: TripConfig, provider: CashProvider, rules: CarryOnRule
         good_o = [o for o in o_ok if not evaluate_itinerary(o.itineraries[0], legs[0], prefs)]
         good_r = [r for r in r_ok if not evaluate_itinerary(r.itineraries[0], legs[1], prefs)]
         candidates = rts[p].offers if p in rts else []
-        candidates = candidates + combine_one_ways(
-            good_o, good_r, limit=15, cost=lambda its, price: value_of(its, price, cal, prefs).effective_cost)
+        # Combined again without airlines that can't pass: many cheap ones would use up every place in the first list.
+        fit_o, fit_r = ([o for o in legs_ if _can_pass(o, prefs, rules)] for legs_ in (good_o, good_r))
+        for a, b in ((good_o, good_r), (fit_o, fit_r)):
+            candidates = candidates + combine_one_ways(
+                a, b, limit=15, cost=lambda its, price: value_of(its, price, cal, prefs).effective_cost)
         candidates += combine_one_ways(o_ok, r_ok, limit=10)
         evals = _dedupe([evaluate_offer(c, legs, prefs, rules, cal) for c in candidates])
         passing = [e for e in evals if e.passes]

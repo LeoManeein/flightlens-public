@@ -17,6 +17,7 @@ from dotenv import dotenv_values
 from flightlens.budget import BudgetSettings, BudgetStatus, budget_status
 from flightlens.carry_on import CarryOnRules
 from flightlens.config import TripConfig
+from flightlens.dates import expand_date_pairs
 from flightlens.filters import Evaluation, evaluate_offer
 from flightlens.providers.serpapi_provider import SerpApiProvider
 from flightlens.search import RETRY_AFTER_S, PairStatus, TripSearchResult, run_trip_search
@@ -114,13 +115,20 @@ def serp_client(store: Store, paths: Paths, max_calls: int, purpose: str) -> Ser
                          on_call=store.serp_ledger(purpose))
 
 
+def trip_dates(trip: TripConfig, cal: WorkCalendar) -> set[tuple[date, date]]:
+    """The trip's round-trip dates, past ones included. A saved search can be older than an edit to them."""
+    return set(expand_date_pairs(trip.dates, today=date.min, cal=cal))
+
+
 def evaluations_for_run(store: Store, trip: TripConfig, paths: Paths) -> tuple[int, list[Evaluation]] | None:
-    latest = store.latest_run(trip.name)
+    latest = store.latest_run(trip.name, among=store.runs_for(trip))
     if not latest:
         return None
     run_id, _, offers = latest
     r, cal = rules(paths), work_calendar(store)
-    return run_id, [evaluate_offer(o, [trip.outbound, trip.return_], trip.prefs, r, cal) for o in offers]
+    asked = trip_dates(trip, cal)
+    return run_id, [evaluate_offer(o, [trip.outbound, trip.return_], trip.prefs, r, cal) for o in offers
+                    if (o.itineraries[0].depart.date(), o.itineraries[-1].depart.date()) in asked]
 
 
 def one_way_evaluations(store: Store, trip: TripConfig, paths: Paths, run_id: int) -> list[list[Evaluation]]:
@@ -195,25 +203,35 @@ def make_gate(store: Store, trip: TripConfig, now: datetime, *, oneway: bool = F
 
 # ---- alerts -----------------------------------------------------------------------------------
 
-def check_rows(store: Store, trip: str) -> list[dict]:
-    """Every seller check for a trip with its offer, oldest first (also used by the API)."""
+def check_rows(store: Store, trip: str, route: tuple[str, str] | None = None) -> list[dict]:
+    """Every seller check for a trip with its offer, oldest first (also used by the API). `route` leaves out checks from
+    before the trip was pointed at another airport."""
     import json as _json
 
     from flightlens.models import CashOffer
     from flightlens.watch import flights_text
     out = []
     for r in store.db.execute("SELECT * FROM verifications WHERE trip = ? ORDER BY id", (trip,)):
-        o = CashOffer.model_validate(_json.loads(r["detail"])["offer"])
+        d = _json.loads(r["detail"])
+        o = CashOffer.model_validate(d["offer"])
+        if route and (o.itineraries[0].origin, o.itineraries[0].destination) != route:
+            continue
         out.append({"row": r, "offer": o, "verified_price": r["verified_price"], "sellers": r["sellers"], "fares": r["fares"],
-                    "checked_at": r["checked_at"], "status": r["status"], "flights": flights_text(o),
+                    "checked_at": r["checked_at"], "priced_at": priced_at(r["checked_at"], d), "status": r["status"],
+                    "flights": flights_text(o),
                     "depart": o.itineraries[0].depart.date().isoformat(), "ret": o.itineraries[-1].depart.date().isoformat()})
     return out
+
+
+def priced_at(checked_at: str, detail: dict) -> str:
+    """When the prices in a saved check were asked for, which is what the dashboard shows as their age."""
+    return min([checked_at, *(t["priced_at"][:19] for t in detail["tickets"] if t.get("priced_at"))])
 
 
 def alert_baseline(store: Store, trip: TripConfig, now: datetime) -> tuple[float | None, dict[str, float]]:
     """(price to beat, last airline-direct price per `option_key`) as they stood *before* a run."""
     from flightlens.watch import option_key, price_to_beat
-    rows = check_rows(store, trip.name)
+    rows = check_rows(store, trip.name, (trip.origin, trip.destination))
     beat = price_to_beat(store.quotes(trip.name), rows, now)
     previous = {option_key(r["depart"], r["ret"], r["flights"]): r["verified_price"] for r in rows if r["verified_price"] is not None}
     return (beat["price"] if beat else None), previous

@@ -142,7 +142,7 @@ def test_a_run_says_what_it_found_and_what_the_one_before_found(app):
     first = search(c)
     assert (first["price"], first["previous_price"], first["city"]) == (290, None, "Denver")
     s = services.open_store(paths)
-    s.db.execute("UPDATE pair_results SET best_price = 350 WHERE run_id = ?", (first["run_id"],))
+    s.db.execute("UPDATE offers SET price = 350 WHERE run_id = ?", (first["run_id"],))
     s.db.commit()
     second = search(c)
     assert (second["price"], second["previous_price"]) == (290, 350)
@@ -221,9 +221,9 @@ def test_dates_that_have_passed_are_never_the_best_trip(app):
     s = services.open_store(paths)
     trip, res = services.all_trips(s, paths)[TRIP], c.get(f"/api/trips/{TRIP}/results").json()
     cal = services.work_calendar(s)
-    now = trip_summary(s.db, trip, res, cal, today=date(2038, 1, 14))
+    now = trip_summary(s.db, trip, res, s.runs_for(trip), cal, today=date(2038, 1, 14))
     assert now["best"]["depart"] >= "2038-01-14" and now["one_way"]["price"] == 150 and now["dates_left"] is True
-    later = trip_summary(s.db, trip, res, cal, today=date(2039, 1, 1))
+    later = trip_summary(s.db, trip, res, s.runs_for(trip), cal, today=date(2039, 1, 1))
     assert later["best"] is None and later["dates"]["total"] == 0 and later["dates_left"] is False
     assert later["one_way"] == {"total": 0, "failed": 0, "price": None}
 
@@ -261,6 +261,7 @@ def test_history_says_how_many_dates_a_search_could_not_check(app):
     paths, c = app
     job = search(c)
     s = services.open_store(paths)
+    s.db.execute("UPDATE offers SET passes = 0 WHERE run_id = ?", (job["run_id"],))
     s.db.execute("UPDATE pair_results SET status = 'no_match', best_price = NULL WHERE run_id = ?", (job["run_id"],))
     s.db.execute("UPDATE pair_results SET status = 'source_error' WHERE run_id = ? AND rowid IN "
                  "(SELECT rowid FROM pair_results WHERE run_id = ? LIMIT 1)", (job["run_id"], job["run_id"]))

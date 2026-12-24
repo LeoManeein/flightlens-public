@@ -3,7 +3,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { Button, Pill, Technical } from "@/components/kit";
 import { api, Budget, problems, RunSummary } from "@/lib/api";
-import { clock, dayAndTime, list, money, plural } from "@/lib/format";
+import { clock, dayAndTime, list, money, onMyClock, plural } from "@/lib/format";
 import { checksFailed, failedAll, notConfirmed } from "@/lib/jobs";
 
 type Upcoming = { id: string; trip: string; next_run: string | null; paid_limit: number; trip_limit: number };
@@ -126,7 +126,7 @@ const missedTags = (r: RunSummary): string[] => {
 function Runs({ runs, alerted, onRefresh }: { runs: RunSummary[]; alerted: RunSummary[]; onRefresh: () => void }) {
   const [filter, setFilter] = useState<(typeof FILTERS)[number][0]>("all");
   const [all, setAll] = useState(false);
-  const matching = [...(filter === "alerts" ? alerted : runs)].sort((a, b) => b.started_at.localeCompare(a.started_at)).filter((r) => filter !== "missed" || missedTags(r).length);
+  const matching = [...(filter === "alerts" ? alerted : runs)].sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at) || b.id - a.id).filter((r) => filter !== "missed" || missedTags(r).length);
   const shown = all ? matching : matching.slice(0, SHOWN);
   const days = new Map<string, RunSummary[]>();
   for (const r of shown) {
@@ -159,7 +159,7 @@ function Run({ r }: { r: RunSummary }) {
   return (
     <details className="run">
       <summary>
-        <span className="whitespace-nowrap text-sm text-muted">{clock(r.started_at)}</span>
+        <span className="whitespace-nowrap text-sm text-muted">{clock(onMyClock(r.started_at))}</span>
         <span className="min-w-0 break-words"><Sentence r={r} /></span>
         <span className="flex flex-wrap justify-end gap-1.5">
           {r.alerts.length > 0 && <span className="tag alert">You got an alert</span>}

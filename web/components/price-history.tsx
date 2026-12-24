@@ -1,12 +1,12 @@
 "use client";
 import { History } from "@/lib/api";
-import { day, money, monthDay, plural, when } from "@/lib/format";
+import { day, money, monthDay, onMyClock, plural, when } from "@/lib/format";
 
 const SHOWN = 60;
 
 /** Best price per search. Thick: confirmed by an airline. Thin: search price. "?": that search got no answer. */
 export function PriceHistory({ runs: all, target }: { runs: History["runs"]; target: number | null }) {
-  const runs = all.slice(-SHOWN);
+  const runs = all.slice(-SHOWN).map((r) => ({ ...r, started_at: onMyClock(r.started_at) }));
   const priced = runs.filter((r) => r.best_price != null || r.best_verified != null);
   if (!priced.length) return <p className="text-muted">{runs.length ? "No price found yet." : "Prices show up here as searches run."}</p>;
   const latest = priced[priced.length - 1], dayOf = (r: History["runs"][number]) => r.started_at.slice(0, 10);

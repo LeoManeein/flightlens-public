@@ -4,17 +4,17 @@
    attention: the best trip, being at or under target, the next step. Every text pair meets WCAG AA. */
 :root {
   --panel: #f4f4f1; --card: #fbfbf9; --ink: #161616; --muted: #5c5c59; --line: #d5d5d0; --faint: #a9a9a3;
-  --accent: #ff5c1a; --accent-text: #b23a05; --on-accent: #161616; --tail: transparent;
+  --accent: #ff5c1a; --accent-text: #b23a05; --on-accent: #161616;
   color-scheme: light;
 }
 [data-theme="night"] {
   --panel: #0d0d0f; --card: #151517; --ink: #f2f2f0; --muted: #9b9b99; --line: #28282b; --faint: #4b4b50;
-  --accent: #ff6a2b; --accent-text: #ff8a55; --on-accent: #161616; --tail: #f4f4f1;
+  --accent: #ff6a2b; --accent-text: #ff8a55; --on-accent: #161616; --tail-edge: #b9bcbd;
   color-scheme: dark;
 }
 [data-theme="radar"] {
   --panel: #05100c; --card: #0a1a14; --ink: #d6ffe9; --muted: #7fb59b; --line: #16342a; --faint: #245c48;
-  --accent: #c6ff3d; --accent-text: #c6ff3d; --on-accent: #0a1a14; --tail: #f4f4f1;
+  --accent: #c6ff3d; --accent-text: #c6ff3d; --on-accent: #0a1a14; --tail-edge: #b9bcbd;
   color-scheme: dark;
 }
 
@@ -99,7 +99,9 @@
   .tech code { display: block; padding-top: 6px; font: 12px/1.5 var(--font-mono); color: var(--muted); overflow-wrap: anywhere; }
 
   .tails { display: inline-flex; gap: 3px; margin-right: 7px; vertical-align: middle; }
-  .tail { width: 26px; height: 20px; object-fit: cover; border-radius: 4px; background: var(--tail); }
+  .tail { width: 26px; height: 20px; object-fit: cover; }
+  /* Many tails are navy or black. On dark pages a thin light edge follows the tail's own shape, with nothing behind it. */
+  :is([data-theme="night"], [data-theme="radar"]) .tail { filter: drop-shadow(.6px 0 var(--tail-edge)) drop-shadow(-.6px 0 var(--tail-edge)) drop-shadow(0 .6px var(--tail-edge)) drop-shadow(0 -.6px var(--tail-edge)); }
   .tail-code { width: 26px; height: 20px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 4px; font-size: 11px; font-weight: 600; line-height: 1; color: var(--ink); }
 
   .working { height: 3px; border-radius: 3px; background: var(--line); overflow: hidden; }
@@ -166,6 +168,7 @@
   .rank-row:hover { background: var(--card); }
   .rank-row .num { font-size: 22px; text-align: right; }
   .rank-row .num small { font-size: 14px; }
+  .rank-row .num .by-airline { display: block; font-size: 12px; font-weight: 400; letter-spacing: 0; color: var(--muted); white-space: nowrap; }
   .rank-air, .rank-facts, .rank-off { font-size: 13px; color: var(--muted); }
   .rank-air { margin-left: 8px; }
   .rank-facts { display: block; }

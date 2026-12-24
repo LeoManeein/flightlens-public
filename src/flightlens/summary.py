@@ -17,7 +17,8 @@ REUSED_NOTE = re.compile(r"(\d+) option\(s\) unchanged, last seller check reused
 
 def pick(pair: dict) -> dict | None:
     """The price to show for one choice of dates: the airline's own price when a current check has one, else the
-    best-ranked search price. `rank_*` are the numbers that decided its place in the list, which may come from the other."""
+    best-ranked search price. `rank_*` are the numbers that decided its place in the list, which may come from the other
+    flights; everything else is about the flights whose price is shown."""
     option, checked = next(iter(pair["options"]), None), pair["verified"]
     if not option and not checked:
         return None
@@ -27,8 +28,9 @@ def pick(pair: dict) -> dict | None:
         "price": option["price"], "confirmed": False, "at": option["observed_at"], "provider": option["provider"],
         "carry_on": option["carry_on"], "ticketing": option["ticketing"], "carriers": option["carriers"]}
     ranked = min((r for r in (checked, option) if r and r["effective_cost"] is not None), key=lambda r: r["effective_cost"])
-    return {**shown, "rank_price": ranked["price"], "rank_cost": ranked["effective_cost"],
-            **{k: ranked[k] for k in ("pto_days", "stay_hours", "days_there")}}
+    return {**shown, **{k: (checked or option)[k] for k in ("pto_days", "stay_hours", "days_there")},
+            "rank_price": ranked["price"], "rank_cost": ranked["effective_cost"],
+            "rank_pto_days": ranked["pto_days"], "rank_stay_hours": ranked["stay_hours"]}
 
 
 def failed(pair: dict) -> bool:
@@ -38,7 +40,13 @@ def failed(pair: dict) -> bool:
 
 def one_ways(rows: list[dict]) -> dict:
     return {"total": len(rows), "failed": sum(r["status"] == "source_error" for r in rows),
-            "price": min((o["price"] for r in rows for o in r["options"]), default=None)}
+            "price": min((o["fit_price"] for r in rows for o in r["options"] if o["fit_price"] is not None), default=None)}
+
+
+# The lowest fare that fit the rules in each search. `pair_results.best_price` is another number: the fare of the
+# best-ranked flights, which can cost more.
+LOWEST = ("SELECT run_id, MIN(price) AS price FROM offers WHERE passes = 1 "
+          "AND run_id IN (SELECT id FROM runs WHERE trip = :trip) GROUP BY run_id")
 
 
 def _still_listed(db, run_id: int, check: dict) -> bool:
@@ -72,24 +80,26 @@ def airline_prices(db, trip: str, runs: list[tuple[int, str]], valid_days: float
     return out
 
 
-def run_prices(db, trip: str, valid_days: float) -> list[dict]:
-    """Per search, oldest first: the lowest search price, the lowest airline price known if it asked the airlines,
+def run_prices(db, trip: str, valid_days: float, among: list[int]) -> list[dict]:
+    """Per search in `among`, oldest first: the lowest search price, the lowest airline price known if it asked the airlines,
     whether every search failed, and how many dates weren't checked."""
     rows = [dict(r) for r in db.execute(
-        """SELECT r.id, r.started_at AS at, p.price, p.failed, p.missed, v.confirmed, v.checked FROM runs r
-           LEFT JOIN (SELECT run_id, MIN(best_price) AS price, MIN(status = 'source_error') AS failed,
+        f"""SELECT r.id, r.started_at AS at, low.price, p.failed, p.missed, v.confirmed, v.checked FROM runs r
+           LEFT JOIN ({LOWEST}) low ON low.run_id = r.id
+           LEFT JOIN (SELECT run_id, MIN(status = 'source_error') AS failed,
                              SUM(status = 'source_error') AS missed
                       FROM pair_results WHERE trip = :trip GROUP BY run_id) p ON p.run_id = r.id
            LEFT JOIN (SELECT run_id, MIN(verified_price) AS confirmed, MAX(checked_at) AS checked
                       FROM verifications WHERE trip = :trip AND status = 'verified' GROUP BY run_id) v ON v.run_id = r.id
-           WHERE r.trip = :trip ORDER BY r.id""", {"trip": trip})]
+           WHERE r.trip = :trip AND r.id IN (SELECT value FROM json_each(:among)) ORDER BY r.id""",
+        {"trip": trip, "among": json.dumps(among)})]
     asked = [r for r in rows if r["confirmed"] is not None]
     for r, price in zip(asked, airline_prices(db, trip, [(r["id"], r["checked"]) for r in asked], valid_days), strict=True):
         r["confirmed"] = price
     return rows
 
 
-def trip_summary(db, trip, results: dict, cal=None, today: date | None = None) -> dict:
+def trip_summary(db, trip, results: dict, among: list[int], cal=None, today: date | None = None) -> dict:
     """Only dates still ahead count: a saved search can be older than some of the trips in it."""
     today = today or date.today()
     pairs, rows = ([p for p in found if p["depart"] >= today.isoformat()]
@@ -102,12 +112,15 @@ def trip_summary(db, trip, results: dict, cal=None, today: date | None = None) -
             or bool(expand_date_pairs(trip.dates, today, cal)),
             "one_way": one_ways(rows),
             "recent": [{k: r[k] for k in ("at", "price", "confirmed")}
-                       for r in run_prices(db, trip.name, trip.monitor.recheck_after_days)[-RECENT_RUNS:]]}
+                       for r in run_prices(db, trip.name, trip.monitor.recheck_after_days, among)[-RECENT_RUNS:]]}
 
 
-def job_summary(db, job: dict, trip) -> dict:
-    """What one run found, so the Activity page doesn't read it out of the log text."""
-    out = {"city": place(trip.destination)["city"] or trip.destination if trip else None, "dates_total": 0, "dates_failed": 0,
+def job_summary(db, job: dict, trip, routes: dict[int, tuple[str, str] | None]) -> dict:
+    """What one run found, so the Activity page doesn't read it out of the log text. `routes`: the trip's searches and where
+    each went, because the trip may have been pointed at another airport since."""
+    route = routes.get(job["run_id"])
+    to = trip and (route[1] if route else trip.destination)
+    out = {"city": place(to)["city"] or to if to else None, "dates_total": 0, "dates_failed": 0,
            "one_way_total": 0, "one_way_failed": 0, "backup_searches": 0, "price": None, "previous_price": None,
            "checked": 0, "reused": 0, "checks_failed": 0, "confirmed_price": None, "one_way_confirmed": None,
            "previous_confirmed": None, "alerts": []}
@@ -120,16 +133,17 @@ def job_summary(db, job: dict, trip) -> dict:
         return out
     run = (job["run_id"],)
     if job["job"] != "verify":  # a check of the last search didn't search these dates itself
-        total, bad, price = db.execute("SELECT COUNT(*), SUM(status = 'source_error'), MIN(best_price) FROM pair_results WHERE run_id = ?",
-                                       run).fetchone()
+        total, bad = db.execute("SELECT COUNT(*), SUM(status = 'source_error') FROM pair_results WHERE run_id = ?", run).fetchone()
+        price = db.execute("SELECT MIN(price) FROM offers WHERE run_id = ? AND passes = 1", run).fetchone()[0]
         out |= {"dates_total": total, "dates_failed": bad or 0, "price": price}
         for table in ("outbound_results", "inbound_results"):
             total, bad = db.execute(f"SELECT COUNT(*), SUM(status = 'source_error') FROM {table} WHERE run_id = ?", run).fetchone()
             out["one_way_total"] += total
             out["one_way_failed"] += bad or 0
         out["backup_searches"] = db.execute("SELECT COUNT(*) FROM searches WHERE run_id = ? AND provider = 'serpapi'", run).fetchone()[0]
-        before = db.execute("SELECT MIN(best_price) FROM pair_results WHERE trip = ? AND run_id < ? AND best_price IS NOT NULL "
-                            "GROUP BY run_id ORDER BY run_id DESC LIMIT 1", (job["trip"], job["run_id"])).fetchone()
+        same = json.dumps([i for i, r in routes.items() if i < job["run_id"] and r == route])
+        before = db.execute("SELECT MIN(price) FROM offers WHERE passes = 1 AND run_id IN (SELECT value FROM json_each(?)) "
+                            "GROUP BY run_id ORDER BY run_id DESC LIMIT 1", (same,)).fetchone()
         out["previous_price"] = before[0] if before else None
     # One-way prices stay apart: they can't be compared with round trips.
     for table, key in (("verifications", "confirmed_price"), ("oneway_verifications", "one_way_confirmed")):
@@ -143,7 +157,8 @@ def job_summary(db, job: dict, trip) -> dict:
     if out["confirmed_price"] is not None or out["reused"]:
         out["confirmed_price"] = airline_prices(db, job["trip"], [(job["run_id"], finished)], valid_days)[0]
     before = db.execute("SELECT run_id, checked_at FROM verifications WHERE trip = ? AND checked_at < ? AND verified_price IS NOT NULL "
-                        "ORDER BY id DESC LIMIT 1", (job["trip"], started)).fetchone()
+                        "AND run_id IN (SELECT value FROM json_each(?)) ORDER BY id DESC LIMIT 1",
+                        (job["trip"], started, json.dumps([i for i, r in routes.items() if r == route]))).fetchone()
     if before:
         out["previous_confirmed"] = airline_prices(db, job["trip"], [(before["run_id"], before["checked_at"])], valid_days)[0]
     return out

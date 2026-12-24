@@ -42,6 +42,12 @@ export function clock(time: string): string {
   return `${h % 12 || 12}${m ? `:${String(m).padStart(2, "0")}` : ""} ${h < 12 ? "AM" : "PM"}`;
 }
 
+/** A saved moment as an ISO date and time on the viewer's own clock, for clock() and monthDay(). Never for flight times: those are airport-local. */
+export function onMyClock(iso: string): string {
+  const t = new Date(iso);
+  return new Date(t.getTime() - t.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+}
+
 /** "today, 7 AM", "tomorrow, 7 AM" or "Fri, Jan 1, 7 AM" */
 export function dayAndTime(iso: string): string {
   const t = new Date(iso);

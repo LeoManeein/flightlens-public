@@ -9,6 +9,8 @@ const optionKey = (o: Offer) => o.key + o.ticketing;
 export const ticketText = (o: Offer) => (o.itineraries.length < 2 ? "One-way ticket" : o.ticketing === "single_ticket" ? "One ticket" : "Two separate tickets");
 const BAG: Record<string, string> = { included: "Carry-on included", excluded: "No carry-on at this price", unknown: "Carry-on not confirmed" };
 export const bagText = (value?: string) => BAG[value ?? "unknown"] ?? BAG.unknown;
+/** A search doesn't say what a fare includes. This is what the airline's lowest fare usually comes with. */
+const usualBag = (value?: string) => ({ included: "Carry-on usually included, not confirmed", excluded: "Usually no carry-on at this price" })[value ?? ""] ?? BAG.unknown;
 
 /** Google Flights' page for these exact flights: every seller, airline and agencies. */
 export function BookLinks({ offer, button = false }: { offer: Offer; button?: boolean }) {
@@ -104,7 +106,7 @@ export function OfferRow({ offer, price = offer.price, children }: { offer: Offe
         ))}
         {children ?? (
           <p className="text-sm text-muted">
-            {ticketText(offer)}. {bagText(offer.carry_on)}. {offer.pto_days != null && `${daysOff(offer.pto_days)}${offer.itineraries[1] ? `, ${plural(nights({ depart: offer.itineraries[0].depart.slice(0, 10), ret: offer.itineraries[1].depart.slice(0, 10) }), "night")}` : ""}. `}
+            {ticketText(offer)}. {usualBag(offer.carry_on)}. {offer.pto_days != null && `${daysOff(offer.pto_days)}${offer.itineraries[1] ? `, ${plural(nights({ depart: offer.itineraries[0].depart.slice(0, 10), ret: offer.itineraries[1].depart.slice(0, 10) }), "night")}` : ""}. `}
             {sourceText(offer.provider, offer.observed_at)}.
           </p>
         )}
@@ -186,11 +188,11 @@ export function FlightsPanel({ pair, trip, res, rank, watching, onWatch, onClose
             </h3>
             <p className="mt-1 text-sm text-muted">
               {verified ? `Confirmed with the airline ${ago(verified.checked_at)}${verified.fares ? `: ${fareText(verified.fares)}` : ""}. ${bagText(verified.carry_on)}.`
-                : `${sourceText(main.provider, main.observed_at)}. Nobody has confirmed who sells it${main.carry_on === "included" ? "" : " or whether a carry-on is included"}.`}
+                : `${sourceText(main.provider, main.observed_at)}. Nobody has confirmed who sells it or whether a carry-on is included.`}
               {two ? " Two separate tickets, so a delay on one doesn’t protect the other." : " One ticket."}
             </p>
             {verified && verified.search_price !== verified.price && (
-              <p className="mt-1 text-sm text-muted">{verified.search_carry_on === "excluded" ? `The lowest fare is ${money(verified.search_price)}, without a carry-on.` : `The search showed ${money(verified.search_price)}.`}</p>
+              <p className="mt-1 text-sm text-muted">{verified.search_carry_on === "excluded" ? `The lowest fare is ${money(verified.search_price)}, usually without a carry-on.` : `The search showed ${money(verified.search_price)}.`}</p>
             )}
             {!verified && main.check && <p className="mt-1 text-sm">{checkText(main.check)}.</p>}
             <div className="mt-3 flex flex-wrap gap-2">
@@ -204,7 +206,7 @@ export function FlightsPanel({ pair, trip, res, rank, watching, onWatch, onClose
           <div>
             <h3>{rank ? `Why it’s number ${rank} overall` : "How it’s ranked"}</h3>
             <Formula pick={pick} trip={trip} />
-            {pick.rank_price !== pick.price && <p className="text-sm text-muted">The order uses the best price found, {money(pick.rank_price)}.</p>}
+            {(pick.rank_price !== pick.price || pick.rank_cost !== (verified ?? pair.options[0]).effective_cost) && <p className="text-sm text-muted">The order uses the best-scoring flights on these dates, at {money(pick.rank_price)}, seller not confirmed. They can be other flights than the ones shown.</p>}
             {holiday && <p className="text-sm text-muted">{holiday === "Day off" ? "A day you already have off" : holiday} falls on these dates, so it doesn’t cost a day off.</p>}
           </div>
         </div>
@@ -224,7 +226,7 @@ export function FlightsPanel({ pair, trip, res, rank, watching, onWatch, onClose
               )}
               <OfferGroup title="Fit your rules" offers={others} of={fit} onAll={showAll} />
               <OfferGroup title="Need a pricier fare for a carry-on" offers={pricier} of={needFare} onAll={showAll}
-                note="The price is the lowest fare, which has no full-size carry-on. Confirming with the airline finds the price with one." />
+                note="The price is the lowest fare, which usually has no full-size carry-on. Confirming with the airline finds the price with one." />
               <OfferGroup title="Cheapest that break a rule" offers={listed.rejected} of={pair.n_rejected} onAll={showAll} />
               {lost && <p role="alert" className="mt-2 text-sm">Couldn’t load the other flights. Try again.</p>}
             </div>
@@ -237,7 +239,7 @@ export function FlightsPanel({ pair, trip, res, rank, watching, onWatch, onClose
 
 /** price + days off − time there, with the numbers the ranking really used. */
 export function formulaParts(pick: NonNullable<Pair["pick"]>, trip: Trip) {
-  const off = pick.pto_days * trip.prefs.pto_day_cost;
+  const off = pick.rank_pto_days * trip.prefs.pto_day_cost;
   // Rounded so the numbers on screen add up.
   const [fare, total] = [Math.round(pick.rank_price), Math.round(pick.rank_cost)];
   return { fare, off, there: Math.max(0, Math.round(fare + off - total)), total };
@@ -247,8 +249,8 @@ export const score = (n: number) => (n < 0 ? "−" : "") + Math.abs(n).toLocaleS
 
 function Formula({ pick, trip }: { pick: NonNullable<Pair["pick"]>; trip: Trip }) {
   const f = formulaParts(pick, trip);
-  const parts = [[money(f.fare), "fare"], [`+ ${money(f.off)}`, daysOff(pick.pto_days).toLowerCase()],
-    [`− ${money(f.there)}`, `${plural(Math.round(pick.stay_hours ?? 0), "hour")} there`], [`= ${score(f.total)}`, "score, lowest wins"]];
+  const parts = [[money(f.fare), "fare"], [`+ ${money(f.off)}`, daysOff(pick.rank_pto_days).toLowerCase()],
+    [`− ${money(f.there)}`, `${plural(Math.round(pick.rank_stay_hours ?? 0), "hour")} there`], [`= ${score(f.total)}`, "score, lowest wins"]];
   return <><div className="formula">{parts.map(([value, label]) => <Fragment key={label}><span><span className="num">{value}</span><span className="text-sm text-muted">{label}</span></span></Fragment>)}</div>
     <p className="text-sm text-muted">Every 24 hours there take off {money(trip.prefs.extra_day_value)}. The score only sets the order. It isn’t a price.</p></>;
 }

@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from flightlens.filters import Evaluation
 from flightlens.models import CarryOn, CashOffer, Itinerary, SellerConfidence, Ticketing
-from flightlens.verify.serpapi import SerpApiClient, SerpApiError, carry_on_from_baggage, flight_code
+from flightlens.verify.serpapi import SerpApiClient, SerpApiError, asked_at, carry_on_from_baggage, flight_code
 
 
 class VerifyStatus(StrEnum):
@@ -37,6 +37,7 @@ class TicketCheck(BaseModel):
     found: bool
     quotes: list[FareQuote] = Field(default_factory=list)
     chosen: FareQuote | None = None
+    priced_at: datetime | None = None  # when the sellers were asked; earlier than the check when a saved answer was reused
 
     @property
     def cheapest_third_party(self) -> FareQuote | None:
@@ -50,6 +51,11 @@ class Verification(BaseModel):
     calls: int = 0
     error: str | None = None
     checked_at: datetime = Field(default_factory=datetime.now)
+
+    @property
+    def priced_at(self) -> datetime:
+        """How old the price is: the oldest answer it is made of."""
+        return min([self.checked_at, *(t.priced_at for t in self.tickets if t.priced_at)])
 
     @property
     def price(self) -> float | None:
@@ -182,6 +188,11 @@ def _choose(quotes: list[FareQuote], carry_on_required: bool) -> FareQuote | Non
     return None
 
 
+def _priced(codes: list[str], data: dict, carry_on_required: bool) -> TicketCheck:
+    quotes = _quotes(data)
+    return TicketCheck(flights=codes, found=True, quotes=quotes, chosen=_choose(quotes, carry_on_required), priced_at=asked_at(data))
+
+
 def _base(it: Itinerary) -> dict:
     # Deliberately unfiltered: `stops` + `show_hidden` made SerpApi return nothing for some dates (2026-12-05).
     return {"departure_id": it.origin, "arrival_id": it.destination, "outbound_date": it.depart.date().isoformat()}
@@ -203,8 +214,7 @@ def _check_one_way(c: SerpApiClient, it: Itinerary, carry_on_required: bool) -> 
     row = _match(_search_rows(c, **params), it)
     if not row or not row.get("booking_token"):
         return TicketCheck(flights=codes, found=False)
-    quotes = _quotes(c.flights(**params, booking_token=row["booking_token"]))
-    return TicketCheck(flights=codes, found=True, quotes=quotes, chosen=_choose(quotes, carry_on_required))
+    return _priced(codes, c.flights(**params, booking_token=row["booking_token"]), carry_on_required)
 
 
 def _check_round_trip(c: SerpApiClient, out: Itinerary, ret: Itinerary, carry_on_required: bool) -> TicketCheck:
@@ -216,8 +226,7 @@ def _check_round_trip(c: SerpApiClient, out: Itinerary, ret: Itinerary, carry_on
     r_row = _match(_search_rows(c, **params, departure_token=o_row["departure_token"]), ret)
     if not r_row or not r_row.get("booking_token"):
         return TicketCheck(flights=codes, found=False)
-    quotes = _quotes(c.flights(**params, booking_token=r_row["booking_token"]))
-    return TicketCheck(flights=codes, found=True, quotes=quotes, chosen=_choose(quotes, carry_on_required))
+    return _priced(codes, c.flights(**params, booking_token=r_row["booking_token"]), carry_on_required)
 
 
 def verify_offer(offer: CashOffer, client: SerpApiClient, carry_on_required: bool,

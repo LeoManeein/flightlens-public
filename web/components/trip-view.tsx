@@ -9,7 +9,7 @@ import { PriceHistory } from "@/components/price-history";
 import { SearchBox } from "@/components/search-box";
 import { ChecksRow, OneWayRow, QuotesRow, WatchedRow } from "@/components/trip-extras";
 import { api, ApiError, Budget, History, Offer, Pair, Results, RunSummary, Trip } from "@/lib/api";
-import { ago, clock, list, money, monthDay, nights, plural } from "@/lib/format";
+import { ago, clock, list, money, monthDay, nights, onMyClock, plural } from "@/lib/format";
 import { useTripJob } from "@/lib/jobs";
 import { airlinesOf, daysOff, pairKey, pairState, range, rulesText, sourceText, targetText, watches, watchText } from "@/lib/trips";
 
@@ -202,7 +202,7 @@ function TripPage({ name }: { name: string }) {
 
 function lastFound(hist: History): string | null {
   const last = [...hist.runs].reverse().find((r) => r.best_verified != null || r.best_price != null);
-  return last ? `Last found ${money(last.best_verified ?? last.best_price)} on ${monthDay(last.started_at)}` : hist.runs.length ? "No price found yet" : null;
+  return last ? `Last found ${money(last.best_verified ?? last.best_price)} on ${monthDay(onMyClock(last.started_at))}` : hist.runs.length ? "No price found yet" : null;
 }
 
 /** The selected dates at a glance. Price, days off and nights change together as you move across the board. */
@@ -266,7 +266,7 @@ function Ranked({ pairs, sort, trip, onOpen }: { pairs: Priced[]; sort: Sort; tr
   return (
     <section aria-label="Ranked dates">
       <h2>Ranked for you</h2>
-      <p className="mt-1 text-sm text-muted">{why} ✓ means the airline confirmed the price.</p>
+      <p className="mt-1 text-sm text-muted">{why}</p>
       <ol className="ranked" ref={box}>
         {shown.map((p, i) => {
           const holiday = p.ret_holiday ?? p.depart_holiday;
@@ -281,7 +281,7 @@ function Ranked({ pairs, sort, trip, onOpen }: { pairs: Priced[]; sort: Sort; tr
                   <span className="rank-off phone">{daysOff(p.pick.pto_days)}{holiday && holiday !== "Day off" && `, ${holiday}`}</span>
                 </span>
                 <span className="rank-off">{daysOff(p.pick.pto_days)}{holiday && holiday !== "Day off" && <><br />{holiday}</>}</span>
-                <span className="num">{money(p.pick.price)}{p.pick.confirmed && <><small aria-hidden> ✓</small><span className="sr-only">, airline price confirmed</span></>}</span>
+                <span className="num">{money(p.pick.price)}{p.pick.confirmed && <small className="by-airline"><span className="sr-only">, </span>from the airline</small>}</span>
               </button>
             </li>
           );

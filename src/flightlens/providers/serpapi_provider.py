@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta
 from functools import cache
 
 from fli.models import Airline
@@ -17,7 +17,7 @@ from fli.models import Airline
 from flightlens.config import LegPrefs, TripPrefs
 from flightlens.filters import evaluate_itinerary
 from flightlens.models import CashOffer, Freshness, Itinerary, SearchOutcome, Segment, Ticketing
-from flightlens.verify.serpapi import SerpApiClient, SerpApiError, flight_code
+from flightlens.verify.serpapi import SerpApiClient, SerpApiError, asked_at, flight_code
 
 LIVE_FOR = timedelta(minutes=10)  # an answer older than this (from a cache) is labelled CACHED
 
@@ -57,14 +57,6 @@ def _itinerary(row: dict) -> Itinerary:
     return Itinerary(segments=[_segment(f) for f in row["flights"]], duration_min=row["total_duration"])
 
 
-def _observed(data: dict) -> datetime:
-    """When Google was actually asked (SerpApi reports UTC), in server-local time like every other timestamp."""
-    raw = (data.get("search_metadata") or {}).get("created_at")
-    if not raw:
-        return datetime.now()
-    return datetime.strptime(raw, "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=UTC).astimezone().replace(tzinfo=None)
-
-
 def _offer(itineraries: list[Itinerary], price: float, observed_at: datetime) -> CashOffer:
     fresh = datetime.now() - observed_at <= LIVE_FOR
     return CashOffer(itineraries=itineraries, price=float(price), ticketing=Ticketing.SINGLE_TICKET, provider="serpapi",
@@ -87,7 +79,7 @@ class SerpApiProvider:
             rows = [r for r in (data.get("best_flights") or []) + (data.get("other_flights") or [])
                     if r.get("price") is not None and r.get("flights")]
             if rows:
-                return rows, _observed(data)
+                return rows, asked_at(data) or datetime.now()
         raise SerpApiError("no flights returned, which SerpApi sometimes does for flights that exist")
 
     def search_one_way(self, origin: str, dest: str, day: date, *, max_stops: int) -> SearchOutcome:

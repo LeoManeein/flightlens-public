@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Protocol
 
 import httpx
@@ -33,6 +34,17 @@ def carry_on_from_baggage(items: list[str]) -> CarryOn:
     if "carry-on" in text:
         return CarryOn.EXCLUDED
     return CarryOn.UNKNOWN
+
+
+def asked_at(data: dict) -> datetime | None:
+    """When Google was asked for this answer, which a cache may have kept for hours. SerpApi reports UTC; returned in
+    server-local time like every other timestamp. None if it can't be read: the answer is paid for and still good."""
+    raw = (data.get("search_metadata") or {}).get("created_at")
+    try:
+        at = datetime.fromisoformat(raw.removesuffix(" UTC"))
+    except (AttributeError, ValueError):
+        return None
+    return (at if at.tzinfo else at.replace(tzinfo=UTC)).astimezone().replace(tzinfo=None)
 
 
 def flight_code(serp_flight_number: str) -> str:

@@ -124,9 +124,30 @@ class Store:
     def quotes(self, trip: str) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM quotes WHERE trip = ? ORDER BY depart, created_at", (trip,))]
 
-    def latest_run(self, trip: str) -> tuple[int, str, list[CashOffer]] | None:
-        """(run_id, started_at, unique offers) of the most recent saved search for a trip."""
-        row = self.db.execute("SELECT id, started_at FROM runs WHERE trip = ? ORDER BY id DESC LIMIT 1", (trip,)).fetchone()
+    def run_routes(self, trip: str) -> dict[int, tuple[str, str] | None]:
+        """The (from, to) each saved search was for, oldest first. None when the search didn't record it."""
+        out: dict[int, tuple[str, str] | None] = {}
+        for r in self.db.execute(
+                "SELECT r.id, json_extract(s.query, '$.origin') AS origin, json_extract(s.query, '$.dest') AS dest, "
+                # Ways out are saved before ways back, so the first search is a way back only when the run had nothing else.
+                "NOT EXISTS (SELECT 1 FROM pair_results WHERE run_id = r.id) "
+                "AND NOT EXISTS (SELECT 1 FROM outbound_results WHERE run_id = r.id) AS only_back "
+                "FROM runs r LEFT JOIN searches s ON s.run_id = r.id WHERE r.trip = ? "
+                "ORDER BY r.id, s.id", (trip,)):
+            route = (r["dest"], r["origin"]) if r["only_back"] else (r["origin"], r["dest"])
+            out.setdefault(r["id"], route if r["origin"] else None)
+        return out
+
+    def runs_for(self, trip: TripConfig) -> list[int]:
+        """Saved searches of the trip's current route, oldest first. A trip can be pointed at another airport, and prices
+        for the old one say nothing about the new one."""
+        route = (trip.origin, trip.destination)
+        return [i for i, r in self.run_routes(trip.name).items() if r is None or r == route]
+
+    def latest_run(self, trip: str, among: list[int] | None = None) -> tuple[int, str, list[CashOffer]] | None:
+        """(run_id, started_at, unique offers) of the most recent saved search for a trip, or of those `among` its searches."""
+        row = self.db.execute("SELECT id, started_at FROM runs WHERE trip = ? AND (? IS NULL OR id = ?) ORDER BY id DESC LIMIT 1",
+                              (trip, None if among is None else 1, max(among, default=0) if among is not None else None)).fetchone()
         if not row:
             return None
         seen, offers = set(), []

@@ -10,14 +10,14 @@ import os
 import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
 import jwt
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
@@ -28,7 +28,7 @@ from flightlens.config import DateSpec, TripConfig
 from flightlens.dates import expand_date_pairs
 from flightlens.filters import Evaluation, evaluate_offer
 from flightlens.links import booking_links
-from flightlens.models import CashOffer, Itinerary, SearchOutcome
+from flightlens.models import CarryOn, CashOffer, Itinerary, SearchOutcome
 from flightlens.summary import job_summary, pick, run_prices, trip_summary
 from flightlens.watch import matches_watch, price_to_beat
 from flightlens.workdays import WorkCalendar
@@ -71,12 +71,32 @@ def offer_json(o: CashOffer) -> dict:
             "links": booking_links(o)}
 
 
-def checks_for(s, trip: str) -> list[dict]:
-    return services.check_rows(s, trip)
+STAMPS = {"at", "checked_at", "created_at", "finished_at", "last_search", "last_seen", "observed_at", "sent_at", "started_at"}
+
+
+def with_zone(value, key: str = ""):
+    """Saved times are the server's local time without saying so. Add its offset, so "2 hours ago" is right in a browser in
+    another time zone. Flight times keep their own names (depart, arrive) and stay airport-local."""
+    if isinstance(value, dict):
+        return {k: with_zone(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [with_zone(v) for v in value]
+    if key in STAMPS and isinstance(value, str) and "T" in value:
+        return datetime.fromisoformat(value).astimezone().isoformat()
+    return value
+
+
+class ZonedJSON(JSONResponse):
+    def render(self, content) -> bytes:
+        return super().render(with_zone(content))
+
+
+def checks_for(s, t: TripConfig) -> list[dict]:
+    return services.check_rows(s, t.name, (t.origin, t.destination))
 
 
 def beat_json(s, t: TripConfig) -> dict | None:
-    return price_to_beat(s.quotes(t.name), checks_for(s, t.name), datetime.now())
+    return price_to_beat(s.quotes(t.name), checks_for(s, t), datetime.now())
 
 
 def evaluation_json(e: Evaluation) -> dict:
@@ -99,7 +119,8 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
                dev_cors: bool = False, require_access: bool = False, verifier=None) -> FastAPI:
     """require_access (server): every route but /health needs a valid Cloudflare Access JWT, and
     writes must be same-origin. Fails closed: required but unconfigured → 503, never an open 200."""
-    app = FastAPI(title="FlightLens", docs_url="/api/docs", openapi_url="/api/openapi.json")
+    app = FastAPI(title="FlightLens", docs_url="/api/docs", openapi_url="/api/openapi.json",
+                  default_response_class=ZonedJSON)
 
     if require_access:
         @app.middleware("http")
@@ -152,15 +173,16 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         for j in s.job_runs(limit=200):
             latest_jobs.setdefault(j["trip"], j)
         for t in services.all_trips(s, paths).values():
-            run = s.db.execute("SELECT id, started_at FROM runs WHERE trip = ? ORDER BY id DESC LIMIT 1", (t.name,)).fetchone()
-            best = s.db.execute("SELECT MIN(best_price) FROM pair_results WHERE run_id = ?", (run["id"],)).fetchone()[0] if run else None
             # Same rule as the trip page: only checks on flights the latest search lists, not below today's lowest fare.
-            res = results(t.name)
+            res, among = results(t.name), s.runs_for(t)
+            run = res["run"]
+            best = s.db.execute("SELECT MIN(price) FROM offers WHERE run_id = ? AND passes = 1", (run["id"],)).fetchone()[0] \
+                if run else None
             ver = min((p["verified"]["price"] for p in res["pairs"] if p["verified"]), default=None)
             out.append({"trip": t.to_json(), "last_search": run["started_at"] if run else None, "best_price": best,
                         "price_to_beat": beat_json(s, t),
                         "best_verified_price": ver, "last_job": latest_jobs.get(t.name),
-                        **trip_summary(s.db, t, res, cal)})
+                        **trip_summary(s.db, t, res, among, cal)})
         return out
 
     @app.get("/api/trips/{name}")
@@ -274,7 +296,6 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
 
     @app.get("/api/settings/calendar")
     def get_calendar(days: int = 120):
-        from datetime import date
         cal = services.work_calendar(store())
         today = date.today()
         upcoming = [{"date": (today + timedelta(days=i)).isoformat(), "name": cal.holiday_name(today + timedelta(days=i))}
@@ -305,7 +326,7 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         """`full` ("2027-01-15|2027-01-18") lists every flight for those dates instead of the best few."""
         s = store()
         t = trip_or_404(s, name)
-        run = s.db.execute("SELECT * FROM runs WHERE trip = ? ORDER BY id DESC LIMIT 1", (name,)).fetchone()
+        run = s.db.execute("SELECT * FROM runs WHERE id = ?", (max(s.runs_for(t), default=0),)).fetchone()
         if not run:
             return {"run": None, "pairs": [], "outbound_only": [], "inbound_only": [], "verifications": [],
                     "reference": [r.model_dump() for r in t.reference_observations],
@@ -314,9 +335,12 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         # Re-evaluate stored offers against the trip's CURRENT rules and calendar, so edits apply at once.
         rules, cal = services.rules(paths), services.work_calendar(s)
         legs = [t.outbound, t.return_]
+        asked = services.trip_dates(t, cal)
         pairs = []
         in_search: dict[str, Evaluation] = {}  # "key|ticketing" → the option at its lowest price in the latest search
         for pr in s.db.execute("SELECT * FROM pair_results WHERE run_id = ? ORDER BY depart, ret", (run["id"],)).fetchall():
+            if (date.fromisoformat(pr["depart"]), date.fromisoformat(pr["ret"])) not in asked:
+                continue
             evals = []
             for r in s.db.execute("SELECT offer FROM offers WHERE run_id = ? AND depart = ? AND ret = ? ORDER BY price",
                                   (run["id"], pr["depart"], pr["ret"])):
@@ -354,10 +378,15 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         for r in latest.values():
             d = json.loads(r["detail"])
             vo = CashOffer.model_validate(d["offer"])
+            if (vo.itineraries[0].origin, vo.itineraries[0].destination) != (t.origin, t.destination):
+                continue
+            if len(vo.itineraries) == 2 and (vo.itineraries[0].depart.date(), vo.itineraries[1].depart.date()) not in asked:
+                continue
             if r["verified_price"] is not None:
                 vo = vo.model_copy(update={"price": r["verified_price"]})
             ve = evaluate_offer(vo, legs[:len(vo.itineraries)], t.prefs, rules, cal)
-            vers.append({"id": r["id"], "checked_at": r["checked_at"], "status": r["status"], "search_price": r["search_price"],
+            vers.append({"id": r["id"], "checked_at": services.priced_at(r["checked_at"], d), "status": r["status"],
+                         "search_price": r["search_price"],
                          "pto_days": ve.value.pto_days, "stay_hours": round(ve.value.stay_hours, 1) if ve.value.stay_hours else None,
                          "days_there": ve.value.days_there,
                          "effective_cost": ve.value.effective_cost if r["verified_price"] is not None else None,
@@ -414,7 +443,7 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
             return min(vals, default=float("inf"))
         pairs.sort(key=pair_value)
         # Watched flights: latest airline-direct check + price history, and whether today's search still lists them.
-        checks = checks_for(s, name)
+        checks = checks_for(s, t)
         watched = []
         for w in t.watch:
             mine = [c for c in checks if matches_watch(c["offer"], w)]
@@ -423,11 +452,11 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
                 (run["id"], w.out_date.isoformat(), (w.ret_date or w.out_date).isoformat()))]
             hits = [o for o in in_search if matches_watch(o, w)]
             latest = mine[-1] if mine else None
-            keys = ("verified_price", "sellers", "fares", "checked_at", "status")
+            keys = ("verified_price", "sellers", "fares", "status")
             watched.append({**w.model_dump(mode="json"), "flights": " / ".join(" ".join(x) for x in (w.out_flights, w.ret_flights) if x),
                             "in_latest_search": bool(hits), "search_price": min((o.price for o in hits), default=None),
-                            "latest_check": {k: latest[k] for k in keys} if latest else None,
-                            "history": [{"at": c["checked_at"], "price": c["verified_price"]}
+                            "latest_check": {**{k: latest[k] for k in keys}, "checked_at": latest["priced_at"]} if latest else None,
+                            "history": [{"at": c["priced_at"], "price": c["verified_price"]}
                                         for c in mine if c["verified_price"] is not None]})
         one_way_checks = {}
         for row in s.db.execute("SELECT * FROM oneway_verifications WHERE trip = ? AND checked_at >= ? ORDER BY id", (name, since)):
@@ -447,12 +476,19 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
                         continue
                     checked = one_way_checks.get((offer.key, offer.ticketing))
                     check = ({"status": checked["status"], "price": checked["verified_price"], "fares": checked["fares"],
-                              "carry_on": checked["carry_on"], "checked_at": checked["checked_at"],
+                              "carry_on": checked["carry_on"],
+                              "checked_at": services.priced_at(checked["checked_at"], json.loads(checked["detail"])),
                               "outdated": checked["verified_price"] is not None and checked["verified_price"] < offer.price}
                              if checked else None)
-                    offers.append({**offer_json(offer), "carry_on": "unknown", "check": check})
+                    # The lowest price known to fit: the search's own, or a fare with a carry-on that the airline confirmed.
+                    confirmed = check and not check["outdated"] and check["carry_on"] != CarryOn.EXCLUDED
+                    fit_price = offer.price if ev.passes else check["price"] if confirmed else None
+                    # Only an airline check can say that a one-way includes a carry-on. That the lowest fare has none is known.
+                    offers.append({**offer_json(offer),
+                                   "carry_on": ev.carry_on if ev.carry_on == CarryOn.EXCLUDED else CarryOn.UNKNOWN,
+                                   "fit_price": fit_price, "check": check})
                 results.append({"depart": row["depart"], "status": row["status"], "error": row["error"],
-                                "options": sorted(offers, key=lambda o: o["price"])[:10]})
+                                "options": sorted(offers, key=lambda o: (o["fit_price"] is None, o["fit_price"] or o["price"]))[:10]})
             return results
 
         outbound_only = one_way_results("outbound_results", t.outbound_dates, t.outbound)
@@ -469,7 +505,7 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         trip = trip_or_404(s, name)
         runs = [{"id": r["id"], "started_at": r["at"], "best_price": r["price"], "best_verified": r["confirmed"],
                  "failed": bool(r["failed"]), "dates_failed": r["missed"] or 0}
-                for r in run_prices(s.db, name, trip.monitor.recheck_after_days)]
+                for r in run_prices(s.db, name, trip.monitor.recheck_after_days, s.runs_for(trip))]
         return {"runs": runs, "pairs": s.best_price_history(name), "quotes": s.quotes(name)}
 
     @app.post("/api/trips/{name}/quotes")
@@ -501,7 +537,9 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
     def jobs(limit: int = 50, trip: str | None = None, alerts: bool = False):
         s = store()
         trips = services.all_trips(s, paths)
-        runs = [j | job_summary(s.db, j, trips.get(j["trip"])) for j in s.job_runs(limit=limit, trip=trip, alerted=alerts)]
+        found = s.job_runs(limit=limit, trip=trip, alerted=alerts)
+        routes = {n: s.run_routes(n) for n in {j["trip"] for j in found} if n}
+        runs = [j | job_summary(s.db, j, trips.get(j["trip"]), routes.get(j["trip"], {})) for j in found]
         upcoming = scheduler.upcoming() if scheduler else []
         for u in upcoming:
             at = datetime.fromisoformat(u["next_run"]).astimezone().replace(tzinfo=None) if u["next_run"] else datetime.now()

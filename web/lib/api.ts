@@ -58,10 +58,11 @@ export type RunSummary = Job & {
 
 export type Place = { code: string; city: string | null; lat: number | null; lon: number | null };
 /** The price shown for one choice of dates. `confirmed`: a current check found the airline itself selling at this price.
- *  `rank_price` and `rank_cost` decided its place in the list; they come from the search price when that one ranks better. */
+ *  `rank_price` and `rank_cost` decided its place in the list; they and the other `rank_` numbers come from the search price when that one
+ *  ranks better. Everything else is about the flights whose price is shown. */
 export type Pick = {
   price: number; confirmed: boolean; at: string; provider: string; carry_on: string; ticketing: Offer["ticketing"]; carriers: string[];
-  rank_price: number; rank_cost: number; pto_days: number; stay_hours: number | null; days_there: number | null;
+  rank_price: number; rank_cost: number; rank_pto_days: number; rank_stay_hours: number | null; pto_days: number; stay_hours: number | null; days_there: number | null;
 };
 
 export type TripSummary = {
@@ -81,7 +82,7 @@ export type Offer = {
   seller: string; seller_name: string | null; carriers: string[]; key: string; itineraries: Itinerary[];
   carry_on?: string; reasons?: string[]; links: { label: string; url: string }[];
   pto_days?: number | null; stay_hours?: number | null; days_there?: number | null; effective_cost?: number | null;
-  check?: OfferCheck | null;
+  check?: OfferCheck | null; fit_price?: number | null;
 };
 export type OfferCheck = { status: string; price: number | null; fares: string | null; checked_at: string; outdated: boolean; carry_on?: string };
 export type Pair = {

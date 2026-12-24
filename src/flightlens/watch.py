@@ -32,7 +32,7 @@ def price_to_beat(quotes: list[dict], checks: list[dict], now: datetime) -> dict
     """Lowest of: prices you recorded (kept until deleted) and airline-direct checks from the last 48 h."""
     cands = [{"price": q["price"], "seller": q["seller"], "source": "user_reported", "at": q["created_at"],
               "depart": q["depart"], "ret": q["ret"], "flights": q.get("flights"), "note": q.get("note")} for q in quotes]
-    cands += [{"price": c["verified_price"], "seller": c["sellers"], "source": "airline_direct", "at": c["checked_at"],
+    cands += [{"price": c["verified_price"], "seller": c["sellers"], "source": "airline_direct", "at": c.get("priced_at", c["checked_at"]),
                "depart": c["depart"], "ret": c["ret"], "flights": c["flights"], "note": None}
               for c in checks if c["verified_price"] is not None and now - datetime.fromisoformat(c["checked_at"]) <= CHECK_VALID]
     return min(cands, key=lambda c: c["price"], default=None)
