@@ -2,8 +2,9 @@
 import { useEffect, useState } from "react";
 import { BookLinks, CHECK_TEXT, OfferRow, Sellers, bagText } from "@/components/flights";
 import { Airlines, Button, Field, Row } from "@/components/kit";
-import { api, Beat, History, Offer, Results, Trip, Verification } from "@/lib/api";
+import { api, Beat, History, Offer, Results, SearchCost, Trip, Verification } from "@/lib/api";
 import { ago, day, money, plural } from "@/lib/format";
+import { notSearched, withCost } from "@/lib/jobs";
 import { fareText, plainReason, range } from "@/lib/trips";
 
 const spanText = (o: Offer) => { const [a, b] = o.itineraries; return b ? `${day(a.depart)} to ${day(b.depart)}` : day(a.depart); };
@@ -89,7 +90,7 @@ export function QuotesRow({ trip, quotes, beat, onSaved }: { trip: string; quote
   );
 }
 
-export function OneWayRow({ trip, res, busy, onRetry }: { trip: Trip; res: Results; busy: boolean; onRetry: () => void }) {
+export function OneWayRow({ trip, res, busy, cost, onRetry }: { trip: Trip; res: Results; busy: boolean; cost: SearchCost | null | undefined; onRetry: () => void }) {
   const today = new Date().toLocaleDateString("en-CA");
   const total = [...trip.outbound_dates, ...trip.inbound_dates].filter((d) => d >= today).length;
   if (!total) return null;
@@ -103,7 +104,7 @@ export function OneWayRow({ trip, res, busy, onRetry }: { trip: Trip; res: Resul
       <h3>{title}, {day(r.depart)}</h3>
       {r.status === "source_error" ? (
         <div className="mt-1.5">
-          <p>Couldn’t check, price unknown. There may be flights. <button type="button" className="link" disabled={busy} onClick={onRetry}>{busy ? "Searching…" : "Try again, free"}</button></p>
+          <p>{notSearched([r.error ?? ""]) ? "Not searched, to stay within this trip’s limit of paid searches." : "Couldn’t check, price unknown. There may be flights."} <button type="button" className="link" disabled={busy || cost === undefined} onClick={onRetry}>{busy ? "Searching…" : withCost("Try again", cost)}</button></p>
           {r.error && <details className="tech"><summary>Technical details</summary><code>{r.error}</code></details>}
         </div>
       ) : r.options.length ? r.options.map((o) => <OfferRow key={o.key + o.ticketing} offer={o} />) : <p className="text-muted">No flights fit your rules.</p>}

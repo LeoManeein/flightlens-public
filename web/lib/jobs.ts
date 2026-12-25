@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, Job, RunSummary, startJob, waitForJob } from "@/lib/api";
+import { api, Job, RunCost, RunSummary, SearchCost, startJob, waitForJob } from "@/lib/api";
 import { money, plural } from "@/lib/format";
 
 export type JobKind = "search" | "verify" | "track";
@@ -48,6 +48,30 @@ export function useTripJob(onDone?: () => void) {
   return { job, done, error, run, follow, busy: starting || job != null };
 }
 
+export const paidSearches = (n: number) => `${n} paid ${n === 1 ? "search" : "searches"}`;
+
+/** A search button's words with what it costs: "Search now, free". Undefined: the cost isn't known yet, so nothing is claimed
+ *  and the button must be off, because a friend's search is paid. */
+export const withCost = (words: string, cost: SearchCost | null | undefined) =>
+  cost === undefined ? words : `${words}, ${cost ? paidSearches(cost.search.uses) : "free"}`;
+
+/** What a friend's limit leaves out of a run, or null if it covers everything. */
+export function leftOut(c: RunCost): string | null {
+  if (c.covered < c.dates) return `Covers ${c.covered} of ${plural(c.dates, "date choice")}. Searching everything takes ${c.needs}.`;
+  return !c.round_trips && c.needs > c.uses ? `Leaves out round-trip fares, which can be cheaper. Including them takes ${c.needs}.` : null;
+}
+
+/** Dates left out to stay within the run's limit (search.NOT_SEARCHED), which isn't a failed search. */
+export const notSearched = (errors: string[]) => errors.length > 0 && errors.every((e) => e.includes("not searched, to stay within"));
+
+/** How many of a run's date choices its limit left out. The rest of the unpriced ones got no answer. */
+export function overLimit(r: Job): number {
+  const m = r.detail?.match(/searched (\d+) of (\d+) date choices to stay within the limit/);
+  return m ? Number(m[2]) - Number(m[1]) : 0;
+}
+
+export const tooFew = (r: Job) => !!r.detail?.startsWith("not enough paid searches");
+
 export const failedAll = (r: RunSummary) => r.dates_total + r.one_way_total > 0 && r.dates_failed + r.one_way_failed === r.dates_total + r.one_way_total;
 
 /** Checks with the airline that got no answer: their prices are unknown, which isn't the same as no airline price. */
@@ -63,9 +87,11 @@ export function notConfirmed(r: RunSummary): string | null {
 export function runText(r: RunSummary): string {
   const total = r.dates_total + r.one_way_total, failed = r.dates_failed + r.one_way_failed;
   if (r.status === "running") return r.job === "verify" ? "Confirming prices with the airlines now" : "Searching now";
+  if (r.status === "skipped" && tooFew(r)) return "Nothing was searched, because there aren’t enough paid searches to use";
   if (r.status === "skipped") return "Skipped, because another search for this trip was already running";
   if (r.status === "failed") {
     if (r.detail?.includes("no saved search")) return "Nothing to confirm yet. Search first";
+    if (r.detail?.includes("SerpApi no longer accepts")) return "Nothing was searched. SerpApi no longer accepts your key, so add a new one in Settings";
     return r.detail?.includes("interrupted") ? "Stopped before it finished" : "Something went wrong, so prices weren’t checked";
   }
   const skipped = notConfirmed(r);
@@ -76,7 +102,8 @@ export function runText(r: RunSummary): string {
   if (!total) return "No dates left to search";
   if (failed === total) return `Couldn’t check ${total === 1 ? "these dates" : `any of the ${total} date choices`}. Price unknown${r.job === "track" && !r.checked ? ", so there was nothing to confirm" : ""}`;
   const price = r.confirmed_price ?? r.price, before = r.confirmed_price != null ? r.previous_confirmed : r.previous_price;
-  const missed = (failed ? `. Couldn’t check ${failed} of ${total}` : "") + (skipped ? `. Prices weren’t confirmed, because ${skipped}` : unanswered);
+  const over = overLimit(r), noAnswer = failed - over;
+  const missed = (over ? `. ${over} of ${total} date choices weren’t searched, to stay within the limit` : "") + (noAnswer > 0 ? `. Couldn’t check ${noAnswer} of ${total}` : "") + (skipped ? `. Prices weren’t confirmed, because ${skipped}` : unanswered);
   if (price == null) return (r.dates_total ? "Nothing fits your rules" : `Checked ${plural(total, "one-way date")}${r.one_way_confirmed != null ? `, airline price ${money(r.one_way_confirmed)}` : ""}`) + missed;
   const move = before == null || Math.round(before) === Math.round(price) ? "" : `, ${price < before ? "down" : "up"} ${money(Math.abs(Math.round(price) - Math.round(before)))}`;
   return `${r.confirmed_price != null ? "Airline price" : "Lowest price"} ${money(price)}${move}${missed}`;

@@ -22,7 +22,7 @@ export type Trip = {
   return: LegPrefs;
   prefs: {
     max_stops: number; max_duration_hours: number | null; carry_on_required: boolean; exclude_carriers: string[];
-    min_hours_at_destination: number | null; pto_day_cost: number; extra_day_value: number;
+    min_hours_at_destination: number | null; same_home_airport: boolean; other_city_home: boolean; pto_day_cost: number; extra_day_value: number;
   };
   target_price: number | null;
   reference_observations: { price: number; description: string; observed: string | null }[];
@@ -56,14 +56,31 @@ export type RunSummary = Job & {
   alerts: string[];
 };
 
-export type Place = { code: string; city: string | null; lat: number | null; lon: number | null };
+/** `needs_key`: a friend who hasn't saved a working SerpApi key, so can't add trips or search. */
+export type Me = { email: string | null; role: "owner" | "friend"; needs_key: boolean; has_trips: boolean };
+/** An invited friend, with how their searches are doing (never what they search for). `status` is the worst of their trips' latest runs. */
+export type Person = {
+  id: string; email: string; invited_at: string; signed_in_at: string | null; last_run: string | null; status: "ok" | "partial" | "failed" | null; errors: string[];
+  paid_used: number | null; paid_cap: number | null; has_key: boolean;
+};
+
+/** The nightly encrypted backup. `last_ok`: the last one that included everything. `overdue`: that was more than a night ago. */
+export type Backup = { on: boolean; last_ok: string | null; overdue: boolean; problem: string | null; stored_bytes: number | null };
+
+export type Place = { code: string; label?: string; city: string | null; lat: number | null; lon: number | null };
 /** The price shown for one choice of dates. `confirmed`: a current check found the airline itself selling at this price.
  *  `rank_price` and `rank_cost` decided its place in the list; they and the other `rank_` numbers come from the search price when that one
  *  ranks better. Everything else is about the flights whose price is shown. */
 export type Pick = {
   price: number; confirmed: boolean; at: string; provider: string; carry_on: string; ticketing: Offer["ticketing"]; carriers: string[];
+  legs: [string, string][];  // the airports of each flight shown
+  cheaper: { price: number; carriers: string[]; legs: [string, string][] } | null;  // beside a confirmed price: flights that rank better for less, not confirmed
   rank_price: number; rank_cost: number; rank_pto_days: number; rank_stay_hours: number | null; pto_days: number; stay_hours: number | null; days_there: number | null;
 };
+
+/** What a friend's search would use of their paid searches (services.search_cost). `uses` if each is answered the first time. */
+export type RunCost = { limit: number; uses: number; needs: number; dates: number; covered: number; round_trips: boolean };
+export type SearchCost = { search: RunCost; track: RunCost; scheduled: RunCost };
 
 export type TripSummary = {
   from: Place; to: Place; best: (Pick & { depart: string; ret: string }) | null; dates: { total: number; failed: number }; dates_left: boolean;
@@ -71,6 +88,7 @@ export type TripSummary = {
   recent: { at: string; price: number | null; confirmed: number | null }[];
   trip: Trip; last_search: string | null; best_price: number | null; best_verified_price: number | null; last_job: Job | null;
   price_to_beat: Beat | null;
+  search_cost: SearchCost | null;  // null: the owner, whose searches are free
 };
 
 export type Itinerary = {
@@ -93,6 +111,7 @@ export type Pair = {
     links: { label: string; url: string }[]; effective_cost: number | null;
   } | null;
   older_check: { price: number; fares: string | null; checked_at: string; why: string; flights: string; in_search: boolean; carry_on: string; offer: Offer; links: { label: string; url: string }[] } | null;
+  same_home_price: number | null;
   n_passing: number; n_needs_fare: number; n_rejected: number;
 };
 export type FareQuote = {
@@ -113,15 +132,17 @@ export type Results = {
   verifications: Verification[]; searches?: { kind: string; status: string; error: string | null }[];
   reference: { price: number; description: string; observed: string | null }[]; target_price?: number | null;
   price_to_beat: Beat | null; watched: WatchStatus[]; from: Place; to: Place;
+  leave_from: { code: string; price: number | null; confirmed: boolean }[];  // for a trip with several departure airports
+  airport_names: Record<string, string>;
 };
 export type History = {
   runs: { id: number; started_at: string; best_price: number | null; best_verified: number | null; failed: boolean; dates_failed: number }[];
   quotes: { id: number; depart: string; ret: string; price: number; seller: string; note: string | null; created_at: string; flights: string | null }[];
 };
 export type Budget = {
-  month: string; cap: number; reserve: number; used: number; ledger_used: number; provider_used: number | null;
+  month: string; cap: number; plan_limit: number | null; checked_at: string | null; reserve: number; used: number; ledger_used: number; provider_used: number | null;
   remaining: number; runs_left: number; per_run_allowance: number; manual_available: number;
-  settings: { monthly_cap: number; reserve: number }; daily: { day: string; calls: number }[]; key_configured: boolean;
+  settings: { own_limit: number | null; reserve: number }; daily: { day: string; calls: number }[]; key_configured: boolean;
 };
 
 export class ApiError extends Error {

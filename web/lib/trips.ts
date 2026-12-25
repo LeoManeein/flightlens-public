@@ -51,7 +51,7 @@ export function rulesText(t: Trip): string {
     return parts.length ? `${name}: ${parts.join(", ")}` : null;
   };
   const first = [stopsRule(p.max_stops), p.max_duration_hours && `at most ${plural(p.max_duration_hours, "hour")} each way`, p.carry_on_required && "carry-on included",
-    p.min_hours_at_destination && `at least ${plural(p.min_hours_at_destination, "hour")} there`, p.exclude_carriers.length && `not ${list(p.exclude_carriers.map(airlineName))}`];
+    p.min_hours_at_destination && `at least ${plural(p.min_hours_at_destination, "hour")} there`, p.same_home_airport && "home to the airport you left from", p.exclude_carriers.length && `not ${list(p.exclude_carriers.map(airlineName))}`];
   return [first.filter(Boolean).join(", "), leg("Going", t.outbound), leg("Coming back", t.return)].filter(Boolean).join(". ") + ".";
 }
 
@@ -59,6 +59,13 @@ export const daysOff = (n: number) => (n ? plural(n, "day") + " off" : "No days 
 export const airlinesOf = (codes: string[]) => list([...new Set(codes)].map(airlineName));
 export const pairKey = (p: { depart: string; ret: string }) => `${p.depart}|${p.ret}`;
 export const range = (p: { depart: string; ret: string }) => `${day(p.depart)} to ${day(p.ret)}`;
+
+/** "LGA to DEN and back", or where it differs on the way home. */
+export function routeText([out, back]: [string, string][]): string {
+  if (!back) return `${out[0]} to ${out[1]}`;
+  if (back[0] === out[1]) return back[1] === out[0] ? `${out[0]} to ${out[1]} and back` : `${out[0]} to ${out[1]}, back to ${back[1]}`;
+  return `${out[0]} to ${out[1]}, then ${back[0]} to ${back[1]}`;
+}
 
 export type PairState = "priced" | "failed" | "fare" | "none" | "new";
 export function pairState(p: Pair): PairState {
@@ -75,7 +82,7 @@ export const PAIR_TEXT: Record<Exclude<PairState, "priced">, string> = {
 export function sourceText(provider: string, at: string): string {
   const paid = provider.includes("serpapi"), free = provider.includes("fli");
   if (provider === "seller_check") return `Found by a check with the airline, ${ago(at)}`;
-  return `Found by ${paid && free ? "the free search and a paid backup search" : paid ? "a paid backup search" : "the free search"}, ${ago(at)}`;
+  return `Found by ${paid && free ? "the free search and a paid backup search" : paid ? "a paid search" : "the free search"}, ${ago(at)}`;
 }
 
 /** Checks saved earlier can name the airline twice: "Delta Delta Main Basic". */
@@ -108,8 +115,12 @@ export function timeZoneText(offer: Offer, home: string, away: string): string {
   const there = clockShift(out), later = back ? clockShift(back) : null;
   if (there == null) return "Times are local.";
   const hours = (m: number) => (m % 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : plural(m / 60, "hour"));
-  const text = (m: number) => (m ? `${hours(Math.abs(m))} ${m > 0 ? "ahead of" : "behind"} ${home}` : `on the same time as ${home}`);
+  const text = (m: number, than = home) => (m ? `${hours(Math.abs(m))} ${m > 0 ? "ahead of" : "behind"} ${than}` : `on the same time as ${than}`);
   const ret = later == null ? there : 0 - later;
+  // Other airports on the way home can be in another time zone, so each way is described by its own.
+  if (back && later == null) return `Times are local. ${away} is ${text(there)} when you arrive.`;
+  if (back && ret !== there && (back.origin !== out.destination || back.destination !== out.origin))
+    return `Times are local. ${out.destination} is ${text(there, out.origin)} when you arrive. ${back.origin} is ${text(ret, back.destination)} when you fly home.`;
   return ret === there ? `Times are local. ${away} is ${text(there)}.`
     : `Times are local. ${away} is ${text(there)} when you arrive and ${ret ? `${hours(Math.abs(ret))} ${ret > 0 ? "ahead" : "behind"}` : "on the same time"} when you fly home, because the clocks change.`;
 }
@@ -126,6 +137,8 @@ export function plainReason(reason: string): string {
     [/^(\w+)→(\w+) takes ([\d.]+)h \(max ([\d.]+)h\)$/, (_, a, b, n, max) => `${a} to ${b} takes ${n} hours, you allow ${max}`],
     [/^only (\d+)h in (\w+) \(min ([\d.]+)h\)$/, (_, n, where, min) => `Only ${plural(+n, "hour")} in ${where}, you want ${min}`],
     [/^lowest fare on (.+) excludes a full carry-on.*$/, (_, codes) => `The lowest fare on ${list(codes.split(", ").map(airlineName))} has no carry-on`],
+    [/^leaves from (\w+) but lands back at (\w+)$/, (_, a, b) => `Leaves from ${a} and lands back at ${b}, you want the same airport`],
+    [/^lands at (\w+) but flies home from (\w+), another city$/, (_, a, b) => `Lands at ${a} and flies home from ${b}, you want the same city`],
     [/^excluded carrier (\w+)$/, (_, c) => `You skip ${airlineName(c)}`],
   ];
   for (const [pattern, say] of swap) if (pattern.test(reason)) return reason.replace(pattern, say as (...m: string[]) => string);

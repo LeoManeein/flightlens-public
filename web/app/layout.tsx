@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import localFont from "next/font/local";
 import { Header } from "@/components/header";
+import { KeyGate } from "@/components/key-gate";
 import { THEME_SCRIPT } from "@/lib/theme";
 import "./globals.css";
 
@@ -17,6 +18,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <body className="antialiased">
         <div className="shell">
           <Header />
+          <KeyGate />
           <main>{children}</main>
         </div>
       </body>

@@ -6,17 +6,59 @@
 # `excluded` carriers are REJECTED when a trip sets carry_on_required — a higher fare on that
 # airline may still include a bag, so loosen this if you'd consider buying up.
 #
-# These entries are best-effort as of late 2026 and NOT verified against airline sites.
-# Check the airline's baggage page and set `verified` when you do; policies change and can
-# differ by route (e.g. domestic vs. transborder vs. long-haul).
+# `verified` is the day the rule was checked against the airline's own site, and `source` is the page.
+# Policies change, so check again from time to time.
+#
+# `included_to` lists the regions where the lowest fare does include a carry-on: one-way journeys that start or end
+# there, with any connections. NA (North and Central America, the Caribbean, Hawaii and the US Pacific islands), SA (South
+# America), EU, AS (Asia, with the Middle East), AF, OC (Australia and the Pacific).
 
 carriers:
-  DL: {lowest_fare: included, note: "Delta Basic Economy includes a carry-on", verified: false}
-  AA: {lowest_fare: included, note: "American Basic Economy includes a carry-on", verified: false}
-  AS: {lowest_fare: included, note: "Alaska Saver includes a carry-on", verified: false}
-  UA: {lowest_fare: excluded, note: "United Basic Economy: no full-size carry-on on most North American routes", verified: false}
-  WS: {lowest_fare: excluded, note: "WestJet UltraBasic: no full-size carry-on", verified: false}
-  AC: {lowest_fare: excluded, note: "Air Canada Basic (North America): no full-size carry-on", verified: false}
-  NK: {lowest_fare: excluded, note: "Spirit: carry-on is an add-on fee", verified: false}
-  F9: {lowest_fare: excluded, note: "Frontier: carry-on is an add-on fee", verified: false}
-  B6: {lowest_fare: unknown, note: "JetBlue Blue Basic carry-on rules have changed over time — verify", verified: false}
+  DL:
+    lowest_fare: included
+    note: "Basic Economy includes a carry-on"
+    verified: 2026-12-24
+    source: https://www.delta.com/us/en/baggage/carry-on-baggage
+  AA:
+    lowest_fare: included
+    note: "Basic Economy includes a carry-on. Read through a search of aa.com, which blocks automated visits"
+    verified: 2026-12-24
+    source: https://news.aa.com/news/news-details/2026/American-Airlines-updates-bag-fees-and-Basic-Economy-fares-OPS-POL-04/default.aspx
+  AS:
+    lowest_fare: included
+    note: "Saver includes a carry-on"
+    verified: 2026-12-24
+    source: https://www.alaskaair.com/content/travel-info/flight-experience/saver
+  B6:
+    lowest_fare: included
+    note: "Main Base (once Blue Basic) includes a carry-on"
+    verified: 2026-12-24
+    source: https://www.jetblue.com/flying-with-us/our-fares
+  UA:
+    lowest_fare: excluded
+    included_to: [SA, EU, AS, AF, OC]
+    note: "Basic Economy: personal item only, except to South America, across the Atlantic, or to other countries across the Pacific. Read through a search of united.com; the page didn't load"
+    verified: 2026-12-24
+    source: https://www.united.com/en/us/fly/travel/inflight/basic-economy.html
+  WS:
+    lowest_fare: excluded
+    included_to: [EU, AS]
+    note: "UltraBasic: personal item only, except to or from Europe or Asia"
+    verified: 2026-12-24
+    source: https://www.westjet.com/en-ca/baggage/carry-on
+  AC:
+    lowest_fare: excluded
+    included_to: [SA, EU, AS, AF, OC]
+    note: "Economy Basic: personal item only within Canada and to or from the US, Mexico, Central America and the Caribbean. The tariff on aircanada.com, read through a search, includes a carry-on elsewhere"
+    verified: 2026-12-24
+    source: https://www.aircanada.com/ca/en/aco/home/plan/baggage/carry-on.html
+  F9:
+    lowest_fare: excluded
+    note: "Basic: personal item only; a carry-on costs extra"
+    verified: 2026-12-24
+    source: https://faq.flyfrontier.com/help/what-is-included-in-my-fare
+  Y4:
+    lowest_fare: excluded
+    note: "Zero: personal item only; a carry-on costs extra. Read through a search of volaris.com"
+    verified: 2026-12-24
+    source: https://www.volaris.com/en-us/

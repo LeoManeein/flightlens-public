@@ -2,13 +2,14 @@
 
 Flight search that ranks trips by what they really cost: the fare, the vacation days they use, and how long you get to stay.
 
-**[Try the demo](https://leomaneein.com/demos/flightlens/)** (the real interface on invented flights and prices) · [Case study](https://leomaneein.com/work/flightlens/)
+**[Try the demo](https://flightlens.leomaneein.com/demo/)** (the real interface on invented flights and prices) · [Case study](https://leomaneein.com/work/flightlens/)
 
 ![Trip results ranked by value, with prices confirmed at the airline shown apart from search prices](docs/screenshot.png)
 
 ## What it does
 
 - **Searches every date pair** of a flexible trip, as round trips and as two separate one-ways.
+- **Searches by city.** Pick New York and it covers JFK, LaGuardia and Newark in one search. Leave out airports you don't want, or add another city. A trip may fly home to a different airport if that's better, unless you say no.
 - **Applies your rules:** departure and arrival windows, stops, duration, carry-on, and minimum time at the destination. Rejected options stay visible with the reason.
 - **Ranks by value**, not only price:
 
@@ -20,6 +21,7 @@ Flight search that ranks trips by what they really cost: the fare, the vacation 
 - **Confirms the seller.** A search price may come from an agency or leave out a bag, so shortlisted options are checked for the airline's own price and what that fare includes.
 - **Fills in the trip form from a description** (optional). The assistant uses the OpenAI API. It only proposes values, and you save the trip.
 - **Keeps going when the free search fails.** Scheduled runs can fill the gaps with a few paid searches, inside the same budget.
+- **Can be shared with invited friends** when hosted. Each person has their own database, and friends search with their own SerpApi key.
 - **Tracks prices** on a schedule and sends Discord alerts when an airline-direct fare beats your best known price.
 
 ## How it works
@@ -47,6 +49,9 @@ One process serves the dashboard, the API and the scheduler. A few decisions wor
 | Requests are spaced 2–4 seconds apart, after bursts of searches were throttled | [`fli_provider.py`](src/flightlens/providers/fli_provider.py) |
 | Fares rejected only for a missing carry-on still get checked, because a higher fare may include one | [`verifier.py`](src/flightlens/verify/verifier.py) |
 | When hosted, sign-in fails closed: missing settings block access instead of allowing it | [`auth.py`](src/flightlens/web/auth.py) |
+| Each person's trips are in a separate file, picked by the email they signed in with | [`accounts.py`](src/flightlens/accounts.py) |
+| A paid search plans which dates fit its limit first. The rest are "not searched", never "no flights" | [`search.py`](src/flightlens/search.py) |
+| Whether a carry-on is included depends on the airline and the route | [`carry_on.py`](src/flightlens/carry_on.py), [`carry_on.yaml`](config/carry_on.yaml) |
 
 What I learned about each data source is in [docs/providers.md](docs/providers.md).
 
@@ -101,7 +106,7 @@ Install and start it as shown in [Run it](#run-it). Skip the `import` line if yo
 | `OPENAI_API_KEY` | The trip assistant. Your messages, the form and your trip names go to OpenAI | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) |
 | `DISCORD_WEBHOOK_URL` | Price alerts | In Discord: channel settings → Integrations → Webhooks → New Webhook → Copy Webhook URL |
 
-Without them, search and ranking still work. Set **Settings → SerpApi budget** to match your plan (the default cap is 250 searches a month), and use **Send test alert** to check Discord.
+Without them, search and ranking still work. The monthly limit comes from your SerpApi plan. To use less, set your own under **Settings → SerpApi budget**. Use **Send test alert** to check Discord.
 
 **3. Set your preferences** on the Settings page:
 
@@ -123,13 +128,19 @@ Then use **New trip** to add your route, dates and time windows. Turn on trackin
 FLIGHTLENS_REQUIRE_ACCESS=1
 CF_ACCESS_TEAM_DOMAIN=your-team.cloudflareaccess.com
 CF_ACCESS_AUD=your-application-audience-tag
+# The email you sign in with. Without it nobody gets in
+FLIGHTLENS_OWNER_EMAIL=you@example.com
+# Only if you invite friends: encrypts their SerpApi keys. Make one with `openssl rand -hex 32`
+FLIGHTLENS_KEY_ENCRYPTION_SECRET=
 # Used for links in alerts
 FLIGHTLENS_PUBLIC_URL=https://flights.example.com
 # Time zone for scheduled searches
 TZ=America/New_York
 ```
 
-Then point a Cloudflare Tunnel at `http://localhost:8000`. If the team domain or audience tag is missing, every page except `/health` is refused.
+Then point a Cloudflare Tunnel at `http://localhost:8000`. If the team domain, audience tag or owner email is missing, every page except `/health` is refused.
+
+To invite a friend, add their email on the **Admin** page and to your Cloudflare Access policy. They sign in, add their own SerpApi key, and see only their own trips.
 
 **6. Search from home (optional, macOS).** Google often answers a hosted server with blank pages, but not a home connection. `flightlens home` runs on your Mac, picks up the server's free searches and sends the results back. In Cloudflare, create a service token and add a Service Auth policy for it to the app. Set `FLIGHTLENS_URL`, `HOME_ACCESS_CLIENT_ID` and `HOME_ACCESS_CLIENT_SECRET` in the Mac's `.env`, then run `scripts/home_search.sh install`. The token can only reach the home search routes. While the Mac is asleep, the server searches by itself.
 
@@ -147,7 +158,7 @@ The tests run offline. Their routes, flight numbers and fares are invented.
 - Trips and settings live in a local SQLite database that is never committed. An export holds your travel plans, so keep it private.
 - The server binds to localhost. Don't expose it without sign-in: anyone who can reach the API can edit trips and spend your SerpApi searches.
 - Airports come from [OurAirports](https://ourairports.com/data/) (public domain), and the font is Geist (SIL Open Font License).
-- The carry-on table in `config/carry_on.yaml` is a best effort. Check the airline's page before you book.
+- The carry-on rules in `config/carry_on.yaml` list the day and the airline page each was checked. They can change, so look at the airline's page before you book.
 - FlightLens never books anything or stores airline logins.
 - This is a personal project for personal use. It reads Google Flights through [Fli](https://github.com/punitarani/fli), an unofficial library that can break at any time, and isn't affiliated with Google or any airline.
 

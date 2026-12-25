@@ -36,14 +36,15 @@ const Time = ({ iso, note }: { iso: string; note?: string }) => {
 };
 
 /** One direction: local times at each end, the length of the trip on the arc, stops below it. */
-function Leg({ it }: { it: Itinerary }) {
+function Leg({ it, names }: { it: Itinerary; names: Record<string, string> }) {
+  const airport = (code: string) => <p className="text-sm text-muted"><span className="text-ink">{code}</span> {names[code] ?? ""}</p>;
   return (
     <div className="leg">
       <div>
         <p className="font-medium">{day(it.depart)}</p>
         <p className="text-sm text-muted"><Airlines codes={it.carriers} /><br /><span>{it.flights.join(", ")}</span></p>
       </div>
-      <div><Time iso={it.depart} /><p className="text-sm text-muted">{it.origin}</p></div>
+      <div><Time iso={it.depart} />{airport(it.origin)}</div>
       <div className="path">
         <svg aria-hidden viewBox="0 0 100 34" preserveAspectRatio="none">
           <path d="M0 30Q50 -6 100 30" fill="none" stroke="var(--ink)" strokeWidth="1.8" vectorEffect="non-scaling-stroke" />
@@ -51,7 +52,26 @@ function Leg({ it }: { it: Itinerary }) {
         <span className="length">{longDur(it.duration_min)}</span>
         <span className="stops">{it.stops ? `${plural(it.stops, "stop")}${it.via.length ? `, ${it.via.join(", ")}` : ""}` : "Nonstop"}</span>
       </div>
-      <div><Time iso={it.arrive} note={landing(it)} /><p className="text-sm text-muted">{it.destination}</p></div>
+      <div><Time iso={it.arrive} note={landing(it)} />{airport(it.destination)}</div>
+    </div>
+  );
+}
+
+/** Says so when the way home uses other airports than the way out. */
+function OtherAirport({ offer, names, same }: { offer: Offer; names: Record<string, string>; same: number | null }) {
+  const [out, back] = offer.itineraries;
+  if (!back || (back.destination === out.origin && back.origin === out.destination)) return null;
+  const name = (code: string) => names[code] ?? code;
+  return (
+    <div className="warn mt-3">
+      {back.destination !== out.origin && <>
+        <p className="font-medium">You leave from {name(out.origin)} and land back at {name(back.destination)}.</p>
+        <p className="text-sm text-muted">{same != null ? `The lowest price that comes home to the airport it left from, on these dates, is ${money(same)}.` : "No flights found on these dates come home to the airport they left from."}</p>
+      </>}
+      {back.origin !== out.destination && <>
+        <p className="font-medium">You land at {name(out.destination)} and fly home from {name(back.origin)}.</p>
+        <p className="text-sm text-muted">Getting from one to the other isn’t in the price.</p>
+      </>}
     </div>
   );
 }
@@ -101,7 +121,7 @@ export function OfferRow({ offer, price = offer.price, children }: { offer: Offe
         <p><Airlines codes={offer.carriers} /></p>
         {offer.itineraries.map((it, i) => (
           <p key={i} className="text-sm text-muted">
-            {day(it.depart)}, {clock(it.depart.slice(0, 16))} to {clock(it.arrive.slice(0, 16))}{landing(it) && `, ${landing(it)}`}. {stopsText(it)}, {longDur(it.duration_min)}. {it.flights.join(", ")}
+            {day(it.depart)}, {it.origin} to {it.destination}, {clock(it.depart.slice(0, 16))} to {clock(it.arrive.slice(0, 16))}{landing(it) && `, ${landing(it)}`}. {stopsText(it)}, {longDur(it.duration_min)}. {it.flights.join(", ")}
           </p>
         ))}
         {children ?? (
@@ -132,8 +152,8 @@ function OfferGroup({ title, note, offers, of = offers.length, onAll }: { title:
 }
 
 /** Everything about one choice of dates: the best flights, who sells them, why they rank here, and the other options. */
-export function FlightsPanel({ pair, trip, res, rank, watching, onWatch, onClose, onOutdated }: {
-  pair: Pair; trip: Trip; res: Results; rank: number | null; watching: (o: Offer) => boolean; onWatch: (o: Offer) => void; onClose: () => void; onOutdated: () => void;
+export function FlightsPanel({ pair, leave, trip, res, rank, watching, onWatch, onClose, onOutdated }: {
+  pair: Pair; leave: string | null; trip: Trip; res: Results; rank: number | null; watching: (o: Offer) => boolean; onWatch: (o: Offer) => void; onClose: () => void; onOutdated: () => void;
 }) {
   const { pick, verified, older_check: older } = pair;
   // Counts the clicks on "Show all", so a click after a failure tries again. The full list is loaded again whenever `res` is.
@@ -142,7 +162,7 @@ export function FlightsPanel({ pair, trip, res, rank, watching, onWatch, onClose
   useEffect(() => {
     if (!asked) return;
     let live = true;
-    api<Results>(`/api/trips/${encodeURIComponent(trip.name)}/results?full=${encodeURIComponent(dates)}`).then((r) => {
+    api<Results>(`/api/trips/${encodeURIComponent(trip.name)}/results?full=${encodeURIComponent(dates)}${leave ? `&leave=${leave}` : ""}`).then((r) => {
       if (!live) return;
       if (r.run?.id !== res.run?.id) return onOutdated();  // a newer search finished: the page has to catch up first
       setEvery(r.pairs.find((p) => pairKey(p) === dates) ?? null);
@@ -159,7 +179,8 @@ export function FlightsPanel({ pair, trip, res, rank, watching, onWatch, onClose
   const mainPricier = !!verified && trip.prefs.carry_on_required && verified.search_carry_on === "excluded";
   const fit = pair.n_passing - (main && !mainPricier ? 1 : 0), needFare = pair.n_needs_fare - (mainPricier ? 1 : 0);
   const two = main?.ticketing === "separate_tickets";
-  const name = (p: Results["from"]) => p.city ?? p.code;
+  // A side with airports in several cities is named by the airport this flight uses.
+  const name = (p: Results["from"], used: string) => (p.label && p.label !== p.city ? used : p.city ?? p.code);
   const counts = [fit > 0 && `${fit} ${main ? "more fit" : "fit"} your rules`,
     needFare > 0 && `${needFare} need a pricier fare for a carry-on`, pair.n_rejected > 0 && `${pair.n_rejected} break a rule`].filter(Boolean).join(", ");
   const holiday = pair.ret_holiday ?? pair.depart_holiday;
@@ -172,10 +193,11 @@ export function FlightsPanel({ pair, trip, res, rank, watching, onWatch, onClose
         </div>
         {main ? (
           <>
-            <p className="mt-1 mb-1.5 text-sm text-muted">{timeZoneText(main, name(res.from), name(res.to))}</p>
-            {main.itineraries.map((it, i) => <Leg key={i} it={it} />)}
+            <p className="mt-1 mb-1.5 text-sm text-muted">{timeZoneText(main, name(res.from, main.itineraries[0].origin), name(res.to, main.itineraries[0].destination))}</p>
+            {main.itineraries.map((it, i) => <Leg key={i} it={it} names={trip.origin.includes(",") || trip.destination.includes(",") ? res.airport_names : {}} />)}
+            <OtherAirport offer={main} names={res.airport_names} same={pair.same_home_price} />
           </>
-        ) : <p className="mt-1 text-muted">{pair.n_needs_fare ? "Every flight that fits your other rules needs a pricier fare for a carry-on." : "None of the flights found on these dates meet every rule."}</p>}
+        ) : <p className="mt-1 text-muted">{pair.n_needs_fare ? "Every flight that fits your other rules needs a pricier fare for a carry-on." : pair.status === "no_results" ? `The search listed no flights${leave ? ` from ${leave}` : ""} on these dates.` : "None of the flights found on these dates meet every rule."}</p>}
         {pair.errors.length > 0 && <p className="mt-2 text-sm">One of the searches for these dates failed, so there may be {pick ? "cheaper" : "other"} flights.</p>}
         <Technical lines={pair.errors} className="mt-2" />
       </div>

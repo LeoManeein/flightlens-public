@@ -28,7 +28,8 @@ def token(aud=AUD, iss=f"https://{TEAM}", exp=60):
 @pytest.fixture
 def client(tmp_path):
     verifier = AccessVerifier(TEAM, AUD, jwks_client=FakeJWKS())
-    return TestClient(create_app(services.Paths(tmp_path), require_access=True, verifier=verifier))
+    return TestClient(create_app(services.Paths(tmp_path), require_access=True, verifier=verifier,
+                                 owner_email="me@example.com"))
 
 
 def test_health_is_open_everything_else_needs_access(client):

@@ -6,6 +6,7 @@ an optional budget. Errors never include the request URL (it carries the API key
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -16,9 +17,15 @@ import httpx
 from flightlens.models import CarryOn
 
 URL = "https://serpapi.com/search.json"
+logging.getLogger("httpx").setLevel(logging.WARNING)  # its request log would include the key, which is in the URL
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 class SerpApiError(Exception):
+    pass
+
+
+class KeyRejected(SerpApiError):
     pass
 
 
@@ -51,6 +58,10 @@ def flight_code(serp_flight_number: str) -> str:
     return re.sub(r"\s+", "", serp_flight_number)
 
 
+def new_http() -> httpx.Client:
+    return httpx.Client(timeout=60)
+
+
 class ResponseCache(Protocol):
     def get(self, key: str) -> dict | None: ...
     def put(self, key: str, data: dict) -> None: ...
@@ -64,15 +75,16 @@ class SerpApiClient:
     """`calls` counts paid HTTP requests only; cache hits are free.
 
     cache:   optional response cache (FlightLens keeps one in SQLite) so the same query isn't paid twice.
-    on_call: optional callback(params) invoked for every paid request (the monthly ledger).
+    on_call: optional callback(params) invoked for every paid request (the monthly ledger). It may return a callback
+             for when the request has ended.
     """
 
     def __init__(self, api_key: str, http: httpx.Client | None = None, max_calls: int | None = None,
-                 cache: ResponseCache | None = None, on_call: Callable[[dict], None] | None = None):
+                 cache: ResponseCache | None = None, on_call: Callable[[dict], Callable[[], None] | None] | None = None):
         if not api_key:
             raise SerpApiError("SERPAPI_API_KEY is not set")
         self._key = api_key
-        self._http = http or httpx.Client(timeout=60)
+        self._http = http or new_http()
         self.max_calls = max_calls
         self.calls = 0
         self.cache_hits = 0
@@ -94,13 +106,15 @@ class SerpApiClient:
         if self.max_calls is not None and self.calls >= self.max_calls:
             raise BudgetExceeded(f"SerpApi call budget of {self.max_calls} reached")
         self.calls += 1
-        if self._on_call:
-            self._on_call(params)
+        ended = self._on_call(params) if self._on_call else None
         query = {"engine": "google_flights", "hl": "en", "gl": "us", "currency": "USD", **params, "api_key": self._key}
         try:
             r = self._http.get(URL, params=query)
         except httpx.HTTPError as e:
             raise SerpApiError(f"network error: {type(e).__name__}") from None
+        finally:
+            if ended:
+                ended()
         if r.status_code != 200:
             raise SerpApiError(f"HTTP {r.status_code}: {_safe_error(r)}")
         data = r.json()
@@ -112,10 +126,18 @@ class SerpApiClient:
 
     def account(self) -> dict:
         """Plan and remaining searches (free; does not count against the quota)."""
-        r = self._http.get("https://serpapi.com/account.json", params={"api_key": self._key})
+        try:
+            r = self._http.get("https://serpapi.com/account.json", params={"api_key": self._key}, timeout=5)
+        except httpx.HTTPError as e:
+            raise SerpApiError(f"network error: {type(e).__name__}") from None
+        if r.status_code in (401, 403):
+            raise KeyRejected(f"HTTP {r.status_code}")
         if r.status_code != 200:
             raise SerpApiError(f"HTTP {r.status_code}")
-        return r.json()
+        try:
+            return dict(r.json())
+        except (ValueError, TypeError):
+            raise SerpApiError("the answer couldn't be read") from None
 
 
 def _safe_error(r: httpx.Response) -> str:

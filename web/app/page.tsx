@@ -6,8 +6,9 @@ import type { Route } from "@/components/globe";
 import { Button, FlipPrice } from "@/components/kit";
 import { api, Budget, TripSummary } from "@/lib/api";
 import { ago, day, dayAndTime, list, money, plural } from "@/lib/format";
-import { runText, useTripJob } from "@/lib/jobs";
-import { byBestFind, STATE_NAMES, stateText, stopsRule, tripPrice, TripState, tripState } from "@/lib/trips";
+import { runText, useTripJob, withCost } from "@/lib/jobs";
+import { useMe } from "@/lib/me";
+import { airlinesOf, byBestFind, STATE_NAMES, stateText, stopsRule, tripPrice, TripState, tripState } from "@/lib/trips";
 
 const Globe = dynamic(() => import("@/components/globe"), { ssr: false });
 
@@ -15,6 +16,7 @@ const href = (t: TripSummary) => `/trip?name=${encodeURIComponent(t.trip.name)}`
 const cityOf = (p: { city: string | null; code: string }) => p.city ?? p.code;
 
 export default function Overview() {
+  const me = useMe();
   const [trips, setTrips] = useState<TripSummary[] | null>(null);
   const [budget, setBudget] = useState<Budget | null>(null);
   const [next, setNext] = useState<{ at: string; trips: string[] } | null>(null);
@@ -44,7 +46,7 @@ export default function Overview() {
   const routes = useMemo(() => (trips ?? []).flatMap((t): Route[] => {
     const { from, to } = t;
     return from.lat == null || from.lon == null || to.lat == null || to.lon == null ? []
-      : [{ key: t.trip.name, from: { code: from.code, lat: from.lat, lon: from.lon }, to: { code: to.code, lat: to.lat, lon: to.lon }, state: tripState(t) }];
+      : [{ key: t.trip.name, from: { code: from.code, label: from.label, lat: from.lat, lon: from.lon }, to: { code: to.code, label: to.label, lat: to.lat, lon: to.lon }, state: tripState(t) }];
   }), [trips]);
 
   if (!trips) return <div className="page">{failed
@@ -55,7 +57,7 @@ export default function Overview() {
   if (!trips.length) return (
     <div className="page py-16">
       <h1>Where do you want to go?</h1>
-      <p className="mt-2 mb-5 text-muted">Add a trip with a few dates. FlightLens finds the cheapest ones that fit your rules, for free.</p>
+      <p className="mt-2 mb-5 text-muted">Add a trip with a few dates. FlightLens finds the cheapest ones that fit your rules{me?.role === "owner" && ", for free"}.</p>
       <Link href="/edit" className="btn go">Add your first trip</Link>
     </div>
   );
@@ -134,13 +136,14 @@ function Lead({ t, first, reload }: { t: TripSummary; first: boolean; reload: ()
         : <p>{state === "failed" ? "There may be flights. The search got no answer." : "The search worked, but no flights meet every rule."}{t.one_way.price != null && ` One-way flights start at ${money(t.one_way.price)}.`}</p>}
       <p className="mb-3.5 text-sm text-muted">
         {best ? (best.confirmed ? `Airline price confirmed ${ago(best.at)}` : `Seller not confirmed. Checked ${ago(best.at)}`) : t.last_search && state !== "new" && state !== "past" ? `Checked ${ago(t.last_search)}` : ""}
+        {best?.cheaper && <><br />Also found: {money(best.cheaper.price)} on {airlinesOf(best.cheaper.carriers)}, seller not confirmed</>}
         {price != null && missed > 0 && <><br />Couldn’t check {missed} of {total} date choices</>}
       </p>
       <div className="flex flex-wrap gap-2">
         {state === "past" ? <Link href={`/edit?name=${encodeURIComponent(trip.name)}`} className="btn go">Change the dates</Link>
           : price != null || state === "none" ? <Link href={href(t)} className="btn go">See dates</Link>
-          : <Button kind="go" disabled={busy} onClick={() => run(trip.name, "search")}>{busy ? "Searching…" : state === "new" ? "Search now, free" : "Try again, free"}</Button>}
-        {price != null || state === "none" ? <Button disabled={busy} onClick={() => run(trip.name, "search")}>{busy ? "Searching…" : "Search again, free"}</Button>
+          : <Button kind="go" disabled={busy} onClick={() => run(trip.name, "search")}>{busy ? "Searching…" : withCost(state === "new" ? "Search now" : "Try again", t.search_cost)}</Button>}
+        {price != null || state === "none" ? <Button disabled={busy} onClick={() => run(trip.name, "search")}>{busy ? "Searching…" : withCost("Search again", t.search_cost)}</Button>
           : <Link href={href(t)} className="btn">Open trip</Link>}
       </div>
       {job && <div className="working mt-3" />}

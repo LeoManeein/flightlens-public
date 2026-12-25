@@ -1,15 +1,16 @@
 "use client";
 import { useState } from "react";
 import { Button } from "@/components/kit";
-import { Budget, Job, RunSummary, Trip } from "@/lib/api";
+import { Budget, Job, RunCost, RunSummary, SearchCost, Trip } from "@/lib/api";
 import { ago, plural } from "@/lib/format";
-import { JobKind, runText } from "@/lib/jobs";
+import { JobKind, leftOut, paidSearches, runText } from "@/lib/jobs";
 
 const EACH = "Each option takes 2 to 4 paid checks.";
 
-/** The one place that starts a search. Each choice says what it does and what it can cost; the free one is preselected. */
-export function SearchBox({ trip, budget, home, lastSearch, hasOptions, dates, job, done, error, busy, onRun }: {
-  trip: Trip; budget: Budget | null; home: boolean | null; lastSearch: string | null; hasOptions: boolean; dates: number;
+/** The one place that starts a search. Each choice says what it does and what it can cost; the free one is preselected.
+ *  A friend's searches are paid too, so theirs show the number they use and what the trip's limit leaves out. */
+export function SearchBox({ trip, budget, cost: paid, home, lastSearch, hasOptions, dates, job, done, error, busy, onRun }: {
+  trip: Trip; budget: Budget | null; cost: SearchCost | null | undefined; home: boolean | null; lastSearch: string | null; hasOptions: boolean; dates: number;
   job: Job | null; done: RunSummary | null; error: string | null; busy: boolean; onRun: (kind: JobKind) => void;
 }) {
   const [mode, setMode] = useState<JobKind>("search");
@@ -19,18 +20,21 @@ export function SearchBox({ trip, budget, home, lastSearch, hasOptions, dates, j
     : budget.manual_available < 2 ? "No paid checks left this month." : best < 1 ? "This trip is set to confirm no prices. You can change that in Edit trip."
       : trip.monitor.max_calls_per_run < 2 ? `Confirming a price takes at least 2 paid checks, and this trip allows ${trip.monitor.max_calls_per_run || "none"}. You can raise that in Edit trip.` : null;
   const fill = Math.min(10, limit);
-  const cost = noPaid ? "Uses paid checks" : `Up to ${plural(limit, "paid check")}`;
+  const cost = noPaid ? "Uses paid checks" : `Up to ${paid ? paidSearches(limit) : plural(limit, "paid check")}`;
+  const uses = (c: RunCost) => `Uses ${paidSearches(c.uses)}${c.limit > c.uses ? `, or up to ${c.limit} if some must be asked again` : ""}.`;
+  const cannot = paid === undefined ? "Checking what this costs." : !paid || paid.search.covered || !paid.search.dates ? null
+    : `Searching one date choice takes at least 2 paid searches, and this run may use ${paid.search.limit}. ${budget && budget.manual_available < 2 ? "Your SerpApi plan renews monthly." : "You can raise that in Edit trip."}`;
   const modes: { kind: JobKind; name: string; cost: string; text: string; off: string | null; go: string }[] = [
-    { kind: "search", name: "Search only", cost: "Free", off: null, go: "Search",
-      text: `Fresh prices for ${dates > 1 ? `${dates === 2 ? "both" : `all ${dates}`} date choices` : "these dates"}. Who sells them stays unconfirmed.` },
-    { kind: "track", name: `Search and confirm the best ${best}`, cost, off: noPaid, go: "Search and confirm",
-      text: `Also asks the airlines for their own price${trip.prefs.carry_on_required ? " with a carry-on" : ""}. If a free search fails, up to ${fill} of the ${limit} fill the gaps. ${EACH}` },
+    { kind: "search", name: "Search only", cost: paid === undefined ? "" : paid ? paidSearches(paid.search.uses) : "Free", off: cannot, go: "Search",
+      text: paid ? [uses(paid.search), leftOut(paid.search), "Who sells them stays unconfirmed."].filter(Boolean).join(" ") : `Fresh prices for ${dates > 1 ? `${dates === 2 ? "both" : `all ${dates}`} date choices` : "these dates"}. Who sells them stays unconfirmed.` },
+    { kind: "track", name: `Search and confirm the best ${best}`, cost, off: cannot ?? noPaid, go: "Search and confirm",
+      text: paid ? [`Uses ${paid.track.uses} to search and the rest to ask the airlines for their own price.`, leftOut(paid.track), "Confirming an option takes 2 to 4."].filter(Boolean).join(" ") : `Also asks the airlines for their own price${trip.prefs.carry_on_required ? " with a carry-on" : ""}. If a free search fails, up to ${fill} of the ${limit} fill the gaps. ${EACH}` },
     { kind: "verify", name: `Confirm the best ${best} from the last search`, cost, go: "Confirm",
       off: noPaid ?? (hasOptions ? null : "Nothing to confirm yet. Search first."), text: `No new search. Uses the prices found ${ago(lastSearch)}. ${EACH}` },
   ];
-  const chosen = modes.find((m) => m.kind === mode && !m.off) ?? modes[0];
+  const chosen = modes.find((m) => m.kind === mode && !m.off) ?? modes[0], blocked = !!chosen.off;
   const working = job?.job === "verify" ? "Asking the airlines for their prices…"
-    : `Searching ${dates > 1 ? `${dates} date choices` : "your dates"} ${home ? "on your home computer" : "from the server"}. This can take a few minutes, and you can leave this page.`;
+    : `Searching ${dates > 1 ? `${dates} date choices` : "your dates"} ${home ? "on your home computer" : paid ? "with SerpApi" : "from the server"}. This can take a few minutes, and you can leave this page.`;
   return (
     <section className="box" aria-label="Search">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -48,8 +52,8 @@ export function SearchBox({ trip, budget, home, lastSearch, hasOptions, dates, j
         ))}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <Button disabled={busy} onClick={() => onRun(chosen.kind)}>{busy ? "Working…" : chosen.go}</Button>
-        {budget?.key_configured && <span className="text-sm text-muted">{plural(budget.remaining, "paid check")} left this month</span>}
+        <Button disabled={busy || blocked} onClick={() => onRun(chosen.kind)}>{busy ? "Working…" : chosen.go}</Button>
+        {budget?.key_configured && <span className="text-sm text-muted">{paid ? paidSearches(budget.remaining) : plural(budget.remaining, "paid check")} left this month</span>}
       </div>
       {busy && <div className="working mt-3" />}
       <p className={`mt-3 text-sm ${busy || done || error ? "" : "text-muted"}`} role="status">

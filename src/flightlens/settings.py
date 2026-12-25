@@ -4,31 +4,36 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from flightlens.config import MonitorConfig, TripConfig, TripPrefs
+from flightlens.config import MonitorConfig, TripConfig, TripPrefs, split_airports
+from flightlens.keys import SETTING as SERPAPI_KEY
 from flightlens.storage import Store
 
 BUNDLE_VERSION = 1
-NOT_EXPORTED = {"provider_usage"}  # machine state, not preferences
+NOT_EXPORTED = {"provider_usage", SERPAPI_KEY}  # machine state and secrets, not preferences
 
 
 class Defaults(BaseModel):
     """Pre-filled values for a new trip and for recorded quotes. Nothing personal is in code."""
 
-    home_airport: str | None = None
+    home_airport: str | None = None   # or several: "JFK,LGA,EWR"
     quote_seller: str | None = None   # e.g. your card's travel portal
     prefs: TripPrefs = Field(default_factory=lambda: TripPrefs(min_hours_at_destination=48))
     monitor: MonitorConfig = Field(default_factory=MonitorConfig)
 
     @classmethod
-    def load(cls, store: Store) -> Defaults:
-        return cls.model_validate(store.get_setting("defaults", {}))
+    def load(cls, store: Store, friend: bool = False) -> Defaults:
+        """Friends' trips start out searched overnight, so theirs don't all run at the same time."""
+        saved = store.get_setting("defaults", {})
+        if friend:
+            saved = {**saved, "monitor": {"times": ["overnight"], **saved.get("monitor", {})}}
+        return cls.model_validate(saved)
 
     def save(self, store: Store) -> None:
         store.put_setting("defaults", self.model_dump(mode="json"))
 
     def new_trip(self) -> dict:
         """Template for the 'New trip' form (name/destination/dates left for the user)."""
-        return {"name": "", "origin": self.home_airport or "", "destination": "", "target_price": None,
+        return {"name": "", "origin": ",".join(split_airports(self.home_airport or "")), "destination": "", "target_price": None,
                 "reference_observations": [], "watch": [],
                 "dates": {"start": None, "end": None, "patterns": [{"depart": "fri", "return": "sun"}], "pairs": [],
                           "exclude_dates": [], "extend_through_holidays": True},

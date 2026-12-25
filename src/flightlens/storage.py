@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -37,7 +39,7 @@ CREATE TABLE IF NOT EXISTS serp_calls (id INTEGER PRIMARY KEY, at TEXT NOT NULL,
 CREATE INDEX IF NOT EXISTS serp_calls_month ON serp_calls (month);
 CREATE TABLE IF NOT EXISTS job_runs (
   id INTEGER PRIMARY KEY, job TEXT NOT NULL, trip TEXT, trigger TEXT NOT NULL, started_at TEXT NOT NULL,
-  finished_at TEXT, status TEXT NOT NULL, detail TEXT, serp_calls INTEGER DEFAULT 0, run_id INTEGER);
+  finished_at TEXT, status TEXT NOT NULL, detail TEXT, serp_calls INTEGER DEFAULT 0, run_id INTEGER, problem TEXT);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS alerts (
   key TEXT PRIMARY KEY, kind TEXT NOT NULL, trip TEXT, price REAL, title TEXT, sent_at TEXT NOT NULL);
@@ -53,6 +55,10 @@ CREATE INDEX IF NOT EXISTS verifications_trip ON verifications (trip, checked_at
 CREATE INDEX IF NOT EXISTS oneway_verifications_trip ON oneway_verifications (trip, checked_at);
 """
 
+_RUNNING: dict[Path, set[int]] = {}  # paid calls still waiting for SerpApi's answer, by database file
+_RUNNING_GUARD = threading.Lock()
+_OPENING = threading.Lock()  # setting up a new file from two threads at once fails
+
 
 class Store:
     def __init__(self, path: Path):
@@ -61,15 +67,19 @@ class Store:
         # One Store per thread/request; autocommit-style `with self.db` blocks for writes.
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.executescript(SCHEMA)
-        self._migrate()
+        with _OPENING:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.executescript(SCHEMA)
+            self._migrate()
 
     def _migrate(self) -> None:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(quotes)")}
         if "flights" not in cols:
             with self.db:
                 self.db.execute("ALTER TABLE quotes ADD COLUMN flights TEXT")
+        if "problem" not in {r[1] for r in self.db.execute("PRAGMA table_info(job_runs)")}:
+            with self.db:
+                self.db.execute("ALTER TABLE job_runs ADD COLUMN problem TEXT")
 
     def save_run(self, res: TripSearchResult) -> int:
         with self.db:
@@ -141,8 +151,7 @@ class Store:
     def runs_for(self, trip: TripConfig) -> list[int]:
         """Saved searches of the trip's current route, oldest first. A trip can be pointed at another airport, and prices
         for the old one say nothing about the new one."""
-        route = (trip.origin, trip.destination)
-        return [i for i, r in self.run_routes(trip.name).items() if r is None or r == route]
+        return [i for i, r in self.run_routes(trip.name).items() if r is None or r == trip.route]
 
     def latest_run(self, trip: str, among: list[int] | None = None) -> tuple[int, str, list[CashOffer]] | None:
         """(run_id, started_at, unique offers) of the most recent saved search for a trip, or of those `among` its searches."""
@@ -219,16 +228,34 @@ class Store:
         return _SerpCache(self, ttl)
 
     def serp_ledger(self, purpose: str):
-        return lambda params: self.record_serp_call(purpose, params, datetime.now())
+        """For SerpApiClient's on_call: records a paid call as it starts, and returns what to call when it has ended."""
+        def started(params: dict) -> Callable[[], None]:
+            with _RUNNING_GUARD:
+                call = self.record_serp_call(purpose, params, datetime.now())
+                _RUNNING.setdefault(self.path, set()).add(call)
+            return lambda: self._ended(call)
+        return started
 
-    def record_serp_call(self, purpose: str, params: dict, at: datetime) -> None:
+    def _ended(self, call: int) -> None:
+        with _RUNNING_GUARD:
+            _RUNNING[self.path].discard(call)
+
+    def record_serp_call(self, purpose: str, params: dict, at: datetime) -> int:
         safe = {k: v for k, v in params.items() if k != "api_key" and not k.endswith("_token")}
         with self.db:
-            self.db.execute("INSERT INTO serp_calls (at, month, purpose, query) VALUES (?,?,?,?)",
-                            (at.isoformat(timespec="seconds"), at.strftime("%Y-%m"), purpose, json.dumps(safe)))
+            return self.db.execute("INSERT INTO serp_calls (at, month, purpose, query) VALUES (?,?,?,?)",
+                                   (at.isoformat(timespec="seconds"), at.strftime("%Y-%m"), purpose, json.dumps(safe))).lastrowid
 
-    def serp_usage(self, month: str) -> int:
-        return self.db.execute("SELECT COUNT(*) FROM serp_calls WHERE month = ?", (month,)).fetchone()[0]
+    def serp_usage(self, month: str, after: int = 0) -> int:
+        """Paid calls we made in a month. `after`: only those recorded after this one (`serp_checkpoint`)."""
+        return self.db.execute("SELECT COUNT(*) FROM serp_calls WHERE month = ? AND id > ?", (month, after)).fetchone()[0]
+
+    def serp_checkpoint(self) -> int:
+        """The last paid call that SerpApi's count surely includes if it is asked now: the one before any still running."""
+        with _RUNNING_GUARD:
+            if running := _RUNNING.get(self.path):
+                return min(running) - 1
+            return self.db.execute("SELECT COALESCE(MAX(id), 0) FROM serp_calls").fetchone()[0]
 
     def serp_daily_usage(self, month: str) -> list[dict]:
         return [dict(r) for r in self.db.execute(
@@ -242,11 +269,13 @@ class Store:
                 "INSERT INTO job_runs (job, trip, trigger, started_at, status) VALUES (?,?,?,?, 'running')",
                 (job, trip, trigger, datetime.now().isoformat(timespec="seconds"))).lastrowid
 
-    def finish_job(self, job_id: int, status: str, detail: str, serp_calls: int = 0, run_id: int | None = None) -> None:
+    def finish_job(self, job_id: int, status: str, detail: str, serp_calls: int = 0, run_id: int | None = None,
+                   problem: str | None = None) -> None:
+        """problem: what went wrong, without anything about the trip, so the owner can help a friend."""
         with self.db:
-            self.db.execute("UPDATE job_runs SET finished_at = ?, status = ?, detail = ?, serp_calls = ?, run_id = ? "
-                            "WHERE id = ?", (datetime.now().isoformat(timespec="seconds"), status, detail[:4000],
-                                             serp_calls, run_id, job_id))
+            self.db.execute("UPDATE job_runs SET finished_at = ?, status = ?, detail = ?, serp_calls = ?, run_id = ?, "
+                            "problem = ? WHERE id = ?", (datetime.now().isoformat(timespec="seconds"), status, detail[:4000],
+                                             serp_calls, run_id, problem, job_id))
 
     def job_runs(self, limit: int = 50, trip: str | None = None, alerted: bool = False) -> list[dict]:
         """Newest first. `alerted`: only runs that sent an alert."""
@@ -261,11 +290,12 @@ class Store:
         r = self.db.execute("SELECT * FROM job_runs WHERE id = ?", (job_id,)).fetchone()
         return dict(r) if r else None
 
-    def mark_interrupted_jobs(self) -> None:
-        """Jobs left 'running' by a previous process (crash, Mac shutdown) are closed out."""
+    def mark_interrupted_jobs(self) -> list[int]:
+        """Jobs left 'running' by a previous process (crash, Mac shutdown) are closed out. Returns their ids."""
         with self.db:
-            self.db.execute("UPDATE job_runs SET status = 'failed', detail = 'interrupted (process stopped)', "
-                            "finished_at = started_at WHERE status = 'running'")
+            return [r[0] for r in self.db.execute(
+                "UPDATE job_runs SET status = 'failed', detail = 'interrupted (process stopped)', "
+                "problem = 'interrupted (process stopped)', finished_at = started_at WHERE status = 'running' RETURNING id").fetchall()]
 
     # ---- alerts ------------------------------------------------------------------------------
     def alert_state(self, key: str) -> float | None:

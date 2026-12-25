@@ -2,13 +2,14 @@
 from datetime import datetime, timedelta
 
 import httpx
+import pytest
 from conftest import itin, offer, seg
 from test_serpapi import BOOKING, KEY, SEARCH, alaska_one_way
 
 from flightlens.budget import BudgetSettings, budget_status, scheduled_runs_left
 from flightlens.config import MonitorConfig, TripConfig
 from flightlens.storage import Store
-from flightlens.verify.serpapi import SerpApiClient
+from flightlens.verify.serpapi import SerpApiClient, SerpApiError
 from flightlens.verify.verifier import VerifyStatus, verify_offer
 
 NOW = datetime(2026, 12, 5, 6, 0)
@@ -84,8 +85,108 @@ def test_allowance_is_zero_when_only_reserve_is_left(tmp_path):
     assert s.per_run_allowance == 0 and s.manual_available == 35
 
 
-def test_provider_count_wins_when_higher_than_ledger(tmp_path):
+def serpapi_says(store, used, limit=250, month="2026-12", **more):
+    return {"month": month, "used": used, "left": limit - used, "limit": limit, "ledger_id": store.serp_checkpoint(),
+            "checked_at": "2026-12-05T05:00:00"} | more
+
+
+def test_serpapis_count_decides_and_our_later_calls_are_added(tmp_path):
+    store = Store(tmp_path / "t.db")
+    for _ in range(134):
+        store.record_serp_call("test", {}, NOW)
+    said = serpapi_says(store, 137)  # 3 were made outside FlightLens
+    s = budget_status(store, [], BudgetSettings(), NOW, said)
+    assert (s.used, s.cap, s.remaining, s.ledger_used) == (137, 250, 113, 134)
+    store.record_serp_call("test", {}, NOW)
+    s = budget_status(store, [], BudgetSettings(), NOW, said)
+    assert (s.used, s.remaining) == (138, 112)
+    assert budget_status(store, [], BudgetSettings(), NOW, serpapi_says(store, 120)).used == 120  # also when it is lower
+
+
+def test_the_plan_sets_the_limit_unless_a_lower_one_was_chosen(tmp_path):
+    store = Store(tmp_path / "t.db")
+    said = serpapi_says(store, 0, limit=1000)
+    assert budget_status(store, [], BudgetSettings(), NOW, said).cap == 1000
+    assert budget_status(store, [], BudgetSettings(own_limit=300), NOW, said).cap == 300
+    assert budget_status(store, [], BudgetSettings(own_limit=5000), NOW, said).cap == 1000
+    older = BudgetSettings.model_validate({"monthly_cap": 250, "reserve": 40})  # the old default
+    assert budget_status(store, [], older, NOW, said).cap == 1000
+    assert budget_status(store, [], BudgetSettings(), NOW).cap == 250
+
+
+def test_never_more_than_serpapi_says_is_left(tmp_path):
+    store = Store(tmp_path / "t.db")
+    assert budget_status(store, [], BudgetSettings(), NOW, serpapi_says(store, 10, left=3)).remaining == 3
+
+
+def test_last_months_count_is_not_used_but_the_limit_is(tmp_path):
     store = Store(tmp_path / "t.db")
     store.record_serp_call("test", {}, NOW)
-    s = budget_status(store, [trip()], BudgetSettings(monthly_cap=250, reserve=40), NOW, provider_used=23)
-    assert (s.used, s.ledger_used, s.provider_used, s.remaining) == (23, 1, 23, 227)
+    s = budget_status(store, [], BudgetSettings(), NOW, serpapi_says(store, 900, limit=1000, month="2026-11"))
+    assert (s.used, s.cap, s.provider_used, s.checked_at) == (1, 1000, None, None)
+
+
+def test_the_count_is_asked_for_again_when_old_and_kept_when_serpapi_is_down(tmp_path, monkeypatch):
+    from flightlens import services
+    monkeypatch.setenv("SERPAPI_API_KEY", KEY)
+    paths, asked, up = services.Paths(tmp_path), [], [True]
+    store = services.open_store(paths)
+
+    def handler(request):
+        asked.append(request.url.path)
+        return httpx.Response(200, json={"this_month_usage": 137, "plan_searches_left": 113, "searches_per_month": 250}) if up[0] \
+            else httpx.Response(500)
+
+    monkeypatch.setattr("flightlens.verify.serpapi.new_http", lambda: httpx.Client(transport=httpx.MockTransport(handler)))
+    services.refresh_usage(store, paths)
+    services.refresh_usage(store, paths)
+    assert asked == ["/account.json"] and services.current_budget(store, paths).used == 137
+    up[0] = False
+    store.put_setting("provider_usage", store.get_setting("provider_usage") | {
+        "checked_at": (datetime.now() - timedelta(hours=1)).isoformat(timespec="seconds")})
+    services.refresh_usage(store, paths)
+    services.refresh_usage(store, paths)
+    assert len(asked) == 2 and services.current_budget(store, paths).used == 137
+
+
+def test_a_count_saved_before_the_update_is_not_added_to_our_own(tmp_path):
+    """Those counts don't say which of our calls they include, so the higher of the two stands until SerpApi is asked again."""
+    store = Store(tmp_path / "t.db")
+    for _ in range(130):
+        store.record_serp_call("test", {}, NOW)
+    for used, expected in ((130, 130), (137, 137), (120, 130)):
+        older = {"month": "2026-12", "used": used, "left": 250 - used, "checked_at": "2026-12-05T05:00:00"}
+        s = budget_status(store, [], BudgetSettings(), NOW, older)
+        assert (s.used, s.remaining) == (expected, 250 - expected)
+
+
+def test_a_search_running_while_serpapi_is_asked_is_still_counted(tmp_path, monkeypatch):
+    from flightlens import services
+    monkeypatch.setenv("SERPAPI_API_KEY", KEY)
+    paths = services.Paths(tmp_path)
+    store, searching = services.open_store(paths), []
+
+    def account(request):
+        if not searching:  # a search starts after SerpApi has counted
+            searching.append(store.serp_ledger("test")({}))
+        return httpx.Response(200, json={"this_month_usage": 10, "plan_searches_left": 240, "searches_per_month": 250})
+
+    monkeypatch.setattr("flightlens.verify.serpapi.new_http", lambda: httpx.Client(transport=httpx.MockTransport(account)))
+    services.reconcile_provider_usage(store, paths)
+    assert services.current_budget(store, paths).used == 11
+    services.reconcile_provider_usage(store, paths)  # asked again while the search still runs
+    assert services.current_budget(store, paths).used == 11
+    searching[0]()  # it finished, so SerpApi's next count includes it
+    services.reconcile_provider_usage(store, paths)
+    assert services.current_budget(store, paths).used == 10
+
+
+def test_a_failed_request_does_not_stay_running(tmp_path):
+    store = Store(tmp_path / "t.db")
+
+    def down(request):
+        raise httpx.ConnectError("down")
+    c = SerpApiClient(KEY, http=httpx.Client(transport=httpx.MockTransport(down)), on_call=store.serp_ledger("test"))
+    with pytest.raises(SerpApiError):
+        c.flights(departure_id="BOS")
+    assert store.serp_checkpoint() == 1

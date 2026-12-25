@@ -2,9 +2,10 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useSyncExternalStore } from "react";
+import { useMe } from "@/lib/me";
 import { chooseTheme, onTheme, savedTheme, Theme, THEMES } from "@/lib/theme";
 
-const TABS = [
+const TABS: { href: string; label: string; also?: string }[] = [
   { href: "/", label: "Trips", also: "/trip" },
   { href: "/monitor", label: "Activity" },
   { href: "/settings", label: "Settings" },
@@ -15,6 +16,8 @@ export const useTheme = () => useSyncExternalStore<Theme>(onTheme, savedTheme, (
 export function Header() {
   const path = usePathname();
   const theme = useTheme();
+  const me = useMe();
+  const tabs = me?.role === "owner" && me.email ?  /* only on the server, where people sign in */ [...TABS, { href: "/admin", label: "Admin" }] : TABS;
   return (
     <header className="topbar">
       <Link href="/" className="logo"><Logo />FlightLens</Link>
@@ -22,7 +25,7 @@ export function Header() {
         {THEMES.map(([value, name]) => <option key={value} value={value}>{name}</option>)}
       </select></span>
       <nav className="contents" aria-label="Main">
-        {TABS.map((t) => <Link key={t.href} href={t.href} className="tab" aria-current={path === t.href || path === t.also ? "page" : undefined}>{t.label}</Link>)}
+        {tabs.map((t) => <Link key={t.href} href={t.href} className="tab" aria-current={path === t.href || path === t.also ? "page" : undefined}>{t.label}</Link>)}
         <Link href="/edit" className="btn" aria-current={path === "/edit" ? "page" : undefined}>New trip</Link>
       </nav>
     </header>

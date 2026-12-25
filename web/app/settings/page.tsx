@@ -1,17 +1,20 @@
 "use client";
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Dollars, fullTime, ValueChips } from "@/components/form-controls";
 import { useTheme } from "@/components/header";
 import { Button, Choices, Field, Pill, Row, Technical } from "@/components/kit";
-import { api, problems, Trip, WorkCalendar } from "@/lib/api";
-import { clock, list, monthDay, plural } from "@/lib/format";
+import { api, Budget, problems, Trip, WorkCalendar } from "@/lib/api";
+import { monthDay, plural } from "@/lib/format";
+import { useMe } from "@/lib/me";
 import { chooseTheme, THEMES } from "@/lib/theme";
+import { whenDaily } from "@/lib/search-times";
 import { stopsRule } from "@/lib/trips";
 
 type Defaults = { home_airport: string | null; quote_seller: string | null; prefs: Trip["prefs"]; monitor: Trip["monitor"] };
 type Holiday = { date: string; name: string };
 /** Each part is saved on its own, so one bad value doesn't hold back the others. */
-type Settings = { calendar: WorkCalendar; defaults: Defaults; budget: { monthly_cap: number; reserve: number } };
+type Settings = { calendar: WorkCalendar; defaults: Defaults; budget: Budget["settings"] };
 const PATHS: Record<keyof Settings, string> = { calendar: "/api/settings/calendar", defaults: "/api/settings/defaults", budget: "/api/settings/budget" };
 const NAMES: Record<keyof Settings, string> = { calendar: "Days off", defaults: "New trips", budget: "Paid checks" };
 
@@ -29,6 +32,8 @@ export default function SettingsPage() {
   const [now, setNow] = useState<Settings | null>(null);
   const [holidays, setHolidays] = useState<Holiday[]>([]);
   const [alerts, setAlerts] = useState<boolean | null>(null);
+  const me = useMe();
+  const [plan, setPlan] = useState<number | null>(null);
   const [lost, setLost] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -42,10 +47,10 @@ export default function SettingsPage() {
   }), []);
   /** `before`: the saved settings until now. Settings changed on screen since then stay as they are. */
   const load = useCallback((before?: Settings) => Promise.all([
-    loadHolidays(), api<{ defaults: Defaults }>(PATHS.defaults), api<{ settings: Settings["budget"] }>("/api/budget"), api<{ webhook_configured: boolean }>("/api/alerts?limit=1"),
+    loadHolidays(), api<{ defaults: Defaults }>(PATHS.defaults), api<Budget>("/api/budget"), api<{ webhook_configured: boolean }>("/api/alerts?limit=1"),
   ]).then(([calendar, d, b, a]) => {
     const all = { calendar, defaults: d.defaults, budget: b.settings };
-    setSaved(all); setAlerts(a.webhook_configured); setLost(false);
+    setSaved(all); setPlan(b.plan_limit); setAlerts(a.webhook_configured); setLost(false);
     setNow((n) => (n && before ? keepEdits(n, before, all) : all));
   }).catch(() => setLost(true)), [loadHolidays]);
   useEffect(() => { load(); }, [load]);
@@ -112,7 +117,7 @@ export default function SettingsPage() {
         </Row>
         <Row title="New trips start with" value={`From ${d.home_airport ?? "anywhere"}, ${stopsRule(d.prefs.max_stops).toLowerCase()}${d.prefs.carry_on_required ? ", carry-on" : ""}`}>
           <div className="pair-grid">
-            <Field label="Home airport"><input className="input" maxLength={3} value={d.home_airport ?? ""} onChange={(e) => setD({ home_airport: e.target.value.toUpperCase() || null })} /></Field>
+            <Field label="Home airports" hint="One code, or several with commas."><input className="input" placeholder="e.g. JFK, LGA, EWR" value={d.home_airport ?? ""} onChange={(e) => setD({ home_airport: e.target.value.toUpperCase() || null })} /></Field>
             <Field label="Shortest time there, in hours">
               <input type="number" min={0} className="input" placeholder="No minimum" value={d.prefs.min_hours_at_destination ?? ""} onChange={(e) => setPrefs({ min_hours_at_destination: e.target.value ? Number(e.target.value) : null })} />
             </Field>
@@ -123,7 +128,7 @@ export default function SettingsPage() {
           </div>
           <div className="mt-4.5 grid gap-3">
             <Check checked={d.prefs.carry_on_required} onChange={(carry_on_required) => setPrefs({ carry_on_required })}>Fare must include a full-size carry-on</Check>
-            <Check checked={d.monitor.enabled} onChange={(enabled) => setD({ monitor: { ...d.monitor, enabled } })}>Search new trips every day{d.monitor.times.length > 0 && ` at ${list(d.monitor.times.map(clock))}`}</Check>
+            <Check checked={d.monitor.enabled} onChange={(enabled) => setD({ monitor: { ...d.monitor, enabled } })}>Search new trips every day{whenDaily(d.monitor.times)}</Check>
           </div>
         </Row>
         <Row title="How trips are ranked" value={`Day off $${d.prefs.pto_day_cost}, extra day there $${d.prefs.extra_day_value}`}>
@@ -133,14 +138,16 @@ export default function SettingsPage() {
           </div>
           <p className="hint !mt-3">Used for new trips. Each trip can have its own.</p>
         </Row>
-        <Row title="Paid checks" value={`${budget.monthly_cap} a month, ${budget.reserve} kept for you`}>
-          <p className="mb-4 text-sm text-muted">Searching is free. Confirming a price with the airline uses paid checks, because a paid service looks up who sells the flight. Each option takes 2 to 4.</p>
+        {me?.role === "friend" && <Row title="SerpApi key" value={me.needs_key ? "Not added" : "Saved"}><p className="text-muted">Your own key pays for your searches. <Link href="/setup" className="underline">{me.needs_key ? "Add your key" : "Replace or delete it"}</Link></p></Row>}
+        <Row title="Paid checks" value={`${Math.min(budget.own_limit ?? Infinity, plan ?? (budget.own_limit == null ? 250 : Infinity))} a month, ${budget.reserve} kept for you`}>
+          <p className="mb-4 text-sm text-muted">{me?.role === "friend" ? "Every search uses your SerpApi plan. A flight search takes 1 each way or 2 for a round trip, and confirming a price with the airline takes 2 to 4." : "Searching is free. Confirming a price with the airline uses paid checks, because a paid service looks up who sells the flight. Each option takes 2 to 4."}</p>
           <div className="pair-grid">
-            <Field label="Most paid checks a month" hint="The service’s free plan includes 250 a month, so staying under that costs nothing."><input type="number" min={0} className="input" value={budget.monthly_cap} onChange={(e) => setBudget({ monthly_cap: Number(e.target.value) })} /></Field>
+            <Field label="Most paid checks a month" hint={plan != null ? `Your SerpApi plan allows ${plan}. Leave blank to use all of it.` : "SerpApi hasn’t said what your plan allows yet. Until then, blank means 250, the free plan."}><input type="number" min={0} className="input" placeholder={`${plan ?? 250}`} value={budget.own_limit ?? ""} onChange={(e) => setBudget({ own_limit: e.target.value === "" ? null : Number(e.target.value) })} /></Field>
             <Field label="Kept for searches you start" hint="Automatic searches never use these."><input type="number" min={0} className="input" value={budget.reserve} onChange={(e) => setBudget({ reserve: Number(e.target.value) })} /></Field>
           </div>
         </Row>
-        <Alerts configured={alerts} />
+        {me?.role === "friend" ? <Row title="Discord alerts" value="Not available yet"><p className="text-muted">Alerts can’t be sent to you yet. Your trips and prices are always here.</p></Row>
+          : <Alerts configured={alerts} />}
         <ThemeRow />
         <Backup onImported={() => load(saved)} />
       </div>

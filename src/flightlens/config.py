@@ -1,6 +1,7 @@
 """Trip configuration (config/trips.yaml) — every preference is user-editable there."""
 from __future__ import annotations
 
+import re
 from datetime import date, time
 from pathlib import Path
 
@@ -74,6 +75,8 @@ class TripPrefs(_Model):
     carry_on_required: bool = True
     exclude_carriers: list[str] = Field(default_factory=list)
     min_hours_at_destination: float | None = None   # landing → departing the destination
+    same_home_airport: bool = False                 # fly home to the airport the trip left from
+    other_city_home: bool = False                   # may land in one city and fly home from another
     # Ranking trade-offs (effective cost = price + PTO days × pto_day_cost − days there × extra_day_value)
     pto_day_cost: float = 150
     extra_day_value: float = 100
@@ -87,11 +90,17 @@ class ReferenceObservation(_Model):
     observed: str | None = None
 
 
+# Parts of the day a daily search can run in. Each trip gets its own minute inside one (services.start_time), so searches
+# don't all start at once. The names and times people see are in web/lib/search-times.ts; keep the two alike.
+WINDOWS = {"overnight": (time(3), time(6, 30)), "early morning": (time(6, 30), time(8, 30)),
+           "midday": (time(11), time(13)), "evening": (time(18), time(20))}
+
+
 class MonitorConfig(_Model):
     """Scheduled tracking for a trip (local time of the machine running `flightlens serve`)."""
 
     enabled: bool = False
-    times: list[str] = Field(default_factory=lambda: ["07:00"])  # "HH:MM"
+    times: list[str] = Field(default_factory=lambda: ["07:00"])  # one of WINDOWS, or any number of "HH:MM"
     verify_top: int = 3              # seller-check this many cheapest options after each search
     max_calls_per_run: int = 12      # SerpApi cap per run (the monthly allowance may lower it)
     # Scheduled runs re-check an option's seller only if something changed:
@@ -104,10 +113,19 @@ class MonitorConfig(_Model):
     @classmethod
     def _times(cls, v: list[str]) -> list[str]:
         """Valid and listed once: the scheduler refuses two jobs for the same trip and time."""
+        if any(t in WINDOWS for t in v):
+            if len(set(v)) > 1:
+                raise ValueError("choose one part of the day, or exact times")
+            return v[:1]
         unique: dict[time, str] = {}
         for t in v:
             unique.setdefault(time.fromisoformat(t), t)
         return list(unique.values())
+
+
+def split_airports(text: str) -> list[str]:
+    """"JFK,LGA,EWR" → its codes, each once, in the order given."""
+    return list(dict.fromkeys(c for c in re.split(r"[\s,]+", text.upper()) if c))
 
 
 class WatchedOption(_Model):
@@ -122,7 +140,7 @@ class WatchedOption(_Model):
 
 class TripConfig(_Model):
     name: str
-    origin: str
+    origin: str       # one airport or several: "JFK,LGA,EWR". One search covers them all
     destination: str
     dates: DateSpec
     outbound_dates: list[date] = Field(default_factory=list)
@@ -134,6 +152,24 @@ class TripConfig(_Model):
     reference_observations: list[ReferenceObservation] = Field(default_factory=list)
     monitor: MonitorConfig = Field(default_factory=MonitorConfig)
     watch: list[WatchedOption] = Field(default_factory=list)
+
+    @field_validator("origin", "destination")
+    @classmethod
+    def _airports(cls, v: str) -> str:
+        return ",".join(split_airports(v))
+
+    @property
+    def origins(self) -> list[str]:
+        return split_airports(self.origin)
+
+    @property
+    def destinations(self) -> list[str]:
+        return split_airports(self.destination)
+
+    @property
+    def route(self) -> tuple[str, str]:
+        """What is searched, and how saved searches are recognized. The order the airports were picked in doesn't matter."""
+        return ",".join(sorted(self.origins)), ",".join(sorted(self.destinations))
 
     def to_json(self) -> dict:
         return self.model_dump(mode="json", by_alias=True)

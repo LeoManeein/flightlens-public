@@ -27,6 +27,8 @@ def booking_links(offer: CashOffer) -> list[dict]:
     its = offer.itineraries
     if offer.ticketing == Ticketing.SINGLE_TICKET and len(its) == 2:
         codes = " / ".join(" ".join(s.code for s in i.segments) for i in its)
-        return [{"label": f"Round trip {its[0].origin}⇄{its[0].destination} ({codes})", "url": _url(its)}]
+        route = (f"{its[0].origin}⇄{its[0].destination}" if (its[1].origin, its[1].destination) == (its[0].destination, its[0].origin)
+                 else f"{its[0].origin}→{its[0].destination}, {its[1].origin}→{its[1].destination}")
+        return [{"label": f"Round trip {route} ({codes})", "url": _url(its)}]
     return [{"label": f"{i.origin}→{i.destination} {i.depart:%b} {i.depart.day} ({' '.join(s.code for s in i.segments)})",
              "url": _url([i])} for i in its]

@@ -15,18 +15,18 @@ from typing import Any, Literal
 import openai
 from pydantic import BaseModel, Field, ValidationError
 
-from flightlens.config import DateSpec, TripConfig
+from flightlens.config import WINDOWS, DateSpec, TripConfig, split_airports
 from flightlens.dates import expand_date_pairs
 from flightlens.workdays import WorkCalendar
 
-MODEL = "gpt-6.1-terra"
+MODEL = "gpt-6-luna"  # as good as GPT-6.1 Terra at filling this form, for a tenth of the price (docs/providers.md)
 MAX_DATES_SHOWN = 40
 
 # Every field the form shows, with what it means. This is both the allow-list and the model's guide.
 FIELDS = {
     "name": "short trip name, lowercase-with-dashes, e.g. \"denver-ski\"",
-    "origin": "departure airport, one 3-letter IATA code",
-    "destination": "arrival airport, one 3-letter IATA code",
+    "origin": "departure airports, 3-letter IATA codes joined by commas, e.g. \"BOS\" or \"JFK,LGA,EWR\". One search covers them all",
+    "destination": "arrival airports, same form. Several cities are fine (\"LIS,OPO,FAO\") when any of them would do for one trip",
     "target_price": "target round-trip price in USD, or null",
     "date_mode": "\"patterns\" (repeating weekdays in a range) or \"pairs\" (specific dates). Only the active mode's dates are saved",
     "dates.start": "patterns mode: first possible departure date, YYYY-MM-DD or null",
@@ -49,12 +49,18 @@ FIELDS = {
     "prefs.max_stops": "most stops each way: 0, 1 or 2 (hard filter)",
     "prefs.max_duration_hours": "most hours each way, or null for no limit (hard filter)",
     "prefs.min_hours_at_destination": "fewest hours between landing and leaving, or null (hard filter)",
+    "prefs.same_home_airport": "true/false: must fly home to the airport the trip left from. Off lets it land at another "
+                               "of the departure airports when that is better",
+    "prefs.other_city_home": "true/false: may land in one destination city and fly home from another, e.g. into Lisbon and "
+                             "home from Porto. Getting between them isn't in the price. Off keeps both in the same city. "
+                             "Turn it on only if the user asks for it",
     "prefs.exclude_carriers": "list of 2-character airline codes to leave out, e.g. [\"NK\", \"F9\"]",
     "prefs.carry_on_required": "true/false: the fare must include a full-size carry-on",
     "prefs.pto_day_cost": "ranking only: dollars one day of PTO is worth",
     "prefs.extra_day_value": "ranking only: dollars an extra day at the destination is worth",
     "monitor.enabled": "true/false: search this trip automatically every day. Its seller checks use a paid monthly budget",
-    "monitor.times": "list of local times to run, e.g. [\"07:00\"]",
+    "monitor.times": "when the daily search runs: one part of the day, [\"overnight\"] (3-6:30 AM), [\"early morning\"] "
+                     "(6:30-8:30 AM), [\"midday\"] (11 AM-1 PM) or [\"evening\"] (6-8 PM), or exact local times, e.g. [\"07:00\"]",
     "monitor.verify_top": "how many of the cheapest options get a paid seller check per run, 0-10; 0 = free searches only",
     "monitor.max_calls_per_run": "most paid SerpApi calls per run",
     "monitor.recheck_after_days": "re-check a seller once its last check is this many days old",
@@ -75,9 +81,13 @@ Return `changes` for the fields the user's latest message settles, and `reply` f
 - Change only what the user stated or clearly implied. Leave other fields alone; they hold the user's defaults.
 - Work out relative dates ("the first two weekends of March", "MLK weekend") from today's date, and say which dates you used.
 - Pick a short name yourself if it is empty and the destination is known.
-- If something needed is missing or could mean two things (a city with several airports, "back early"), ask, one or two \
+- If something needed is missing or could mean two things ("back early"), ask, one or two \
 questions at a time, needed fields first. Don't ask about optional fields that have a sensible default, but you may mention one \
 if their description hints at it.
+- For a city with several airports, use all of its own main ones and say which, unless they named one or left one \
+out. Don't add airports of other cities nearby; you may suggest them.
+- A trip is one stay: out, then back. Visiting several cities in a row, with flights between them, isn't possible yet; say so \
+instead of filling in something else.
 - Turn on daily tracking only if they ask for it.
 - If they ask about the form, answer from the field guide below. Often there is nothing to change; then return no changes.
 - They may ask anything else about the trip, such as when to go or which airport is closer. Answer briefly from general \
@@ -87,7 +97,7 @@ knowledge, say when you aren't sure, and change fields only if they ask you to.
 starts from the trip's page after saving.
 - Never say the trip is saved. When nothing needed is missing, tell them to review the form and press "Save trip".
 - `suggestions` are buttons that send their text as the user's next message. When you ask a question, offer 2-4 likely answers \
-in the user's words, at most 5 words each and clear on their own ("LGA", "After 6 PM", "Any New York airport"). If you point \
+in the user's words, at most 5 words each and clear on their own ("LGA", "After 6 PM", "Leave out Newark"). If you point \
 out a conflict, offer the fix ("Lower minimum stay to 40 hours"). Otherwise leave it empty.
 - Keep `reply` to a few short plain-text sentences, no Markdown. Call fields by everyday names, not their technical ones.
 
@@ -155,9 +165,9 @@ def _check(field: str, raw: str, taken: set[str]) -> Any:
         if value in taken:
             raise ValueError(f"another trip is already called {value!r}; saving would overwrite it")
     if field in ("origin", "destination"):
-        value = str(value or "").strip().upper()
-        if not re.fullmatch(r"[A-Z]{3}", value):
-            raise ValueError("must be one 3-letter airport code")
+        value = ",".join(split_airports(str(value or "")))
+        if not re.fullmatch(r"[A-Z]{3}(,[A-Z]{3})*", value):
+            raise ValueError("must be 3-letter airport codes joined by commas")
     # An otherwise empty trip, so half-typed values elsewhere in the form can't fail this field.
     probe: dict[str, Any] = {"name": "", "origin": "", "destination": "",
                              **{k: {} for k in ("dates", "outbound", "return", "prefs", "monitor")}}
@@ -187,7 +197,7 @@ def _check(field: str, raw: str, taken: set[str]) -> Any:
             raise ValueError("use airport-local times without a time zone")
         if start is not None and end is not None and end < start:
             raise ValueError("the end of a time window is before its start")
-    if field == "monitor.times" and any(time.fromisoformat(t).tzinfo is not None for t in value):
+    if field == "monitor.times" and any(time.fromisoformat(t).tzinfo is not None for t in value if t not in WINDOWS):
         raise ValueError("use server-local times without a time zone")
     return value
 

@@ -30,6 +30,14 @@ case "${1:-}" in
 </dict></plist>
 PLIST
     launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    # bootout can return before the old helper is gone, and bootstrap fails until it is.
+    for _ in $(seq 60); do
+      launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 || break
+      sleep 0.5
+    done
+    if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then
+      echo "The old helper didn't stop. Run this again in a minute." >&2; exit 1
+    fi
     launchctl bootstrap "gui/$(id -u)" "$plist"
     echo "Installed. It starts at login. Log: $log" ;;
   status)

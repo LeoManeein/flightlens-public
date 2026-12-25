@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
+from flightlens.airports import same_city
 from flightlens.carry_on import CarryOnRules
 from flightlens.config import LegPrefs, TripPrefs
 from flightlens.models import CarryOn, CashOffer, Itinerary
@@ -52,13 +53,19 @@ def evaluate_offer(offer: CashOffer, legs: list[LegPrefs], prefs: TripPrefs, rul
         hours = (back.depart - out.arrive).total_seconds() / 3600
         if hours < prefs.min_hours_at_destination:
             reasons.append(f"only {hours:.0f}h in {out.destination} (min {prefs.min_hours_at_destination:g}h)")
+    if prefs.same_home_airport and len(offer.itineraries) >= 2 and offer.itineraries[0].origin != offer.itineraries[-1].destination:
+        reasons.append(f"leaves from {offer.itineraries[0].origin} but lands back at {offer.itineraries[-1].destination}")
+    if not prefs.other_city_home and len(offer.itineraries) >= 2:
+        landed, leaves = offer.itineraries[0].destination, offer.itineraries[-1].origin
+        if not same_city(landed, leaves):
+            reasons.append(f"lands at {landed} but flies home from {leaves}, another city")
     for c in offer.carriers:
         if c in prefs.exclude_carriers:
             reasons.append(f"excluded carrier {c}")
-    carry_on = rules.for_carriers(offer.carriers)
+    carry_on = rules.for_offer(offer)
     blocked = prefs.carry_on_required and carry_on == CarryOn.EXCLUDED
     if blocked:
-        bad = [c for c in offer.carriers if rules.for_carrier(c) == CarryOn.EXCLUDED]
+        bad = [c for c, bag in rules.by_carrier(offer).items() if bag == CarryOn.EXCLUDED]
         reasons.append(f"lowest fare on {', '.join(bad)} excludes a full carry-on (basic economy) — higher fare needed")
     value = trip_value(offer, cal, prefs) if cal else None
     return Evaluation(offer=offer, reasons=reasons, carry_on=carry_on, carry_on_blocked=blocked, value=value)

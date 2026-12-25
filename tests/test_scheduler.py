@@ -1,5 +1,7 @@
 from datetime import datetime
 
+import pytest
+
 from flightlens.config import MonitorConfig, TripConfig
 from flightlens.scheduler import missed_runs
 
@@ -41,6 +43,13 @@ def test_a_run_time_listed_twice_is_scheduled_once(tmp_path):
         trip["monitor"] |= {"enabled": True, "times": ["07:00", "19:00", "07:00", "07:00:00"]}
         saved = c.put("/api/trips/x", json=trip, headers={"If-None-Match": "*"})
         assert saved.status_code == 200 and saved.json()["monitor"]["times"] == ["07:00", "19:00"]
-        assert sorted(j["id"] for j in sched.upcoming()) == ["x@07:00", "x@19:00"]
+        assert sorted(j["id"] for j in sched.upcoming(Paths(tmp_path))) == ["x@07:00", "x@19:00"]
     finally:
         sched.shutdown()
+
+
+def test_a_trip_has_one_window_or_exact_times():
+    assert MonitorConfig(times=["overnight", "overnight"]).times == ["overnight"]
+    for bad in (["overnight", "19:00"], ["overnight", "evening"], ["sometime"]):
+        with pytest.raises(ValueError):
+            MonitorConfig(times=bad)

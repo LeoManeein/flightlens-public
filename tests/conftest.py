@@ -2,6 +2,7 @@
 because searches skip past dates, so near-term dates would make the suite expire."""
 from datetime import datetime
 
+import httpx
 import pytest
 
 from flightlens.models import CashOffer, Freshness, Itinerary, Segment, Ticketing
@@ -22,6 +23,13 @@ def itin(*segments: Segment, duration_min: int | None = None) -> Itinerary:
 def offer(*itins: Itinerary, price: float, ticketing=Ticketing.SINGLE_TICKET) -> CashOffer:
     return CashOffer(itineraries=list(itins), price=price, ticketing=ticketing, provider="test",
                      observed_at=datetime(2026, 12, 4, 12), freshness=Freshness.LIVE_SEARCH)
+
+
+@pytest.fixture(autouse=True)
+def no_live_serpapi(monkeypatch):
+    """SerpApi can't be reached unless a test stands in for it."""
+    monkeypatch.setattr("flightlens.verify.serpapi.new_http", lambda: httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(503))))
 
 
 @pytest.fixture

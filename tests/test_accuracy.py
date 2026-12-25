@@ -187,7 +187,7 @@ def test_a_one_way_fare_without_a_carry_on_says_so_and_is_not_the_lowest_that_fi
         def search_one_way(self, origin, dest, day, *, max_stops):
             return SearchOutcome.success(self.name, "one_way", {"origin": origin, "dest": dest, "date": str(day)}, [
                 offer(itin(seg(f"{a}{price}", origin, dest, f"{day}T07:00", f"{day}T12:00")), price=price)
-                for a, price in [("NK", 60 + n) for n in range(11)] + [("DL", 150)]])
+                for a, price in [("F9", 60 + n) for n in range(11)] + [("DL", 150)]])
 
     monkeypatch.setattr(services, "default_provider", OneWays)
     t = c.get(f"/api/trips/{TRIP}").json()
@@ -200,7 +200,7 @@ def test_a_one_way_fare_without_a_carry_on_says_so_and_is_not_the_lowest_that_fi
 
 def test_a_one_way_fare_the_airline_confirmed_with_a_carry_on_counts_as_the_lowest_that_fits(app, monkeypatch):  # noqa: F811
     paths, c = app
-    flight = offer(itin(seg("NK60", "BOS", "DEN", "2038-01-08T07:00", "2038-01-08T12:00")), price=127)
+    flight = offer(itin(seg("F960", "BOS", "DEN", "2038-01-08T07:00", "2038-01-08T12:00")), price=127)
 
     class OneFare(FakeProvider):
         def search_one_way(self, origin, dest, day, *, max_stops):
@@ -213,10 +213,10 @@ def test_a_one_way_fare_the_airline_confirmed_with_a_carry_on_counts_as_the_lowe
     assert summary(c)["one_way"]["price"] is None  # the lowest fare has no carry-on, and nobody confirmed another
 
     def checked(price, bag):
-        q = FareQuote(seller="Spirit", airline_direct=True, price=price, fare_name="Fare", carry_on=bag)
+        q = FareQuote(seller="Frontier", airline_direct=True, price=price, fare_name="Fare", carry_on=bag)
         services.open_store(paths).save_verification(TRIP, results(c)["run"]["id"], Verification(
             offer=flight, status=VerifyStatus.VERIFIED,
-            tickets=[TicketCheck(flights=["NK60"], found=True, quotes=[q], chosen=q)]), oneway=True)
+            tickets=[TicketCheck(flights=["F960"], found=True, quotes=[q], chosen=q)]), oneway=True)
         return results(c)["outbound_only"][0]["options"][0]["fit_price"], summary(c)["one_way"]["price"]
 
     assert checked(180, CarryOn.INCLUDED) == (180, 180)

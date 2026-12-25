@@ -39,6 +39,13 @@ From live testing in December 2026. The fixtures in `tests/fixtures/` follow the
   flight lists it can't read as no answer, so Fli retries. If that fails it stays a `SOURCE_ERROR`.
 - Fix: searches run on a home computer when one is connected (`home.py`). Otherwise the server searches by itself.
 
+### Several airports in one search
+
+- Google Flights takes several airports on each side of one search, and so does Fli. SerpApi documents the same
+  (`departure_id=JFK,LGA,EWR`) and bills per search; that part hasn't been tried with a paid call yet.
+- One combined answer is shorter than separate ones. In one test the lowest price was the same, but some pricier flights were left out.
+- Fli's round trips came back to the airport they left from (11 of 11). Mixed airports come from combining one-ways.
+
 ### SerpApi backup for failed searches
 
 - A `track` run sends the searches that still fail to SerpApi: at most 10 paid calls, inside the trip's per-run limit and

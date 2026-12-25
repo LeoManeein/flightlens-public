@@ -10,7 +10,7 @@ from test_search import FakeProvider
 from flightlens import services
 from flightlens.airports import place
 from flightlens.alerts import AlertEngine
-from flightlens.summary import trip_summary
+from flightlens.summary import pick, trip_summary
 from flightlens.verify.verifier import CarryOn, FareQuote, TicketCheck, Verification, VerifyStatus
 
 TRIP = "weekend-trip"
@@ -85,12 +85,49 @@ def test_only_an_airline_check_makes_a_price_confirmed(app):
     search(c)
     confirm(paths, "2038-01-08", "2038-01-10", 310)
     pairs = {(p["depart"], p["ret"]): p for p in c.get(f"/api/trips/{TRIP}/results").json()["pairs"]}
-    pick = pairs["2038-01-08", "2038-01-10"]["pick"]
-    assert pick["confirmed"] is True and pick["price"] == 310
+    shown = pairs["2038-01-08", "2038-01-10"]["pick"]
+    assert shown["confirmed"] is True and shown["price"] == 310 and shown["cheaper"] is None
     # The order still comes from the cheaper search price, so the explanation shows that number too.
-    assert pick["rank_price"] == 290
-    assert pick["rank_cost"] == pairs["2038-01-08", "2038-01-10"]["options"][0]["effective_cost"]
+    assert shown["rank_price"] == 290
+    assert shown["rank_cost"] == pairs["2038-01-08", "2038-01-10"]["options"][0]["effective_cost"]
     assert pairs["2038-01-15", "2038-01-17"]["pick"]["confirmed"] is False
+
+
+def priced(price, cost, key="A", ticketing="single_ticket", home="LGA", check=None, was=None):
+    o = {"key": key, "ticketing": ticketing, "carriers": ["DL"],
+         "itineraries": [{"origin": home, "destination": "DEN"}, {"origin": "DEN", "destination": home}]}
+    return {**o, "price": price, "effective_cost": cost, "observed_at": "2038-01-01T07:00:00", "provider": "fli", "carry_on": "included",
+            "pto_days": 0, "stay_hours": 48, "days_there": 3, "checked_at": "2038-01-01T07:05:00", "offer": o,
+            "check": check and {"status": check, "price": 183 if check == "verified" else None, "outdated": False,
+                                "search_price": was or price}}
+
+
+def test_better_flights_that_cost_less_are_named_beside_a_confirmed_price():
+    def cheaper(option, checked, *rest):
+        shown = pick({"options": [o for o in (option, *rest) if o], "verified": checked})
+        # The main price stays the confirmed one.
+        assert shown["price"] == (checked or option)["price"] and shown["confirmed"] is bool(checked)
+        return shown["cheaper"]
+
+    sold = priced(183, 40, "A", home="EWR")
+    assert cheaper(priced(123, 10, "B"), sold) == {"price": 123, "carriers": ["DL"], "legs": [["LGA", "DEN"], ["DEN", "LGA"]]}
+    assert cheaper(priced(123, 10, "A", "separate_tickets", "EWR"), sold)["price"] == 123  # the same flights, sold another way
+    assert cheaper(priced(171, 28, "A", home="EWR", check="verified"), sold) is None  # its search price was replaced by the airline's
+    # An airline already answered for these, so "not confirmed" would be wrong. The next best flights count instead.
+    for answer in ("verified", "no_qualifying_fare", "not_found"):
+        assert cheaper(priced(123, 10, "B", check=answer), sold) is None
+        assert cheaper(priced(123, 10, "B", check=answer), sold, priced(140, 20, "C"))["price"] == 140
+    assert cheaper(priced(123, 10, "B", check="source_error"), sold)["price"] == 123  # a failed check is unknown
+    for answer in ("no_qualifying_fare", "not_found"):  # the lowest fare has dropped since, so that answer is old
+        assert cheaper(priced(123, 10, "B", check=answer, was=160), sold)["price"] == 123
+    assert cheaper(priced(123.4, 10, "B", check="not_found", was=123.49), sold)["price"] == 123.4
+    moved = priced(123, 10, "B", check="verified")
+    moved["check"]["outdated"] = True
+    assert cheaper(moved, sold)["price"] == 123  # the airline's answer is from before the fare moved
+    assert cheaper(priced(200, 10, "B"), sold) is None  # ranks better but costs more
+    assert cheaper(priced(123, 90, "B"), sold) is None  # costs less but ranks worse
+    assert cheaper(priced(182.8, 10, "B"), sold) is None  # both read $183
+    assert cheaper(None, sold) is None and cheaper(priced(123, 10), None) is None
 
 
 def test_failed_dates_are_counted_and_have_no_price(app, monkeypatch):
@@ -361,7 +398,7 @@ class Planned:
     def reload(self):
         pass
 
-    def upcoming(self):
+    def upcoming(self, paths):
         return [{"id": t, "trip": t, "next_run": "2037-12-10T07:00:00-05:00"} for t in self.trips]
 
 

@@ -1,14 +1,18 @@
 "use client";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AirportPicker, useCities } from "@/components/airport-picker";
 import { Changed, ChangesContext, ChangeStrip } from "@/components/changed";
 import { Check, Dollars, Preset, Remove, Section, SkipAirlines, Switch, TimeChips, TimeRange, ValueChips } from "@/components/form-controls";
 import { Button, Choices, Field, Pill } from "@/components/kit";
 import { TripAssistant } from "@/components/trip-assistant";
 import { DatePreview, TripDates, useTripDates } from "@/components/trip-dates";
+import { cityOf, codesOf, either } from "@/lib/airports";
 import { api, LegPrefs, problems, Trip } from "@/lib/api";
 import { clock, nights, plural } from "@/lib/format";
+import { useMe } from "@/lib/me";
 import { activeDates, Change, DateMode, FormState, inForm, show } from "@/lib/trip-fields";
+import { WINDOWS, windowOf } from "@/lib/search-times";
 import { stopsRule } from "@/lib/trips";
 
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
@@ -23,7 +27,7 @@ const blank = (): Trip => ({
   outbound: { depart_between: null, arrive_between: null, arrive_same_day: false },
   return: { depart_between: null, arrive_between: null, arrive_same_day: false },
   prefs: { max_stops: 1, max_duration_hours: null, carry_on_required: true, exclude_carriers: [],
-    min_hours_at_destination: 48, pto_day_cost: 150, extra_day_value: 100 },
+    min_hours_at_destination: 48, same_home_airport: false, other_city_home: false, pto_day_cost: 150, extra_day_value: 100 },
   monitor: { enabled: false, times: ["07:00"], verify_top: 3, max_calls_per_run: 12,
     recheck_after_days: 3, recheck_price_move: 10, alerts: true, alert_min_drop: 15 },
 });
@@ -39,6 +43,7 @@ export default function TripEditor() {
 
 function Editor({ name }: { name: string | null }) {
   const router = useRouter();
+  const friend = useMe()?.role === "friend";  // whose searches are paid as well (services.search_cost)
   const [trip, setTrip] = useState<Trip | null>(null);
   const [newName, setNewName] = useState(name ?? "");
   const [savedName, setSavedName] = useState(name);  // a rename can save before the rest of the form does
@@ -68,6 +73,8 @@ function Editor({ name }: { name: string | null }) {
   const datesDone = !!dates && (mode === "patterns" ? !!(dates.start && dates.end && dates.patterns.length) : pairs.length > 0);
   const preview = useTripDates(datesDone ? { ...dates, pairs } : null);
 
+  const cities = useCities();
+
   if (!trip || !form || !dates) return <p className="page text-muted">{errors[0] ?? "Loading…"}</p>;
   const set = (patch: Partial<Trip>) => setTrip({ ...trip, ...patch });
   const setDates = (patch: Partial<Trip["dates"]>) => set({ dates: { ...trip.dates, ...patch } });
@@ -81,8 +88,11 @@ function Editor({ name }: { name: string | null }) {
   const highlighted = lastChanges.filter((c) => inForm(form, c));
   const reversed = dates.pairs.some(([a, b]) => a && b && b < a);
   const oneWay = [...(trip.outbound_dates ?? []), ...(trip.inbound_dates ?? [])].filter(Boolean).length;
-  const missing = [!trip.origin && "where from", !trip.destination && "where to", !newName && "a trip name", reversed ? "a return date after you leave" : !datesDone && !oneWay && "dates"].filter((m) => m !== false);
+  const homes = codesOf(trip.origin), both = homes.filter((c) => codesOf(trip.destination).includes(c));
+  const towns = [...new Set(codesOf(trip.destination).map((c) => cityOf(cities, c)?.name ?? c))];
+  const missing = [!trip.origin && "where from", !trip.destination && "where to", both.length > 0 && `different airports to leave from and go to (${both.join(", ")} is in both)`, !newName && "a trip name", reversed ? "a return date after you leave" : !datesDone && !oneWay && "dates"].filter((m) => m !== false);
   const ready = !missing.length;
+  const part = windowOf(trip.monitor.times);
   const scheduled = trip.monitor.enabled || highlighted.some((c) => SCHEDULE.includes(c.field));
 
   const save = async () => {
@@ -93,7 +103,6 @@ function Editor({ name }: { name: string | null }) {
       name: target,
       outbound_dates: (trip.outbound_dates ?? []).filter(Boolean),
       inbound_dates: (trip.inbound_dates ?? []).filter(Boolean),
-      origin: trip.origin.toUpperCase(), destination: trip.destination.toUpperCase(),
       dates,
       monitor: { ...trip.monitor, times: trip.monitor.times.filter(Boolean) },
     };
@@ -132,11 +141,23 @@ function Editor({ name }: { name: string | null }) {
       {!chatOpen && <ChangeStrip changes={highlighted} onClear={() => setLastChanges([])} />}
 
       <div className="route">
-        <Changed field="origin"><Field label="From"><Airport value={trip.origin} onChange={(origin) => set({ origin })} /></Field></Changed>
+        <Changed field="origin"><AirportPicker label="From" value={trip.origin} onChange={(origin) => set({ origin })} /></Changed>
         <button type="button" aria-label="Swap airports" title="Swap airports" className="swap" onClick={() => set({ origin: trip.destination, destination: trip.origin })}>
           <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4" /></svg>
         </button>
-        <Changed field="destination"><Field label="To"><Airport value={trip.destination} onChange={(destination) => set({ destination })} /></Field></Changed>
+        <Changed field="destination"><AirportPicker label="To" value={trip.destination} onChange={(destination) => set({ destination })} /></Changed>
+        {(homes.length > 1 || trip.prefs.same_home_airport) && (
+          <Changed field="prefs.same_home_airport" className="route-rule">
+            <Check checked={trip.prefs.same_home_airport} onChange={(same_home_airport) => setPrefs({ same_home_airport })}
+              hint={homes.length > 1 ? `Off: you might leave from ${homes[0]} and land back at ${homes[homes.length - 1]} if that’s better.` : undefined}>Fly home to the airport I left from</Check>
+          </Changed>
+        )}
+        {((cities.length > 0 && towns.length > 1) || trip.prefs.other_city_home) && (
+          <Changed field="prefs.other_city_home" className="route-rule">
+            <Check checked={trip.prefs.other_city_home} onChange={(other_city_home) => setPrefs({ other_city_home })}
+              hint={towns.length > 1 ? `You might land in ${towns[0]} and fly home from ${towns[towns.length - 1]}. Getting between them isn’t in the price.` : undefined}>I can fly home from a different city</Check>
+          </Changed>
+        )}
       </div>
       <div className="pair-grid mb-6">
         <Changed field="target_price"><Field label="Target price, round trip">
@@ -211,21 +232,28 @@ function Editor({ name }: { name: string | null }) {
           <div className="flex items-center justify-between gap-4">
             <div>
               <h2 className="!mb-0">Search this trip every day</h2>
-              <p className="text-sm text-muted">{trip.monitor.enabled ? "Searching is free. Confirming prices uses your paid checks." : "Off. Search it yourself whenever you like."}</p>
+              <p className="text-sm text-muted">{trip.monitor.enabled ? friend ? `Each search uses up to ${trip.monitor.max_calls_per_run} of your SerpApi searches, fewer if the month is running short.` : "Searching is free. Confirming prices uses your paid checks." : "Off. Search it yourself whenever you like."}</p>
             </div>
             <Switch label="Search this trip every day" checked={trip.monitor.enabled} onChange={(enabled) => setMonitor({ enabled })} />
           </div>
         </Changed>
         {scheduled && (
-          <Changed field="monitor.times" className="mt-3.5"><span className="label">Search at</span>
-            <ValueChips type="time" label="Search at" values={trip.monitor.times} onChange={(times) => setMonitor({ times })} />
+          <Changed field="monitor.times" className="mt-3.5">
+            <Choices label="When to search">
+              {WINDOWS.map((w) => <Pill key={w.id} on={part === w} onClick={() => setMonitor({ times: [w.id] })}>{w.label}</Pill>)}
+              <Pill on={!part} onClick={() => part && setMonitor({ times: ["07:00"] })}>Exact times</Pill>
+            </Choices>
+            {part ? <p className="hint">Runs once a day {part.hours}, at the same time each day.</p> : <div className="mt-3">
+              <ValueChips type="time" label="Search at" values={trip.monitor.times} onChange={(times) => setMonitor({ times })} />
+              {friend && <p className="hint">Starts within half an hour after, so everyone’s searches don’t run at once.</p>}
+            </div>}
             {!trip.monitor.times.some(Boolean) && <p className="mt-1.5 text-sm font-medium">Add a time, or it won’t run.</p>}
           </Changed>
         )}
       </section>
 
       <div className="rows">
-        <Confirming monitor={trip.monitor} scheduled={scheduled} onChange={setMonitor} />
+        <Confirming friend={friend} monitor={trip.monitor} scheduled={scheduled} onChange={setMonitor} />
         <Section title="Airlines, travel time and arrival" value={limits(trip)}
           fields={["prefs.exclude_carriers", "prefs.max_duration_hours", "outbound.arrive_between", "outbound.arrive_same_day", "return.arrive_between", "return.arrive_same_day"]}>
           <div className="pair-grid">
@@ -233,8 +261,8 @@ function Editor({ name }: { name: string | null }) {
             <Changed field="prefs.max_duration_hours"><Field label="Longest travel time each way, in hours">
               <input type="number" min={0} step="0.5" placeholder="No limit" className="input" value={trip.prefs.max_duration_hours ?? ""} onChange={(e) => setPrefs({ max_duration_hours: num(e.target.value) })} />
             </Field></Changed>
-            <Arrival id="outbound" title={`Land in ${trip.destination || "the destination"} between`} leg={trip.outbound} onChange={(outbound) => set({ outbound })} />
-            <Arrival id="return" title={`Land back in ${trip.origin || "your home airport"} between`} leg={trip.return} onChange={(leg) => set({ return: leg })} />
+            <Arrival id="outbound" title={`Land in ${either(trip.destination) || "the destination"} between`} leg={trip.outbound} onChange={(outbound) => set({ outbound })} />
+            <Arrival id="return" title={`Land back in ${either(trip.origin) || "your home airport"} between`} leg={trip.return} onChange={(leg) => set({ return: leg })} />
           </div>
         </Section>
         <Section title="How trips are ranked" value={`Day off $${trip.prefs.pto_day_cost}, extra day there $${trip.prefs.extra_day_value}`} fields={["prefs.pto_day_cost", "prefs.extra_day_value"]}>
@@ -257,9 +285,9 @@ function Editor({ name }: { name: string | null }) {
         <Section title="One-way flights" value={oneWay ? plural(oneWay, "date") : "None"} fields={["outbound_dates", "inbound_dates"]}>
           <p className="mb-3 text-sm text-muted">Also search these days one way, for when you have another way there or back.</p>
           <div className="pair-grid">
-            <Changed field="outbound_dates"><span className="label">Going to {trip.destination || "?"}</span>
+            <Changed field="outbound_dates"><span className="label">Going to {either(trip.destination) || "?"}</span>
               <ValueChips type="date" label="One-way dates going" values={trip.outbound_dates ?? []} onChange={(outbound_dates) => set({ outbound_dates })} /></Changed>
-            <Changed field="inbound_dates"><span className="label">Coming back to {trip.origin || "?"}</span>
+            <Changed field="inbound_dates"><span className="label">Coming back to {either(trip.origin) || "?"}</span>
               <ValueChips type="date" label="One-way dates coming back" values={trip.inbound_dates ?? []} onChange={(inbound_dates) => set({ inbound_dates })} /></Changed>
           </div>
         </Section>
@@ -282,12 +310,12 @@ function Editor({ name }: { name: string | null }) {
           </ul>
         )}
         <div className="min-w-0 flex-1 sm:basis-60">
-          <p className="font-medium">{(trip.origin || "?").toUpperCase()} to {(trip.destination || "?").toUpperCase()}{trip.target_price ? `, target $${trip.target_price}` : ""}</p>
+          <p className="font-medium">{either(trip.origin) || "?"} to {either(trip.destination) || "?"}{trip.target_price ? `, target $${trip.target_price}` : ""}</p>
           <p className="text-sm text-muted">{missing.length ? `Still needed: ${missing.join(", ")}` : summary(trip, preview, oneWay)}</p>
         </div>
         <div className="flex gap-2">
           <Button className="max-sm:hidden" onClick={() => router.back()}>Cancel</Button>
-          <Button kind="go" disabled={saving || reversed || !newName || !trip.origin || !trip.destination} onClick={save}>{saving ? "Saving…" : "Save trip"}</Button>
+          <Button kind="go" disabled={saving || reversed || both.length > 0 || !newName || !trip.origin || !trip.destination} onClick={save}>{saving ? "Saving…" : "Save trip"}</Button>
         </div>
       </div>
     </div>
@@ -315,10 +343,6 @@ function limits({ prefs, outbound, return: back }: Trip): string {
     prefs.max_duration_hours ? `up to ${prefs.max_duration_hours} h` : null,
     [outbound, back].some((l) => l.arrive_between || l.arrive_same_day) ? "arrival limits" : null,
   ].filter(Boolean).join(", ").replace(/^./, (c) => c.toUpperCase()) || "No limits";
-}
-
-function Airport({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  return <input maxLength={3} autoCapitalize="characters" autoComplete="off" spellCheck={false} placeholder="ABC" value={value} onChange={(e) => onChange(e.target.value.toUpperCase())} className="airport" />;
 }
 
 /** Which weekdays to leave and return on: common ones as buttons, any other pair behind "Other days". */
@@ -405,7 +429,7 @@ function Arrival({ id, title, leg, onChange }: { id: "outbound" | "return"; titl
 /** Settings that only automatic searches use. The others also apply when a search is started by hand. */
 const SCHEDULE = ["monitor.times", "monitor.recheck_after_days", "monitor.recheck_price_move"];
 
-function Confirming({ monitor: m, scheduled, onChange }: { monitor: Trip["monitor"]; scheduled: boolean; onChange: (patch: Partial<Trip["monitor"]>) => void }) {
+function Confirming({ monitor: m, scheduled, friend, onChange }: { monitor: Trip["monitor"]; scheduled: boolean; friend: boolean; onChange: (patch: Partial<Trip["monitor"]>) => void }) {
   const count = (key: "verify_top" | "max_calls_per_run" | "recheck_after_days", label: string, hint: string, max?: number) => (
     <Changed field={`monitor.${key}`}><Field label={label} hint={hint}>
       <input type="number" min={0} max={max} step={key === "recheck_after_days" ? 0.5 : 1} className="input" value={m[key]} onChange={(e) => onChange({ [key]: Number(e.target.value) })} />
@@ -415,12 +439,12 @@ function Confirming({ monitor: m, scheduled, onChange }: { monitor: Trip["monito
     <Changed field={`monitor.${key}`}><Field label={label} hint={hint}><Dollars value={m[key]} onChange={(v) => onChange({ [key]: v ?? 0 })} /></Field></Changed>
   );
   return (
-    <Section title="Confirming prices and alerts" fields={["monitor.verify_top", "monitor.max_calls_per_run", "monitor.recheck_after_days", "monitor.recheck_price_move", "monitor.alerts", "monitor.alert_min_drop"]}
-      value={`${m.verify_top ? `Best ${m.verify_top}, up to ${plural(m.max_calls_per_run, "paid check")}` : "Free searches only"}, alerts ${m.alerts ? "on" : "off"}`}>
+    <Section title={friend ? "Paid searches and alerts" : "Confirming prices and alerts"} fields={["monitor.verify_top", "monitor.max_calls_per_run", "monitor.recheck_after_days", "monitor.recheck_price_move", "monitor.alerts", "monitor.alert_min_drop"]}
+      value={`${friend ? `Up to ${m.max_calls_per_run} a run` : m.verify_top ? `Best ${m.verify_top}, up to ${plural(m.max_calls_per_run, "paid check")}` : "Free searches only"}, alerts ${m.alerts ? "on" : "off"}`}>
       <p className="mb-3.5 text-sm text-muted">Also used when you choose “Search and confirm” yourself.</p>
       <div className="pair-grid">
-        {count("verify_top", "Confirm prices for the best", "0 means free searches only.", 10)}
-        {count("max_calls_per_run", "Most paid checks per search", "Each option takes 2 to 4. Automatic searches may get fewer, so the month’s checks last.")}
+        {count("verify_top", "Confirm prices for the best", friend ? "0 means searching only." : "0 means free searches only.", 10)}
+        {count("max_calls_per_run", friend ? "Most paid searches per run" : "Most paid checks per search", friend ? "Each day you could leave or return takes 1, a round trip 2, and confirming a price 2 to 4. Automatic searches may get fewer, so the month’s searches last." : "Each option takes 2 to 4. Automatic searches may get fewer, so the month’s checks last.")}
         {scheduled && count("recheck_after_days", "Confirm again after, in days", "Automatic searches reuse the last check until then.")}
         {scheduled && dollars("recheck_price_move", "Or when the price moves by", "New options and failed checks are always checked.")}
         {dollars("alert_min_drop", "Alert again after a further drop of", "For the same option.")}

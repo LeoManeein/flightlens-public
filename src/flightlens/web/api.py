@@ -10,19 +10,20 @@ import os
 import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import jwt
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
-from flightlens import assistant, home, services
-from flightlens.airports import place
+from flightlens import accounts, assistant, home, keys, offsite, services
+from flightlens.airports import airport_name, cities, place, unsearchable
 from flightlens.budget import BudgetSettings
 from flightlens.config import DateSpec, TripConfig
 from flightlens.dates import expand_date_pairs
@@ -42,6 +43,14 @@ class JobRequest(BaseModel):
     kind: Literal["search", "verify", "track"] = "track"
     verify_top: int | None = None
     max_calls: int | None = None
+
+
+class InviteIn(BaseModel):
+    email: str
+
+
+class KeyIn(BaseModel):
+    key: str
 
 
 class RenameIn(BaseModel):
@@ -71,7 +80,8 @@ def offer_json(o: CashOffer) -> dict:
             "links": booking_links(o)}
 
 
-STAMPS = {"at", "checked_at", "created_at", "finished_at", "last_search", "last_seen", "observed_at", "sent_at", "started_at"}
+STAMPS = {"at", "checked_at", "created_at", "finished_at", "invited_at", "last_run", "last_search", "last_seen", "observed_at",
+          "sent_at", "started_at", "signed_in_at"}
 
 
 def with_zone(value, key: str = ""):
@@ -92,7 +102,7 @@ class ZonedJSON(JSONResponse):
 
 
 def checks_for(s, t: TripConfig) -> list[dict]:
-    return services.check_rows(s, t.name, (t.origin, t.destination))
+    return services.check_rows(s, t.name, t)
 
 
 def beat_json(s, t: TripConfig) -> dict | None:
@@ -115,20 +125,47 @@ def _same_origin(request: Request) -> bool:
     return urlsplit(origin).netloc == request.url.netloc
 
 
-def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., None] | None = None,
-               dev_cors: bool = False, require_access: bool = False, verifier=None) -> FastAPI:
+def mine(request: Request) -> services.Paths:
+    """The signed-in person's data. On the server the sign-in check has set it, or this fails; it never falls back to
+    the owner's."""
+    app = request.app.state
+    return request.state.paths if app.require_access else app.owner
+
+
+def owner_only(request: Request) -> None:
+    if mine(request).person:
+        raise HTTPException(403, "Only the owner can do this.")
+
+
+def require_key(paths: services.Paths) -> None:
+    if services.needs_key(paths):
+        raise HTTPException(409, "Add your SerpApi key first. It’s free and takes a few minutes.")
+
+
+Mine = Annotated[services.Paths, Depends(mine)]
+OWNER_ONLY = [Depends(owner_only)]
+
+
+def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., None] | None = None,
+               dev_cors: bool = False, require_access: bool = False, verifier=None, owner_email: str | None = None) -> FastAPI:
     """require_access (server): every route but /health needs a valid Cloudflare Access JWT, and
-    writes must be same-origin. Fails closed: required but unconfigured → 503, never an open 200."""
+    writes must be same-origin. The verified email decides whose data a request opens: the owner's or an invited
+    friend's (accounts.py); any other email is refused. Fails closed: required but unconfigured → 503, never an open 200.
+
+    Routes get their data only through `paths: Mine`. There is deliberately no plain `paths` here to fall back on."""
+    owner_email = accounts.normal(owner_email or "")
+
     app = FastAPI(title="FlightLens", docs_url="/api/docs", openapi_url="/api/openapi.json",
                   default_response_class=ZonedJSON)
+    app.state.owner, app.state.require_access = owner, require_access
 
     if require_access:
         @app.middleware("http")
         async def access_gate(request: Request, call_next):
             if request.url.path == "/health":
                 return await call_next(request)
-            if verifier is None:
-                return Response("Cloudflare Access is not configured; refusing to serve.", status_code=503)
+            if verifier is None or not owner_email:
+                return Response("Sign-in is not configured; refusing to serve.", status_code=503)
             token = request.headers.get("Cf-Access-Jwt-Assertion") or request.cookies.get("CF_Authorization")
             if not token:
                 return Response("Sign in through Cloudflare Access.", status_code=403)
@@ -136,7 +173,14 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
                 request.state.identity = verifier.verify(token)
             except (jwt.PyJWTError, jwt.PyJWKClientError):
                 return Response("Access token rejected.", status_code=403)
-            if not request.state.identity.get("email") and not HOME_ROUTES.fullmatch(request.url.path):
+            if email := accounts.normal(request.state.identity.get("email") or ""):
+                person = owner if email == owner_email else accounts.sign_in(owner, email)
+                if person is None:
+                    return Response("This email isn't invited to FlightLens.", status_code=403)
+                request.state.paths = person
+            elif HOME_ROUTES.fullmatch(request.url.path):
+                request.state.paths = owner  # the owner's own helper
+            else:
                 return Response("This token only runs home searches.", status_code=403)
             if request.method not in ("GET", "HEAD") and not _same_origin(request):
                 return Response("Cross-site request refused.", status_code=403)
@@ -147,10 +191,7 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
                            allow_methods=["*"], allow_headers=["*"])
 
-    def store():
-        return services.open_store(paths)
-
-    def trip_or_404(s, name: str) -> TripConfig:
+    def trip_or_404(paths: services.Paths, s, name: str) -> TripConfig:
         t = services.all_trips(s, paths).get(name)
         if t is None:
             raise HTTPException(404, f"unknown trip {name!r}")
@@ -164,39 +205,110 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
     def health():
         return {"ok": True}
 
+    # ---- people --------------------------------------------------------------------------------
+    @app.get("/api/me")
+    def me(paths: Mine, request: Request):
+        email = request.state.identity["email"] if require_access else None
+        return {"email": email, "role": "friend" if paths.person else "owner", "needs_key": services.needs_key(paths),
+                "has_trips": bool(services.all_trips(services.open_store(paths), paths))}
+
+    @app.put("/api/settings/serpapi-key")
+    def put_key(paths: Mine, body: KeyIn):
+        """Tests a friend's key before saving it. Only facts about the plan come back, never the key."""
+        from flightlens.verify.serpapi import KeyRejected, SerpApiError
+        if not paths.person:
+            raise HTTPException(403, "The owner's key is set on the server.")
+        key = body.key.strip()
+        if not keys.LOOKS_LIKE_A_KEY.fullmatch(key):
+            raise HTTPException(422, "That doesn’t look like a SerpApi key. "
+                                     "Copy the long code of letters and numbers, not the page’s address.")
+        if not keys.can_save():
+            raise HTTPException(503, "Keys can’t be saved yet: FlightLens’s owner has to finish setting up the server.")
+        try:
+            return services.save_serpapi_key(paths, key)
+        except PermissionError:
+            raise HTTPException(403, "This email isn't invited to FlightLens.") from None
+        except KeyRejected:
+            raise HTTPException(422, "SerpApi didn’t accept that key. "
+                                     "Copy it again and check that your SerpApi account is active.") from None
+        except SerpApiError as e:
+            raise HTTPException(502, f"SerpApi couldn’t be reached to test the key ({e}). Nothing was changed. Try again soon.") from None
+
+    @app.delete("/api/settings/serpapi-key")
+    def delete_key(paths: Mine):
+        if not paths.person:
+            raise HTTPException(403, "The owner's key is set on the server.")
+        keys.forget(services.open_store(paths))
+        return {"deleted": True}
+
+    def people_json() -> list[dict]:
+        return [p | services.person_status(replace(owner, person=p["id"])) for p in accounts.people(owner)]
+
+    @app.get("/api/people", dependencies=OWNER_ONLY)
+    def list_people():
+        return people_json()
+
+    @app.get("/api/backup", dependencies=OWNER_ONLY)
+    def backup_status():
+        return offsite.status(owner)
+
+    @app.post("/api/people", dependencies=OWNER_ONLY)
+    def invite_person(body: InviteIn):
+        if accounts.normal(body.email) == owner_email:
+            raise HTTPException(422, "That's your own email.")
+        try:
+            accounts.invite(owner, body.email)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        reload_schedule()  # someone invited again may have trips
+        return people_json()
+
+    @app.delete("/api/people/{person_id}", dependencies=OWNER_ONLY)
+    def remove_person(person_id: str):
+        if not services.remove_friend(replace(owner, person=person_id)):
+            raise HTTPException(404, "unknown person")
+        reload_schedule()
+        return people_json()
+
     # ---- trips ---------------------------------------------------------------------------------
     @app.get("/api/trips")
-    def list_trips():
-        s = store()
+    def list_trips(paths: Mine):
+        s = services.open_store(paths)
         out, cal = [], services.work_calendar(s)
         latest_jobs = {}
         for j in s.job_runs(limit=200):
             latest_jobs.setdefault(j["trip"], j)
         for t in services.all_trips(s, paths).values():
             # Same rule as the trip page: only checks on flights the latest search lists, not below today's lowest fare.
-            res, among = results(t.name), s.runs_for(t)
+            res, among = trip_results(paths, t.name), s.runs_for(t)
             run = res["run"]
             best = s.db.execute("SELECT MIN(price) FROM offers WHERE run_id = ? AND passes = 1", (run["id"],)).fetchone()[0] \
                 if run else None
             ver = min((p["verified"]["price"] for p in res["pairs"] if p["verified"]), default=None)
             out.append({"trip": t.to_json(), "last_search": run["started_at"] if run else None, "best_price": best,
                         "price_to_beat": beat_json(s, t),
-                        "best_verified_price": ver, "last_job": latest_jobs.get(t.name),
+                        "best_verified_price": ver, "last_job": latest_jobs.get(t.name), "search_cost": services.search_cost(s, paths, t),
                         **trip_summary(s.db, t, res, among, cal)})
         return out
 
     @app.get("/api/trips/{name}")
-    def get_trip(name: str):
-        return trip_or_404(store(), name).to_json()
+    def get_trip(paths: Mine, name: str):
+        return trip_or_404(paths, services.open_store(paths), name).to_json()
 
     @app.put("/api/trips/{name}")
-    def put_trip(name: str, body: dict, request: Request):
+    def put_trip(paths: Mine, name: str, body: dict, request: Request):
         body = {**body, "name": name}
         try:
             trip = TripConfig.model_validate(body)
         except ValidationError as e:
             raise HTTPException(422, json.loads(e.json(include_url=False))) from None
-        s = store()
+        if problem := unsearchable(trip.origins) or unsearchable(trip.destinations):
+            raise HTTPException(422, problem)
+        if both := set(trip.origins) & set(trip.destinations):
+            raise HTTPException(422, f"{', '.join(sorted(both))} can't be both where you leave from and where you go")
+        s = services.open_store(paths)
+        if name not in services.all_trips(s, paths):
+            require_key(paths)
         create_only = request.headers.get("if-none-match") == "*"
         if create_only:
             services.all_trips(s, paths)  # make seed trips visible before checking for a conflict
@@ -206,23 +318,29 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         return trip.to_json()
 
     @app.post("/api/trips/{name}/rename")
-    def rename_trip(name: str, body: RenameIn):
+    def rename_trip(paths: Mine, name: str, body: RenameIn):
         new = body.name.strip().lower().replace(" ", "-")
         if not new:
             raise HTTPException(422, "name is required")
-        s = store()
-        trip_or_404(s, name)
+        s = services.open_store(paths)
+        trip_or_404(paths, s, name)
         try:
             s.rename_trip(name, new)
         except ValueError as e:
             raise HTTPException(409, str(e)) from None
         reload_schedule()
-        return trip_or_404(s, new).to_json()
+        return trip_or_404(paths, s, new).to_json()
+
+    @app.get("/api/airports")
+    def airports(response: Response):
+        """Every city with its airports, for the trip form's search."""
+        response.headers["Cache-Control"] = "private, max-age=86400"
+        return cities()
 
     @app.post("/api/trip-dates")
-    def trip_dates(dates: DateSpec):
+    def trip_dates(paths: Mine, dates: DateSpec):
         """The round trips these dates would search, for the form's live list. Same code as the search."""
-        cal = services.work_calendar(store())
+        cal = services.work_calendar(services.open_store(paths))
         try:
             plain = set(expand_date_pairs(dates.model_copy(update={"extend_through_holidays": False}), cal=cal))
             pairs = expand_date_pairs(dates, cal=cal)
@@ -233,57 +351,60 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
                           for dep, ret in pairs]}
 
     @app.post("/api/trip-assistant")
-    def trip_assistant(body: assistant.ChatRequest):
+    def trip_assistant(paths: Mine, body: assistant.ChatRequest):
         """Chat beside the trip form: returns proposed field changes. Nothing is saved here."""
         client = assistant.make_client(services.openai_key(paths))
         if client is None:
-            raise HTTPException(503, "The assistant isn't set up: add OPENAI_API_KEY. The form still works without it.")
+            raise HTTPException(503, ("The assistant isn't available for invited friends yet." if paths.person else
+                                      "The assistant isn't set up: add OPENAI_API_KEY.") + " The form still works without it.")
         try:
             with client:
-                s = store()
+                s = services.open_store(paths)
                 return assistant.respond(client, body, set(services.all_trips(s, paths)), services.work_calendar(s))
         except assistant.AssistantError as e:
             raise HTTPException(502, f"{e} The form still works without it.") from None
 
     @app.get("/api/settings/defaults")
-    def get_defaults():
+    def get_defaults(paths: Mine):
         from flightlens.settings import Defaults
-        d = Defaults.load(store())
+        d = Defaults.load(services.open_store(paths), friend=bool(paths.person))
         return {"defaults": d.model_dump(mode="json"), "new_trip": d.new_trip()}
 
     @app.put("/api/settings/defaults")
-    def put_defaults(body: dict):
+    def put_defaults(paths: Mine, body: dict):
         from flightlens.settings import Defaults
         try:
             d = Defaults.model_validate(body)
         except ValidationError as e:
             raise HTTPException(422, json.loads(e.json(include_url=False))) from None
-        d.save(store())
+        d.save(services.open_store(paths))
         return d.model_dump(mode="json")
 
     @app.get("/api/export")
-    def export_all():
+    def export_all(paths: Mine):
         from flightlens.settings import export_bundle
-        s = store()
+        s = services.open_store(paths)
         services.all_trips(s, paths)  # make sure a fresh install's seed is included
         return export_bundle(s)
 
     @app.post("/api/import")
-    def import_all(bundle: dict):
+    def import_all(paths: Mine, bundle: dict):
         from flightlens.settings import import_bundle
+        if bundle.get("trips"):
+            require_key(paths)
         try:
-            summary = import_bundle(store(), bundle)
+            summary = import_bundle(services.open_store(paths), bundle)
         except ValidationError as e:
             raise HTTPException(422, json.loads(e.json(include_url=False))) from None
         reload_schedule()
         return summary
 
     @app.get("/api/alerts")
-    def alerts(limit: int = 30):
-        return {"alerts": store().recent_alerts(limit), "webhook_configured": bool(services.discord_url(paths))}
+    def alerts(paths: Mine, limit: int = 30):
+        return {"alerts": services.open_store(paths).recent_alerts(limit), "webhook_configured": bool(services.discord_url(paths))}
 
     @app.post("/api/alerts/test")
-    def test_alert():
+    def test_alert(paths: Mine):
         from flightlens.alerts import Alert
         if not services.discord_url(paths):
             raise HTTPException(400, "DISCORD_WEBHOOK_URL is not set")
@@ -295,8 +416,8 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         return {"sent": True}
 
     @app.get("/api/settings/calendar")
-    def get_calendar(days: int = 120):
-        cal = services.work_calendar(store())
+    def get_calendar(paths: Mine, days: int = 120):
+        cal = services.work_calendar(services.open_store(paths))
         today = date.today()
         upcoming = [{"date": (today + timedelta(days=i)).isoformat(), "name": cal.holiday_name(today + timedelta(days=i))}
                     for i in range(days) if cal.holiday_name(today + timedelta(days=i))]
@@ -304,28 +425,45 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
                 "worked": [{"date": d.isoformat(), "name": cal.public_holiday(d)} for d in sorted(cal.worked_holidays)]}
 
     @app.put("/api/settings/calendar")
-    def put_calendar(cal: WorkCalendar):
+    def put_calendar(paths: Mine, cal: WorkCalendar):
         try:
             cal.holiday_name(datetime.now().date())  # validates country / subdivision codes
         except NotImplementedError as e:
             raise HTTPException(422, str(e)) from None
-        store().put_setting("calendar", cal.model_dump(mode="json"))
+        services.open_store(paths).put_setting("calendar", cal.model_dump(mode="json"))
         return cal.model_dump(mode="json")
 
     @app.delete("/api/trips/{name}")
-    def delete_trip(name: str):
-        s = store()
-        trip_or_404(s, name)
+    def delete_trip(paths: Mine, name: str):
+        s = services.open_store(paths)
+        trip_or_404(paths, s, name)
         s.delete_trip(name)
         reload_schedule()
         return {"deleted": name}
 
     # ---- results -------------------------------------------------------------------------------
     @app.get("/api/trips/{name}/results")
-    def results(name: str, rejected: int = 5, full: str | None = None):
-        """`full` ("2027-01-15|2027-01-18") lists every flight for those dates instead of the best few."""
-        s = store()
-        t = trip_or_404(s, name)
+    def results(paths: Mine, name: str, rejected: int = 5, full: str | None = None, leave: str | None = None):
+        """`full` ("2027-01-15|2027-01-18") lists every flight for those dates instead of the best few. `leave`: only
+        flights from this one of the trip's departure airports."""
+        trip = trip_or_404(paths, services.open_store(paths), name)
+        origins = trip.origins
+        out = trip_results(paths, name, rejected, full, leave if leave in origins else None)
+        # The price of the best match when each airport is chosen, so the button and the page always agree.
+        several = origins if len(origins) > 1 else []
+        out["leave_from"] = [{"code": c, **best_price(trip_results(paths, name, leave=c)["pairs"])} for c in several]
+        out["airport_names"] = {c: airport_name(c, side) for side in (origins, trip.destinations) for c in side}
+        return out
+
+    def best_price(pairs: list[dict]) -> dict:
+        today = date.today().isoformat()  # a saved search can be older than some of its dates
+        picks = [p["pick"] for p in pairs if p["pick"] and p["depart"] >= today]
+        best = min(picks, key=lambda k: (k["rank_cost"], k["price"]), default=None)
+        return {"price": best and best["price"], "confirmed": bool(best and best["confirmed"])}
+
+    def trip_results(paths: services.Paths, name: str, rejected: int = 5, full: str | None = None, leave: str | None = None) -> dict:
+        s = services.open_store(paths)
+        t = trip_or_404(paths, s, name)
         run = s.db.execute("SELECT * FROM runs WHERE id = ?", (max(s.runs_for(t), default=0),)).fetchone()
         if not run:
             return {"run": None, "pairs": [], "outbound_only": [], "inbound_only": [], "verifications": [],
@@ -345,6 +483,8 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
             for r in s.db.execute("SELECT offer FROM offers WHERE run_id = ? AND depart = ? AND ret = ? ORDER BY price",
                                   (run["id"], pr["depart"], pr["ret"])):
                 o = CashOffer.model_validate_json(r["offer"])
+                if leave and o.itineraries[0].origin != leave:
+                    continue
                 if f"{o.key}|{o.ticketing}" not in in_search:
                     evals.append(e := evaluate_offer(o, legs, t.prefs, rules, cal))
                     in_search[f"{o.key}|{o.ticketing}"] = e
@@ -358,6 +498,8 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
                 status = "no_match"
             elif status == "no_match" and passing:
                 status = "ok"
+            if leave and not evals and status == "no_match":
+                status = "no_results"  # none from this airport, though others had some
             dep, ret = datetime.fromisoformat(pr["depart"]).date(), datetime.fromisoformat(pr["ret"]).date()
             every = full == f"{pr['depart']}|{pr['ret']}"
             top, few = (None, None) if every else (8, rejected)
@@ -367,6 +509,9 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
                 "options": [evaluation_json(e) for e in passing[:top]],
                 "needs_fare": [evaluation_json(e) for e in needs_fare[:few]],
                 "rejected": [evaluation_json(e) for e in failing[:few]],
+                # The lowest that comes home to the airport it left from, to compare with one that doesn't.
+                "same_home_price": min((e.offer.price for e in passing
+                                        if e.offer.itineraries[0].origin == e.offer.itineraries[-1].destination), default=None),
                 "n_passing": len(passing), "n_needs_fare": len(needs_fare), "n_rejected": len(failing)})
         pairs.sort(key=lambda p: (p["options"][0]["effective_cost"] if p["options"] else float("inf")))
         latest: dict[str, dict] = {}  # newest check per option in the window; older attempts stay in the database
@@ -378,7 +523,7 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         for r in latest.values():
             d = json.loads(r["detail"])
             vo = CashOffer.model_validate(d["offer"])
-            if (vo.itineraries[0].origin, vo.itineraries[0].destination) != (t.origin, t.destination):
+            if not services.on_route(vo, t) or (leave and vo.itineraries[0].origin != leave):
                 continue
             if len(vo.itineraries) == 2 and (vo.itineraries[0].depart.date(), vo.itineraries[1].depart.date()) not in asked:
                 continue
@@ -416,7 +561,7 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
             for o in p["options"] + p["needs_fare"] + p["rejected"]:
                 v = by_option.get(f"{o['key']}|{o['ticketing']}")
                 o["check"] = {"status": v["status"], "price": v["verified_price"], "fares": v["fares"],
-                              "checked_at": v["checked_at"], "outdated": v["outdated"]} if v else None
+                              "checked_at": v["checked_at"], "outdated": v["outdated"], "search_price": v["search_price"]} if v else None
             ok = [v for v in vers if v["verified_price"] is not None and not v["rule_reasons"]
                   and v["offer"]["itineraries"][0]["depart"][:10] == p["depart"]
                   and v["offer"]["itineraries"][-1]["depart"][:10] == p["ret"]]
@@ -471,6 +616,8 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
                 offers = []
                 for raw in json.loads(row["offers"]):
                     offer = CashOffer.model_validate(raw)
+                    if leave and table == "outbound_results" and offer.itineraries[0].origin != leave:
+                        continue
                     ev = evaluate_offer(offer, [leg], t.prefs, rules)
                     if any("carry-on" not in reason for reason in ev.reasons):
                         continue
@@ -500,47 +647,56 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
                 "from": place(t.origin), "to": place(t.destination)}
 
     @app.get("/api/trips/{name}/history")
-    def history(name: str):
-        s = store()
-        trip = trip_or_404(s, name)
+    def history(paths: Mine, name: str):
+        s = services.open_store(paths)
+        trip = trip_or_404(paths, s, name)
         runs = [{"id": r["id"], "started_at": r["at"], "best_price": r["price"], "best_verified": r["confirmed"],
                  "failed": bool(r["failed"]), "dates_failed": r["missed"] or 0}
                 for r in run_prices(s.db, name, trip.monitor.recheck_after_days, s.runs_for(trip))]
         return {"runs": runs, "pairs": s.best_price_history(name), "quotes": s.quotes(name)}
 
     @app.post("/api/trips/{name}/quotes")
-    def add_quote(name: str, q: QuoteIn):
-        s = store()
-        trip_or_404(s, name)
+    def add_quote(paths: Mine, name: str, q: QuoteIn):
+        s = services.open_store(paths)
+        trip_or_404(paths, s, name)
         s.add_quote(name, datetime.fromisoformat(q.depart).date(), datetime.fromisoformat(q.ret).date(), q.price, q.seller, q.note,
                     q.flights)
         return {"ok": True}
 
     @app.delete("/api/trips/{name}/quotes/{quote_id}")
-    def delete_quote(name: str, quote_id: int):
-        s = store()
-        trip_or_404(s, name)
+    def delete_quote(paths: Mine, name: str, quote_id: int):
+        s = services.open_store(paths)
+        trip_or_404(paths, s, name)
         s.delete_quote(quote_id)
         return {"deleted": quote_id}
 
     # ---- jobs ----------------------------------------------------------------------------------
     @app.post("/api/trips/{name}/jobs")
-    def start_job(name: str, req: JobRequest):
-        s = store()
-        trip_or_404(s, name)
+    def start_job(paths: Mine, name: str, req: JobRequest):
+        s = services.open_store(paths)
+        trip_or_404(paths, s, name)
+        require_key(paths)
         job_id = s.start_job(req.kind, name, "manual")
         submit(services.run_job, paths, req.kind, name, "manual", job_id=job_id,
                verify_top=req.verify_top, max_calls=req.max_calls)
         return s.job_run(job_id)
 
+    @app.get("/api/trips/{name}/search-cost")
+    def search_cost(paths: Mine, name: str):
+        """What a search started now would use of a friend's paid searches; null for the owner, whose searches are free."""
+        s = services.open_store(paths)
+        trip = trip_or_404(paths, s, name)
+        services.refresh_usage(s, paths)
+        return services.search_cost(s, paths, trip)
+
     @app.get("/api/jobs")
-    def jobs(limit: int = 50, trip: str | None = None, alerts: bool = False):
-        s = store()
+    def jobs(paths: Mine, limit: int = 50, trip: str | None = None, alerts: bool = False):
+        s = services.open_store(paths)
         trips = services.all_trips(s, paths)
         found = s.job_runs(limit=limit, trip=trip, alerted=alerts)
         routes = {n: s.run_routes(n) for n in {j["trip"] for j in found} if n}
         runs = [j | job_summary(s.db, j, trips.get(j["trip"]), routes.get(j["trip"], {})) for j in found]
-        upcoming = scheduler.upcoming() if scheduler else []
+        upcoming = scheduler.upcoming(paths) if scheduler else []
         for u in upcoming:
             at = datetime.fromisoformat(u["next_run"]).astimezone().replace(tzinfo=None) if u["next_run"] else datetime.now()
             u["trip_limit"] = trips[u["trip"]].monitor.max_calls_per_run if u["trip"] in trips else 0
@@ -548,23 +704,25 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         return {"runs": runs, "upcoming": upcoming}
 
     @app.get("/api/jobs/{job_id}")
-    def job(job_id: int):
-        j = store().job_run(job_id)
+    def job(paths: Mine, job_id: int):
+        j = services.open_store(paths).job_run(job_id)
         if not j:
             raise HTTPException(404)
         return j
 
     # ---- home searches (home.py) ---------------------------------------------------------------
     @app.get("/api/home")
-    def home_status():
+    def home_status(paths: Mine):
+        if paths.person:  # friends' searches never run on the owner's computer
+            return {"online": None, "last_seen": None}
         seen = home.QUEUE.last_seen
         return {"online": home.QUEUE.online(), "last_seen": seen.isoformat(timespec="seconds") if seen else None}
 
-    @app.get("/api/home/next")
+    @app.get("/api/home/next", dependencies=OWNER_ONLY)
     def home_next():
         return home.QUEUE.next()
 
-    @app.post("/api/home/searches/{search_id}")
+    @app.post("/api/home/searches/{search_id}", dependencies=OWNER_ONLY)
     def home_answer(search_id: str, outcome: SearchOutcome):
         search = home.QUEUE.search(search_id)
         if search is None:
@@ -577,18 +735,19 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
 
     # ---- budget & settings ---------------------------------------------------------------------
     @app.get("/api/budget")
-    def budget():
-        s = store()
+    def budget(paths: Mine):
+        s = services.open_store(paths)
+        services.refresh_usage(s, paths)
         b = services.current_budget(s, paths)
         return {**b.model_dump(), "settings": services.budget_settings(s).model_dump(),
                 "daily": s.serp_daily_usage(b.month), "key_configured": bool(services.serpapi_key(paths))}
 
     @app.get("/api/budget/provider")
-    def provider_budget():
+    def provider_budget(paths: Mine):
         """SerpApi's own count (free call) to reconcile with our ledger."""
         from flightlens.verify.serpapi import SerpApiError
         try:
-            info = services.reconcile_provider_usage(store(), paths)
+            info = services.reconcile_provider_usage(services.open_store(paths), paths)
         except SerpApiError as e:
             raise HTTPException(502, str(e)) from None
         if info is None:
@@ -596,8 +755,8 @@ def create_app(paths: services.Paths, *, scheduler=None, submit: Callable[..., N
         return info
 
     @app.put("/api/settings/budget")
-    def put_budget(settings: BudgetSettings):
-        store().put_setting("budget", settings.model_dump())
+    def put_budget(paths: Mine, settings: BudgetSettings):
+        services.open_store(paths).put_setting("budget", settings.model_dump())
         return settings
 
     # ---- UI ------------------------------------------------------------------------------------

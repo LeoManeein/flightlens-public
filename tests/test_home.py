@@ -184,7 +184,7 @@ def service_token():
 
 def test_the_helpers_token_can_only_reach_the_home_routes(tmp_path):
     from flightlens.web.auth import AccessVerifier
-    c = TestClient(create_app(services.Paths(tmp_path), require_access=True,
+    c = TestClient(create_app(services.Paths(tmp_path), require_access=True, owner_email="me@example.com",
                               verifier=AccessVerifier(TEAM, AUD, jwks_client=FakeJWKS())))
     h = {"Cf-Access-Jwt-Assertion": service_token()}
     assert c.get("/api/home/next", headers=h).status_code == 200

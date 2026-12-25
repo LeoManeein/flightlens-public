@@ -3,6 +3,7 @@ import { useRef, useState } from "react";
 import { Pill } from "@/components/kit";
 import { Pair } from "@/lib/api";
 import { day, money, monthDay, nights, weekday } from "@/lib/format";
+import { notSearched } from "@/lib/jobs";
 import { daysOff, PAIR_TEXT, pairKey, pairState, range } from "@/lib/trips";
 
 /** Monday of the week a trip leaves in. */
@@ -64,7 +65,7 @@ export function DateBoard({ pairs, current, top, never, onMove, onPick, hover }:
 
   const cell = (p: Pair) => {
     const key = pairKey(p), state = never ? "new" : pairState(p);
-    const note = state === "priced" ? daysOff(p.pick!.pto_days) : PAIR_TEXT[state];
+    const note = state === "priced" ? daysOff(p.pick!.pto_days) : notSearched(p.errors) ? PAIR_TEXT.new : PAIR_TEXT[state];
     return (
       <button key={key} type="button" data-key={key} className={`cell ${key === top ? "top" : ""} ${state === "priced" ? "" : "unpriced"}`}
         aria-pressed={key === current} tabIndex={key === focusable ? 0 : -1}

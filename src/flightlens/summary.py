@@ -15,20 +15,38 @@ ALERTS_NOTE = "alert sent: "
 REUSED_NOTE = re.compile(r"(\d+) option\(s\) unchanged, last seller check reused")
 
 
+def _legs(offer: dict) -> list[list[str]]:
+    return [[it["origin"], it["destination"]] for it in offer["itineraries"]]
+
+
+def _answered(option: dict) -> bool:
+    """A current seller check already says what these flights cost, or that no airline fare fits. A failed check doesn't, and
+    "no fare" is out of date once the lowest fare has dropped."""
+    check = option.get("check")
+    if not check or check["outdated"] or check["status"] == "source_error":
+        return False
+    return check["price"] is not None or option["price"] >= check["search_price"]
+
+
 def pick(pair: dict) -> dict | None:
     """The price to show for one choice of dates: the airline's own price when a current check has one, else the
     best-ranked search price. `rank_*` are the numbers that decided its place in the list, which may come from the other
-    flights; everything else is about the flights whose price is shown."""
+    flights; everything else is about the flights whose price is shown. `cheaper`: flights that rank better and cost less than
+    the airline's price, but that no airline has confirmed. Without it, a confirmed price would hide them."""
     option, checked = next(iter(pair["options"]), None), pair["verified"]
     if not option and not checked:
         return None
     shown = {"price": checked["price"], "confirmed": True, "at": checked["checked_at"], "provider": "seller_check",
-             "carry_on": checked["carry_on"], "ticketing": checked["offer"]["ticketing"],
+             "carry_on": checked["carry_on"], "ticketing": checked["offer"]["ticketing"], "legs": _legs(checked["offer"]),
              "carriers": checked["offer"]["carriers"]} if checked else {
         "price": option["price"], "confirmed": False, "at": option["observed_at"], "provider": option["provider"],
-        "carry_on": option["carry_on"], "ticketing": option["ticketing"], "carriers": option["carriers"]}
+        "carry_on": option["carry_on"], "ticketing": option["ticketing"], "carriers": option["carriers"],
+        "legs": _legs(option)}
     ranked = min((r for r in (checked, option) if r and r["effective_cost"] is not None), key=lambda r: r["effective_cost"])
-    return {**shown, **{k: (checked or option)[k] for k in ("pto_days", "stay_hours", "days_there")},
+    better = next((o for o in pair["options"] if o["effective_cost"] is not None and o["effective_cost"] < checked["effective_cost"]
+                   and round(o["price"]) < round(checked["price"]) and not _answered(o)), None) if checked else None
+    return {**shown, "cheaper": {"price": better["price"], "carriers": better["carriers"], "legs": _legs(better)} if better else None,
+            **{k: (checked or option)[k] for k in ("pto_days", "stay_hours", "days_there")},
             "rank_price": ranked["price"], "rank_cost": ranked["effective_cost"],
             "rank_pto_days": ranked["pto_days"], "rank_stay_hours": ranked["stay_hours"]}
 
@@ -119,7 +137,7 @@ def job_summary(db, job: dict, trip, routes: dict[int, tuple[str, str] | None]) 
     """What one run found, so the Activity page doesn't read it out of the log text. `routes`: the trip's searches and where
     each went, because the trip may have been pointed at another airport since."""
     route = routes.get(job["run_id"])
-    to = trip and (route[1] if route else trip.destination)
+    to = trip and (route[1] if route and route != trip.route else trip.destination)
     out = {"city": place(to)["city"] or to if to else None, "dates_total": 0, "dates_failed": 0,
            "one_way_total": 0, "one_way_failed": 0, "backup_searches": 0, "price": None, "previous_price": None,
            "checked": 0, "reused": 0, "checks_failed": 0, "confirmed_price": None, "one_way_confirmed": None,
@@ -140,7 +158,8 @@ def job_summary(db, job: dict, trip, routes: dict[int, tuple[str, str] | None]) 
             total, bad = db.execute(f"SELECT COUNT(*), SUM(status = 'source_error') FROM {table} WHERE run_id = ?", run).fetchone()
             out["one_way_total"] += total
             out["one_way_failed"] += bad or 0
-        out["backup_searches"] = db.execute("SELECT COUNT(*) FROM searches WHERE run_id = ? AND provider = 'serpapi'", run).fetchone()[0]
+        out["backup_searches"] = db.execute("SELECT COUNT(*) FROM searches WHERE run_id = ? AND provider = 'serpapi'", run).fetchone()[0] \
+            if "SerpApi backup" in (job["detail"] or "") else 0  # a friend's searches all go to SerpApi
         same = json.dumps([i for i, r in routes.items() if i < job["run_id"] and r == route])
         before = db.execute("SELECT MIN(price) FROM offers WHERE passes = 1 AND run_id IN (SELECT value FROM json_each(?)) "
                             "GROUP BY run_id ORDER BY run_id DESC LIMIT 1", (same,)).fetchone()

@@ -199,9 +199,16 @@
   .form { width: 100%; max-width: 900px; min-width: 0; margin: 0 auto; padding: 22px; }
   .edit.chat { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) clamp(340px, 24vw, 460px); }
   .route { display: grid; grid-template-columns: minmax(0, 1fr) 56px minmax(0, 1fr); align-items: start; margin: 18px 0; padding-bottom: 20px; border-bottom: 1px solid var(--line); }
-  .route > :last-child, .route > :last-child .airport { text-align: right; }
-  .airport { width: 100%; min-height: 64px; background: none; font-size: 60px; font-weight: 600; letter-spacing: -.05em; line-height: 1; text-transform: uppercase; border-radius: 6px; }
+  .airport { width: 100%; min-height: 64px; background: none; font-size: 60px; font-weight: 600; letter-spacing: -.05em; line-height: 1; text-overflow: ellipsis; border-radius: 6px; }
+  .airport { height: 84px; }
+  .airport.long { font-size: 40px; }
   .airport::placeholder { color: var(--muted); font-weight: 300; opacity: 1; }
+  .route-rule { grid-column: 1 / -1; margin-top: 16px; }
+  .airport-pill { display: inline-flex; align-items: center; gap: 7px; min-height: 40px; }
+  .airport-list { position: absolute; z-index: 5; top: 100%; left: 0; right: 0; min-width: min(300px, 80vw); margin-top: 4px; overflow: hidden; background: var(--card); border: 1px solid var(--muted); border-radius: 10px; box-shadow: 0 10px 30px -12px #0006; }
+  .airport-list [role="option"] { display: flex; justify-content: space-between; align-items: center; gap: 14px; min-height: 44px; padding: 6px 14px; border-top: 1px solid var(--line); cursor: pointer; }
+  .airport-list [role="option"]:first-child { border-top: 0; }
+  .airport-list [role="option"][aria-selected="true"] { background: var(--panel); }
   .swap { width: 44px; height: 44px; display: grid; place-items: center; margin: 36px 6px 0; border-radius: 44px; color: var(--muted); }
   .swap:hover { background: var(--card); color: var(--ink); }
   .block-row { padding: 20px 0; border-top: 1px solid var(--line); }
@@ -295,7 +302,10 @@
 
 @media (max-width: 760px) {
   .form { padding: 16px; }
-  .airport { font-size: 46px; }
+  .route { grid-template-columns: minmax(0, 1fr); }
+  .route .swap { margin: 6px 0; }
+  .airport { font-size: 46px; height: 58px; }
+  .airport.long { font-size: 34px; }
   .now { grid-template-columns: minmax(0, 1fr); }
   .run > summary { grid-template-columns: minmax(0, 1fr) auto; }
   .run > summary > :nth-child(2) { grid-column: 1 / -1; grid-row: 2; }

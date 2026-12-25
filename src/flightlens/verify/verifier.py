@@ -218,7 +218,10 @@ def _check_one_way(c: SerpApiClient, it: Itinerary, carry_on_required: bool) -> 
 
 
 def _check_round_trip(c: SerpApiClient, out: Itinerary, ret: Itinerary, carry_on_required: bool) -> TicketCheck:
-    params = {**_base(out), "type": "1", "return_date": ret.depart.date().isoformat()}
+    # Coming home to, or leaving from, another airport than on the way out is found only when both are asked for.
+    ends = {"departure_id": ",".join(dict.fromkeys([out.origin, ret.destination])),
+            "arrival_id": ",".join(dict.fromkeys([out.destination, ret.origin]))}
+    params = {**_base(out), **ends, "type": "1", "return_date": ret.depart.date().isoformat()}
     codes = [s.code for s in out.segments + ret.segments]
     o_row = _match(_search_rows(c, **params), out)
     if not o_row or not o_row.get("departure_token"):

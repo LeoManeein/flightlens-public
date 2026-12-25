@@ -289,6 +289,42 @@ def import_cmd(path: Path):
 
 
 @app.command()
+def backup():
+    """Back up everyone's data now, as the server does every night (README, "Backups")."""
+    from flightlens import offsite, services
+    if not offsite.is_on():
+        console.print("Backups aren't set up here (BACKUP_* settings).")
+        raise typer.Exit(1)
+    paths = services.Paths(_root())
+    ok = offsite.back_up(paths)
+    console.print("Backed up." if ok else f"[red]{offsite.status(paths)['problem']}[/]")
+    raise typer.Exit(0 if ok else 1)
+
+
+@app.command()
+def restore(key: Annotated[Path, typer.Option(help="The backup key file.")],
+            to: Annotated[Path | None, typer.Option(help="An empty folder to restore into.")] = None,
+            name: Annotated[str | None, typer.Option(help="Which copy (see --show). Default: the newest complete one.")] = None,
+            show: Annotated[bool, typer.Option("--show", help="Only list the stored copies.")] = False):
+    """Open a backup into an empty folder and check it. Never touches live data (README, "Backups")."""
+    from flightlens import offsite
+    try:
+        if show:
+            for c in offsite.Storage().copies():
+                console.print(f"{c['name']}  {c['size'] / 1e6:.1f} MB")
+            return
+        if to is None:
+            raise offsite.BackupError("Say where to restore with --to, an empty folder.")
+        found, files = offsite.restore(key, to, name, say=console.print)
+    except (offsite.BackupError, OSError) as e:
+        console.print(f"[red]{e}[/]")
+        raise typer.Exit(1) from None
+    console.print(f"Restored {found} into {to}. Every row count matches.")
+    for file, tables in files.items():
+        console.print(f"  {file}: {sum(tables.values())} rows in {len(tables)} tables")
+
+
+@app.command()
 def serve(host: str = "127.0.0.1", port: int = 8000,
           scheduler: bool = typer.Option(True, help="Run scheduled tracking in this process."),
           dev: bool = typer.Option(False, help="Allow the Next.js dev server (localhost:3000) to call the API.")):
@@ -300,13 +336,11 @@ def serve(host: str = "127.0.0.1", port: int = 8000,
     from flightlens.web.api import UI_DIR, create_app
 
     paths = services.Paths(_root())
-    store = services.open_store(paths)
-    store.mark_interrupted_jobs()
-    services.all_trips(store, paths)  # seed trips from YAML on first start
+    services.prepare_stores(paths)
     sched = Scheduler(paths) if scheduler else None
     if sched:
         sched.start()
-        for j in sched.upcoming():
+        for j in sched.upcoming(paths):
             console.print(f"[dim]scheduled: {j['id']} next {j['next_run']}[/]")
     if not UI_DIR.exists():
         console.print("[yellow]UI not built yet: run `npm run build` in web/ (API still available at /api)[/]")
@@ -314,11 +348,13 @@ def serve(host: str = "127.0.0.1", port: int = 8000,
     from flightlens.web import auth
     require = os.environ.get("FLIGHTLENS_REQUIRE_ACCESS") == "1"
     verifier = auth.from_env() if require else None
-    if require and verifier is None:
-        console.print("[red]FLIGHTLENS_REQUIRE_ACCESS=1 but CF_ACCESS_TEAM_DOMAIN / CF_ACCESS_AUD are not set: "
+    owner_email = os.environ.get("FLIGHTLENS_OWNER_EMAIL")
+    if require and not (verifier and owner_email):
+        console.print("[red]FLIGHTLENS_REQUIRE_ACCESS=1 but CF_ACCESS_TEAM_DOMAIN, CF_ACCESS_AUD or FLIGHTLENS_OWNER_EMAIL is not set: "
                       "every route but /health will answer 503[/]")
     try:
-        uvicorn.run(create_app(paths, scheduler=sched, dev_cors=dev, require_access=require, verifier=verifier),
+        uvicorn.run(create_app(paths, scheduler=sched, dev_cors=dev, require_access=require, verifier=verifier,
+                               owner_email=owner_email),
                     host=host, port=port, log_level="warning", proxy_headers=True)
     finally:
         if sched:

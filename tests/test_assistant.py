@@ -192,7 +192,7 @@ def test_openai_is_asked_not_to_store_the_conversation(llm):
     client, sent, replies = llm
     replies.append({"reply": "ok", "changes": []})
     say(client, blank(client))
-    assert sent[0]["store"] is False and sent[0]["model"] == "gpt-6.1-terra"
+    assert sent[0]["store"] is False and sent[0]["model"] == "gpt-6-luna"
 
 
 def test_airline_codes_are_uppercased(llm):
@@ -243,3 +243,16 @@ def test_a_skipped_date_not_filled_in_yet_does_not_hide_the_searched_dates(llm):
     replies.append({"reply": "ok", "changes": []})
     say(client, form)
     assert "Fri 2038-03-05 to Sun 2038-03-07" in json.dumps(sent[0])
+
+
+def test_a_search_window_can_be_chosen(llm):
+    client, _, replies = llm
+    replies.append({"reply": "ok", "changes": [change("monitor.times", ["early morning"])]})
+    assert say(client, blank(client)).json()["changes"] == {"monitor.times": ["early morning"]}
+
+
+def test_a_city_can_fill_in_several_airports():
+    assert assistant._check("origin", '"jfk, LGA"', set()) == "JFK,LGA"
+    for bad in ('"New York"', '"JFK,NYCX"', '""'):
+        with pytest.raises(ValueError):
+            assistant._check("origin", bad, set())

@@ -19,7 +19,7 @@ from fli.models.google_flights.base import FlightResult, FlightSegment, TimeRest
 from fli.models.google_flights.flights import FlightSearchFilters
 from fli.search import SearchFlights, SearchParseError, _tfs, flights
 
-from flightlens.config import LegPrefs, TimeWindow
+from flightlens.config import LegPrefs, TimeWindow, split_airports
 from flightlens.models import CashOffer, Freshness, Itinerary, SearchOutcome, Segment, Ticketing
 
 # Google localizes by IP; pin the locale so a server in another country returns the same USD prices.
@@ -156,7 +156,8 @@ class FliProvider:
         self.pacer = pacer or _PACER
 
     def _segment(self, o: str, d: str, day: date, tr: TimeRestrictions | None = None) -> FlightSegment:
-        return FlightSegment(departure_airport=[[Airport[o], 0]], arrival_airport=[[Airport[d], 0]],
+        return FlightSegment(departure_airport=[[Airport[c], 0] for c in split_airports(o)],
+                             arrival_airport=[[Airport[c], 0] for c in split_airports(d)],
                              travel_date=day.isoformat(), time_restrictions=tr)
 
     def _filters(self, trip_type, segments, max_stops) -> FlightSearchFilters:

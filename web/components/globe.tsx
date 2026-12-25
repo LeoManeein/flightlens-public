@@ -3,7 +3,8 @@ import { useEffect, useRef } from "react";
 import { LAND } from "@/lib/land";
 import type { TripState } from "@/lib/trips";
 
-export type Route = { key: string; from: { code: string; lat: number; lon: number }; to: { code: string; lat: number; lon: number }; state: TripState };
+type End = { code: string; label?: string; lat: number; lon: number };
+export type Route = { key: string; from: End; to: End; state: TripState };
 type Vec = [number, number, number];
 
 const RAD = Math.PI / 180;
@@ -155,6 +156,7 @@ function drawGlobe(cv: HTMLCanvasElement, cam: [number, number], routes: Route[]
 
   type Label = { text: string; at: Vec; trips: number; picked: boolean; home: boolean; key?: string };
   const labels = new Map<string, Label>();
+  const nameOf = (p: End) => p.label ?? p.code;
   const pathOf = (x: Route) => [x.from.code, x.to.code].sort().join();
   for (const route of [...routes].sort((a, b) => Number(a.key === selected) - Number(b.key === selected))) {
     const P = unit(route.from.lon, route.from.lat), Q = unit(route.to.lon, route.to.lat), on = route.key === selected;
@@ -177,11 +179,11 @@ function drawGlobe(cv: HTMLCanvasElement, cam: [number, number], routes: Route[]
       cx.strokeStyle = css(line.color); cx.lineWidth = line.width + (on ? 1.4 : 0); cx.lineCap = route.state === "new" ? "round" : "butt";
       cx.setLineDash(line.dash); cx.stroke(); cx.setLineDash([]);
     }
-    const end = labels.get(route.to.code) ?? { text: route.to.code, at: turn(Q), trips: 0, picked: false, home: false, key: route.key };
+    const end = labels.get(nameOf(route.to)) ?? { text: nameOf(route.to), at: turn(Q), trips: 0, picked: false, home: false, key: route.key };
     end.trips++;
     if (on) { end.picked = true; end.key = route.key; }
-    labels.set(route.to.code, end);
-    if (!labels.has(route.from.code)) labels.set(route.from.code, { text: route.from.code, at: turn(P), trips: 0, picked: false, home: true });
+    labels.set(nameOf(route.to), end);
+    if (!labels.has(nameOf(route.from))) labels.set(nameOf(route.from), { text: nameOf(route.from), at: turn(P), trips: 0, picked: false, home: true });
   }
 
   // Place each label where it covers no other label and as little of the routes as possible. One that can't fit is left to the list.

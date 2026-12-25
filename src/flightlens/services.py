@@ -5,39 +5,55 @@ a one-line summary and how many SerpApi calls it spent, so every run can be moni
 """
 from __future__ import annotations
 
+import logging
 import os
+import re
 import threading
+import traceback
+import zlib
 from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time, timedelta
+from functools import partial
 from pathlib import Path
 
 from dotenv import dotenv_values
 
+from flightlens import accounts, keys
 from flightlens.budget import BudgetSettings, BudgetStatus, budget_status
 from flightlens.carry_on import CarryOnRules
-from flightlens.config import TripConfig
+from flightlens.config import WINDOWS, TripConfig
 from flightlens.dates import expand_date_pairs
 from flightlens.filters import Evaluation, evaluate_offer
+from flightlens.models import CashOffer
 from flightlens.providers.serpapi_provider import SerpApiProvider
-from flightlens.search import RETRY_AFTER_S, PairStatus, TripSearchResult, run_trip_search
+from flightlens.search import NOT_SEARCHED, RETRY_AFTER_S, PairStatus, TripSearchResult, plan_paid, run_trip_search
 from flightlens.storage import Store
-from flightlens.verify.serpapi import SerpApiClient
+from flightlens.verify.serpapi import KeyRejected, SerpApiClient, SerpApiError
 from flightlens.verify.verifier import Verification, VerifyStatus, select_candidates, select_categories, verify_offer
 from flightlens.workdays import WorkCalendar
 
+log = logging.getLogger(__name__)
 CACHE_TTL = timedelta(hours=3)
 BACKUP_MAX_SEARCHES = 10  # paid SerpApi searches one run may spend filling in for a failed free search
 MIN_VERIFY_CALLS = 2  # one one-way ticket
+SPREAD_MINUTES = 30  # friends' runs start within this long after an exact time they chose
+KEEP_FOR_CHECK = 4    # a friend's search leaves this many of the run's paid searches to confirm one option
 
 
 @dataclass(frozen=True)
 class Paths:
     root: Path
+    person: str = ""  # an invited friend's id (accounts.py); empty for the owner
 
     @property
     def db(self) -> Path:
-        return self.root / "data" / "flightlens.db"
+        data = self.root / "data"
+        return data / "people" / f"{self.person}.db" if self.person else data / "flightlens.db"
+
+    @property
+    def accounts(self) -> Path:
+        return self.root / "data" / "accounts.db"
 
     @property
     def trips_yaml(self) -> Path:
@@ -61,7 +77,23 @@ def open_store(paths: Paths) -> Store:
 
 
 def all_trips(store: Store, paths: Paths) -> dict[str, TripConfig]:
-    return store.trips(seed=paths.trips_yaml)
+    return store.trips(seed=None if paths.person else paths.trips_yaml)  # the starting trips are the owner's
+
+
+def prepare_stores(paths: Paths) -> None:
+    """At startup: close out runs a stopped process left behind, and seed the owner's trips on first start. A friend whose
+    data can't be read is skipped; if the owner's can't, the server doesn't start, so a deploy is rolled back."""
+    for person in accounts.everyone(paths):
+        try:
+            store = open_store(person)
+            interrupted = store.mark_interrupted_jobs()
+            if person.person and interrupted:
+                tell_owner(person, interrupted[-1], datetime.now())  # once a day per friend, so one of them is enough
+            all_trips(store, person)
+        except Exception as e:  # noqa: BLE001
+            if not person.person:
+                raise
+            log.error("could not read the data of friend %s: %s", person.person, type(e).__name__)
 
 
 def rules(paths: Paths) -> CarryOnRules:
@@ -76,38 +108,128 @@ def budget_settings(store: Store) -> BudgetSettings:
     return BudgetSettings.model_validate(store.get_setting("budget", {}))
 
 
+def start_time(paths: Paths, trip: str, hhmm: str) -> time:
+    """When a daily run starts. In a part of the day (config.WINDOWS), each trip gets its own fixed minute. At an exact time,
+    the owner's start on time, and friends' at a fixed minute soon after it, on the same day."""
+    spot = zlib.crc32(f"{paths.person}/{trip}".encode())
+    if hhmm in WINDOWS:
+        opens, closes = (t.hour * 60 + t.minute for t in WINDOWS[hhmm])
+        return time(*divmod(opens + spot % (closes - opens), 60))
+    t = time.fromisoformat(hhmm)
+    if not paths.person:
+        return t
+    minute = t.hour * 60 + t.minute + spot % SPREAD_MINUTES
+    return time(*divmod(min(minute, 23 * 60 + 59), 60))
+
+
 def current_budget(store: Store, paths: Paths, now: datetime | None = None) -> BudgetStatus:
     now = now or datetime.now()
-    p = store.get_setting("provider_usage") or {}
-    provider_used = p.get("used") if p.get("month") == now.strftime("%Y-%m") else None
-    return budget_status(store, list(all_trips(store, paths).values()), budget_settings(store), now, provider_used)
+    return budget_status(store, list(all_trips(store, paths).values()), budget_settings(store), now,
+                         store.get_setting("provider_usage"), paid_searches=bool(paths.person), start=partial(start_time, paths))
 
 
 def scheduled_limit(store: Store, paths: Paths, trip: TripConfig, at: datetime) -> int:
     """The most paid calls this trip's automatic run at `at` may use, by run_job's own rules. For display only."""
-    if trip.monitor.verify_top <= 0 or not serpapi_key(paths):
+    if (trip.monitor.verify_top <= 0 and not paths.person) or not serpapi_key(paths):
         return 0
     return min(trip.monitor.max_calls_per_run, current_budget(store, paths, at).per_run_allowance)
 
 
+def search_share(limit: int, kind: str, top: int) -> int:
+    """How much of a friend's run may go to searching. Each search is paid, so a run that also confirms prices keeps
+    enough for one check, unless that leaves too little to search a round trip."""
+    return limit - KEEP_FOR_CHECK if kind == "track" and top > 0 and limit >= KEEP_FOR_CHECK + 2 else limit
+
+
+def search_cost(store: Store, paths: Paths, trip: TripConfig) -> dict | None:
+    """What a friend's search started now would use, by run_job's own rules, for each kind and for an automatic run. None
+    for the owner, whose searches are free."""
+    if not paths.person:
+        return None
+    b, m, cal = current_budget(store, paths), trip.monitor, work_calendar(store)
+
+    def cost(kind: str, left: int) -> dict:
+        limit = min(m.max_calls_per_run, left)
+        return {"limit": limit, **plan_paid(trip, search_share(limit, kind, m.verify_top), cal=cal).model_dump(exclude={"keys"})}
+    return {"search": cost("search", b.manual_available), "track": cost("track", b.manual_available),
+            "scheduled": cost("track", b.per_run_allowance)}
+
+
 def reconcile_provider_usage(store: Store, paths: Paths) -> dict | None:
-    """Ask SerpApi for its own count (free) and remember it; the budget uses the larger of the two."""
+    """Ask SerpApi for its own count and limit (free) and remember them; the budget is based on them."""
     key = serpapi_key(paths)
     if not key:
         return None
-    a = SerpApiClient(key).account()
+    counted = store.serp_checkpoint()  # before asking: a search that starts meanwhile may not be in SerpApi's count
+    return remember_usage(store, SerpApiClient(key).account(), counted)
+
+
+def remember_usage(store: Store, a: dict, counted: int) -> dict:
+    """`counted`: the last of our own calls that this answer includes (Store.serp_checkpoint)."""
     info = {k: a.get(k) for k in ("plan_name", "searches_per_month", "plan_searches_left", "this_month_usage")}
     store.put_setting("provider_usage", {"month": datetime.now().strftime("%Y-%m"), "used": a.get("this_month_usage"),
-                                         "left": a.get("plan_searches_left"), "checked_at": datetime.now().isoformat(timespec="seconds")})
+                                         "left": a.get("plan_searches_left"), "limit": a.get("searches_per_month"),
+                                         "ledger_id": counted, "checked_at": datetime.now().isoformat(timespec="seconds")})
     return info
 
 
+def refresh_usage(store: Store, paths: Paths, max_age: timedelta = timedelta(minutes=2)) -> None:
+    """Ask SerpApi again if its count is old. If it can't be asked, the last count and our own calls since stand, and it
+    isn't asked again for `max_age`, so a page never waits on it repeatedly."""
+    last = store.get_setting("provider_usage") or {}
+    asked = max(last.get("checked_at") or "", last.get("tried_at") or "")
+    if asked and datetime.now() - datetime.fromisoformat(asked) < max_age:
+        return
+    try:
+        reconcile_provider_usage(store, paths)
+    except SerpApiError:
+        store.put_setting("provider_usage", last | {"tried_at": datetime.now().isoformat(timespec="seconds")})
+
+
+def _owner_secret(paths: Paths, name: str) -> str:
+    """A key from the server's settings. These are the owner's: a friend never spends or posts with them."""
+    if paths.person:
+        return ""
+    return os.environ.get(name) or (dotenv_values(paths.env).get(name) if paths.env.exists() else "") or ""
+
+
 def serpapi_key(paths: Paths) -> str:
-    return os.environ.get("SERPAPI_API_KEY") or (dotenv_values(paths.env).get("SERPAPI_API_KEY") if paths.env.exists() else "") or ""
+    return keys.load(open_store(paths)) if paths.person else _owner_secret(paths, "SERPAPI_API_KEY")
+
+
+def needs_key(paths: Paths) -> bool:
+    """A friend without a working saved key can't add trips or search. The owner's key is a server setting."""
+    return bool(paths.person) and not serpapi_key(paths)
+
+
+_ACCESS = threading.Lock()  # a friend's key is never saved while they are being removed
+
+
+def save_serpapi_key(paths: Paths, key: str) -> dict:
+    """Try a friend's key with SerpApi's free account call, then save it and take their monthly limit from their plan.
+    Raises SerpApiError, saving nothing, if SerpApi didn't confirm it, and PermissionError if they were removed meanwhile."""
+    counted = open_store(paths).serp_checkpoint()
+    account = SerpApiClient(key).account()
+    with _ACCESS:
+        if not accounts.is_active(paths):
+            raise PermissionError
+        store = open_store(paths)
+        keys.save(store, key)
+        remember_usage(store, account, counted)
+    return {k: account.get(k) for k in ("plan_name", "searches_per_month", "plan_searches_left")}
+
+
+def remove_friend(paths: Paths) -> bool:
+    """End a friend's access and delete their saved key. Their trips are kept."""
+    with _ACCESS:
+        if not accounts.remove(paths, paths.person):
+            return False
+        keys.forget(open_store(paths))
+        return True
 
 
 def openai_key(paths: Paths) -> str:
-    return os.environ.get("OPENAI_API_KEY") or (dotenv_values(paths.env).get("OPENAI_API_KEY") if paths.env.exists() else "") or ""
+    return _owner_secret(paths, "OPENAI_API_KEY")
 
 
 def serp_client(store: Store, paths: Paths, max_calls: int, purpose: str) -> SerpApiClient:
@@ -135,7 +257,6 @@ def one_way_evaluations(store: Store, trip: TripConfig, paths: Paths, run_id: in
     """Current configured outbound and inbound offers from the saved search."""
     import json
 
-    from flightlens.models import CashOffer
     directions = []
     carry_on_rules = rules(paths)
     for table, dates, leg in (("outbound_results", trip.outbound_dates, trip.outbound),
@@ -203,18 +324,24 @@ def make_gate(store: Store, trip: TripConfig, now: datetime, *, oneway: bool = F
 
 # ---- alerts -----------------------------------------------------------------------------------
 
-def check_rows(store: Store, trip: str, route: tuple[str, str] | None = None) -> list[dict]:
-    """Every seller check for a trip with its offer, oldest first (also used by the API). `route` leaves out checks from
-    before the trip was pointed at another airport."""
+def on_route(offer: CashOffer, trip: TripConfig) -> bool:
+    """These flights use only the trip's current airports."""
+    out, back = offer.itineraries[0], offer.itineraries[1:]
+    return (out.origin in trip.origins and out.destination in trip.destinations
+            and all(it.origin in trip.destinations and it.destination in trip.origins for it in back))
+
+
+def check_rows(store: Store, trip: str, now: TripConfig | None = None) -> list[dict]:
+    """Every seller check for a trip with its offer, oldest first (also used by the API). `now`: the trip as it is, to
+    leave out checks on flights from airports it no longer uses."""
     import json as _json
 
-    from flightlens.models import CashOffer
     from flightlens.watch import flights_text
     out = []
     for r in store.db.execute("SELECT * FROM verifications WHERE trip = ? ORDER BY id", (trip,)):
         d = _json.loads(r["detail"])
         o = CashOffer.model_validate(d["offer"])
-        if route and (o.itineraries[0].origin, o.itineraries[0].destination) != route:
+        if now and not on_route(o, now):
             continue
         out.append({"row": r, "offer": o, "verified_price": r["verified_price"], "sellers": r["sellers"], "fares": r["fares"],
                     "checked_at": r["checked_at"], "priced_at": priced_at(r["checked_at"], d), "status": r["status"],
@@ -231,7 +358,7 @@ def priced_at(checked_at: str, detail: dict) -> str:
 def alert_baseline(store: Store, trip: TripConfig, now: datetime) -> tuple[float | None, dict[str, float]]:
     """(price to beat, last airline-direct price per `option_key`) as they stood *before* a run."""
     from flightlens.watch import option_key, price_to_beat
-    rows = check_rows(store, trip.name, (trip.origin, trip.destination))
+    rows = check_rows(store, trip.name, trip)
     beat = price_to_beat(store.quotes(trip.name), rows, now)
     previous = {option_key(r["depart"], r["ret"], r["flights"]): r["verified_price"] for r in rows if r["verified_price"] is not None}
     return (beat["price"] if beat else None), previous
@@ -256,8 +383,7 @@ def date_old_alerts(store: Store, trip: str) -> None:
 
 
 def discord_url(paths: Paths) -> str:
-    local = dotenv_values(paths.env).get("DISCORD_WEBHOOK_URL") if paths.env.exists() else ""
-    return os.environ.get("DISCORD_WEBHOOK_URL") or local or ""
+    return _owner_secret(paths, "DISCORD_WEBHOOK_URL")
 
 
 def notifier_for(paths: Paths):
@@ -293,13 +419,13 @@ def _first_per_watch(trip: TripConfig, evals: list[Evaluation]) -> list[Evaluati
 
 # ---- jobs -------------------------------------------------------------------------------------
 
-_TRIP_LOCKS: dict[str, threading.Lock] = {}
+_TRIP_LOCKS: dict[tuple[Path, str], threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
 
 
-def _lock_for(trip: str) -> threading.Lock:
+def _lock_for(paths: Paths, trip: str) -> threading.Lock:
     with _LOCKS_GUARD:
-        return _TRIP_LOCKS.setdefault(trip, threading.Lock())
+        return _TRIP_LOCKS.setdefault((paths.db, trip), threading.Lock())
 
 
 def default_provider():
@@ -308,10 +434,74 @@ def default_provider():
     return HomeFirst(FliProvider())  # on the home computer while it is connected (home.py)
 
 
-def run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: int | None = None,
+def without_trip(trip: TripConfig, text: str) -> str:
+    """An error without the trip's name, airports, dates or prices, for the owner to see about a friend's run."""
+    private = "|".join(re.escape(x) for x in sorted({trip.name, *trip.origins, *trip.destinations}, key=len, reverse=True))
+    text = re.sub(rf"(?<![A-Za-z0-9])(?:{private})(?![A-Za-z0-9])", "…", text)
+    return re.sub(r"\d{4}-\d{2}-\d{2}|\$[\d,.]+", "…", text)[:300]
+
+
+def crash_site(e: Exception) -> str:
+    """What crashed and where. Not the message, which could quote someone's flights."""
+    ours = [f for f in traceback.extract_tb(e.__traceback__) if Path(__file__).parent in Path(f.filename).parents]
+    return f"FlightLens crashed: {type(e).__name__}" + (f" at {Path(ours[-1].filename).name}:{ours[-1].lineno}" if ours else "")
+
+
+def person_status(paths: Paths) -> dict:
+    """How a friend's searches are doing: the worst of each trip's latest run, and nothing about the trips."""
+    try:
+        store = open_store(paths)
+        budget, has_key = current_budget(store, paths), not needs_key(paths)
+        rows = store.db.execute("SELECT started_at, status, problem FROM job_runs WHERE id IN (SELECT MAX(id) FROM job_runs WHERE "
+                                "status IN ('ok', 'partial', 'failed') AND trip IN (SELECT name FROM trips) GROUP BY trip)").fetchall()
+    except Exception as e:  # noqa: BLE001 — one friend's bad data must not hide the others
+        return {"last_run": None, "status": "failed", "errors": [f"their data couldn't be read ({type(e).__name__})"],
+                "paid_used": None, "paid_cap": None, "has_key": False}
+    # Dates left out to stay within their own limit aren't a failure, so such a run has no problem recorded.
+    found = {"ok" if r["status"] == "partial" and not r["problem"] else r["status"] for r in rows}
+    return {"last_run": max((r["started_at"] for r in rows), default=None),
+            "status": next((x for x in ("failed", "partial", "ok") if x in found), None),
+            "errors": sorted({r["problem"] for r in rows if r["problem"]}), "paid_used": budget.used, "paid_cap": budget.cap,
+            "has_key": has_key}
+
+
+_TELLING = threading.Lock()  # two runs that fail together send one message
+
+
+def tell_owner(paths: Paths, job_id: int, now: datetime) -> None:
+    """A friend's failed run goes to the owner's Discord, once a day per friend. The run is already saved, so a problem
+    here is only logged."""
+    from flightlens.alerts import Alert
+    try:
+        problem = open_store(paths).job_run(job_id)["problem"]
+        email = next((p["email"] for p in accounts.people(paths) if p["id"] == paths.person), None)
+        owner = replace(paths, person="")
+        with _TELLING:
+            store, key = open_store(owner), f"friend:{paths.person}:{now.date().isoformat()}"
+            if not problem or not email or store.alert_state(key) is not None:
+                return
+            url = os.environ.get("FLIGHTLENS_PUBLIC_URL")
+            alert = Alert(kind="failure", title=f"⚠️ {email}: a search failed", lines=problem.splitlines()[:5],
+                          url=f"{url.rstrip('/')}/admin" if url else None)
+            if notifier_for(owner).send(alert):
+                store.record_alert(key, "friend_failure", None, None, alert.title, now)
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not tell the owner about a friend's failed run: %s", type(e).__name__)
+
+
+def run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, now: Callable[[], datetime] = datetime.now, **options) -> int:
+    """Run a job (see `_run_job`). If it was a friend's and it failed, the owner is told."""
+    job_id = _run_job(paths, kind, trip_name, trigger, now=now, **options)
+    if paths.person:
+        tell_owner(paths, job_id, now())
+    return job_id
+
+
+def _run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: int | None = None,
             verify_top: int | None = None, max_calls: int | None = None, provider=None,
             client: SerpApiClient | None = None, now: Callable[[], datetime] = datetime.now, notifier=None) -> int:
-    """kind: 'search' (free), 'verify' (SerpApi on the last search) or 'track' (search, then verify).
+    """kind: 'search' (free for the owner), 'verify' (SerpApi on the last search) or 'track' (search, then verify).
+    A friend's searches all go to SerpApi with their own key, so they are planned to fit the run's limit.
     Only 'track' may use the paid SerpApi backup for failed searches; it shares the run's limit with the seller check.
 
     trigger: 'schedule' spends at most the per-run allowance; 'manual' may also use the reserve.
@@ -319,11 +509,20 @@ def run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: in
     """
     store = open_store(paths)
     job_id = job_id or store.start_job(kind, trip_name, trigger)
-    lock = _lock_for(trip_name)
+    if not accounts.is_active(paths):  # removed after this run was scheduled or queued
+        store.finish_job(job_id, "skipped", "this person no longer has access")
+        return job_id
+    own_key = bool(paths.person) and provider is None  # never the owner's free search
+    if own_key and client is None and needs_key(paths):
+        why = "nothing was searched: no working SerpApi key is saved"
+        store.finish_job(job_id, "failed", why, problem=why)
+        return job_id
+    lock = _lock_for(paths, trip_name)
     if not lock.acquire(blocking=False):
         store.finish_job(job_id, "skipped", "another job for this trip is running")
         return job_id
     calls, run_id = 0, None
+    problems: list[str] = []
     try:
         trip = all_trips(store, paths).get(trip_name)
         if trip is None:
@@ -343,22 +542,48 @@ def run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: in
                        b.per_run_allowance if trigger == "schedule" else b.manual_available)
 
         paid = kind in ("verify", "track") and top > 0 and (client or serpapi_key(paths))
-        limit = allowance() if paid else 0
-        if paid and client is None:
+        if own_key:
+            try:
+                reconcile_provider_usage(store, paths)
+            except KeyRejected:
+                why = "nothing was searched: SerpApi no longer accepts the saved key"
+                store.finish_job(job_id, "failed", why, problem=why)
+                return job_id
+            except SerpApiError:
+                pass  # the last count and our own calls since stand
+        elif paid and client is None:
+            refresh_usage(store, paths)
+        limit = allowance() if paid or own_key else 0
+        if (paid or own_key) and client is None:
             client = serp_client(store, paths, limit, f"{trigger}:{trip.name}")
         if kind in ("search", "track"):
-            backup = SerpApiProvider(client, min(BACKUP_MAX_SEARCHES, limit), trip.prefs.exclude_carriers) if paid and limit > 0 else None
-            source = provider or default_provider()
-            res = run_trip_search(trip, source, rules(paths), cal=work_calendar(store),
-                                  retry_after=RETRY_AFTER_S, backup=backup)
+            cal, backup, plan = work_calendar(store), None, None
+            if own_key:
+                share = search_share(limit, kind, top)
+                plan = plan_paid(trip, share, cal=cal)
+                if plan.dates and not plan.covered:
+                    store.finish_job(job_id, "skipped", f"not enough paid searches: this run may use {share}")
+                    return job_id
+                source = SerpApiProvider(client, share, trip.prefs.exclude_carriers)
+            else:
+                source = provider or default_provider()
+                if paid and limit > 0:
+                    backup = SerpApiProvider(client, min(BACKUP_MAX_SEARCHES, limit), trip.prefs.exclude_carriers)
+            res = run_trip_search(trip, source, rules(paths), cal=cal, retry_after=None if own_key else RETRY_AFTER_S,
+                                  backup=backup, plan=plan)
             calls = client.calls if client else 0
             run_id = store.save_run(res)
             evals = [e for p in res.pairs for e in p.passing + p.rejected]
             parts.append(_search_summary(res))
             if home := getattr(source, "from_home", 0):
                 parts.append(f"{home} search(es) ran on the home computer")
-            if filled := sum(o.provider == SerpApiProvider.name for o in res.outcomes):
+            if plan and plan.covered < plan.dates:
+                parts.append(f"searched {plan.covered} of {plan.dates} date choices to stay within the limit of {share} paid searches")
+            elif plan and not plan.round_trips and res.pairs:
+                parts.append(f"round-trip fares left out to stay within the limit of {share} paid searches")
+            if backup and (filled := sum(o.provider == SerpApiProvider.name for o in res.outcomes)):
                 parts.append(f"free search failed, so SerpApi backup filled in {filled} search(es) for {calls} paid call(s)")
+            problems += [o.error for o in res.outcomes if o.status == "source_error" and o.error and o.error != NOT_SEARCHED]
             failures += [e for p in res.pairs for e in p.errors]
             failures += [f"outbound {d}: {o.error}" for d, o in res.outbound_only if o.status == "source_error"]
             failures += [f"inbound {d}: {o.error}" for d, o in res.inbound_only if o.status == "source_error"]
@@ -394,6 +619,7 @@ def run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: in
                 parts.append(_verify_summary(vs, c) if vs or skipped else "nothing to confirm with the airline")
                 if skipped:
                     parts.append(f"{len(skipped)} option(s) unchanged, last seller check reused")
+                problems += [f"seller check: {v.error}" for v in vs if v.status == VerifyStatus.SOURCE_ERROR and v.error]
                 failures += [f"seller check: {v.error}" for v in vs if v.status == VerifyStatus.SOURCE_ERROR and v.error]
                 try:
                     reconcile_provider_usage(store, paths)
@@ -406,9 +632,10 @@ def run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: in
             sent = run_alerts(store, trip, [v for v in vs if len(v.offer.itineraries) == 2], beat, previous, failures, n, now())
             if sent:
                 parts.append("alert sent: " + "; ".join(a.title for a in sent))
-        store.finish_job(job_id, status, "; ".join(parts) or "nothing to do", calls, run_id)
+        store.finish_job(job_id, status, "; ".join(parts) or "nothing to do", calls, run_id,
+                         "\n".join(dict.fromkeys(without_trip(trip, p) for p in problems)) or None)
     except Exception as e:  # recorded on the job; the scheduler keeps going
-        store.finish_job(job_id, "failed", f"{type(e).__name__}: {e}", calls, run_id)
+        store.finish_job(job_id, "failed", f"{type(e).__name__}: {e}", calls, run_id, crash_site(e))
     finally:
         lock.release()
     return job_id
