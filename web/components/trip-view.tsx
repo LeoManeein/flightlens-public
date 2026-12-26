@@ -205,6 +205,15 @@ function TripPage({ name }: { name: string }) {
         <p role="status" className="mt-4 text-sm">Rule changed for this trip: {turnedOff(loosened) ? `“${ruleText(loosened.field, loosened.from)}” is off` : ruleText(loosened.field, loosened.to)}.{" "}
           <button type="button" className="link" onClick={async () => { if (await setRule(loosened.field, loosened.from)) setLoosened(null); }}>Undo</button></p>
       )}
+      {res.needs_search && !never && (
+        <div role="status" className="warn mt-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="font-medium">Your rules are looser than in the last search</p>
+            <p className="text-sm text-muted">That search left out flights your old rules didn’t allow, so there may be better ones than these.</p>
+          </div>
+          <Button disabled={busy || home === false || cost === undefined} onClick={() => run(name, "search")}>{busy ? "Searching…" : withCost("Search again", cost)}</Button>
+        </div>
+      )}
       {current && key && (blank ? (
         <NoFlights ref={readout} kind={blank} trip={trip} pair={current} city={city} leave={leave} one={one} cost={cost} busy={busy} away={home === false} open={open} onToggle={() => setOpen(!open)} onFix={loosen}
           onStops={async (max) => { if (await setRule("prefs.max_stops", max)) run(name, "search"); }} onRetry={() => run(name, "search")} />

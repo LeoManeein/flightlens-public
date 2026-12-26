@@ -1,11 +1,12 @@
 """Alerts: a deal (airline-direct below the price to beat, or at/under the stretch target), a drop on a
 watched flight, or a failure (so silence never hides a broken search). Deduplicated in SQLite: an
 option re-alerts only after dropping `min_drop` more; failures alert once per day. Deals found in one run
-go out as one message. Discord webhook."""
+go out as one message. Sent to Discord, or by email (email_alerts.py)."""
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from collections.abc import Callable
+from datetime import date, datetime
 
 import httpx
 from pydantic import BaseModel, Field
@@ -14,7 +15,45 @@ from flightlens.watch import option_key
 
 log = logging.getLogger(__name__)
 COLORS = {"deal": 0x16A34A, "drop": 0x0284C7, "failure": 0xDC2626, "test": 0x64748B}
+MAX_CHOICES = 5   # in an email; the trip page has them all
 MAX_TEXT = 3800  # Discord shows at most 4096 characters; stop before a link is cut in half
+
+
+class Flight(BaseModel):
+    """One flight of a choice. `price`, `fares`, `url`: only when it is a ticket of its own."""
+    label: str
+    when: str
+    about: str = ""
+    price: float | None = None
+    fares: str = ""
+    url: str | None = None
+
+
+class Choice(BaseModel):
+    price: float
+    dates: str
+    nights: int | None = None
+    fares: str = ""
+    flights: list[Flight] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    url: str | None = None
+
+
+class Past(BaseModel):
+    on: date
+    price: float
+
+
+class Story(BaseModel):
+    """A deal or a drop in parts, for the email's layout (email_page.py). Discord shows the alert's `lines`."""
+    route: str
+    price: float
+    beat: float | None = None
+    was: float | None = None       # a watched flight's last price
+    target: float | None = None
+    choices: list[Choice] = Field(default_factory=list)
+    history: list[Past] = Field(default_factory=list)  # one a day, oldest first, all of the kind `history_of` names
+    history_of: str = ""
 
 
 class Alert(BaseModel):
@@ -22,6 +61,7 @@ class Alert(BaseModel):
     title: str
     lines: list[str] = Field(default_factory=list)
     url: str | None = None
+    story: Story | None = None
 
 
 class DiscordNotifier:
@@ -46,11 +86,26 @@ class NullNotifier:
         return False
 
 
+class ByKind:
+    """Flight prices go to one place, and a search that couldn't check to another."""
+    def __init__(self, flights, problems):
+        self.flights, self.problems = flights, problems
+
+    @property
+    def failed(self) -> str | None:
+        return getattr(self.flights, "failed", None)
+
+    def send(self, alert: Alert) -> bool:
+        return (self.problems if alert.kind == "failure" else self.flights).send(alert)
+
+
 def money(x: float) -> str:
     return f"${x:,.0f}"
 
 
 def _details(c: dict) -> list[str]:
+    if "lines" in c:  # a trip with several stops: every ticket has its own
+        return c["lines"]
     links = [f"[{lk['label']}]({lk['url']})" for lk in c.get("links", [])]
     return [f"{c['fares']}", f"{c['depart']} → {c['ret']}  ·  `{c['key']}`", *links]
 
@@ -74,7 +129,7 @@ class AlertEngine:
             return True
         return False
 
-    def _deals(self, trip: str, deals: list[dict], beat: float | None) -> Alert:
+    def _deals(self, trip: str, deals: list[dict], beat: float | None, story: Callable) -> Alert:
         """One message for all the deals a run found, cheapest first."""
         deals = sorted(deals, key=lambda c: c["price"])
         low, many = deals[0]["price"], len(deals) > 1
@@ -87,13 +142,20 @@ class AlertEngine:
                 break
             lines += block
         choices = f" ({len(deals)} flight choices)" if many else ""
-        title = f"✈️ {trip}: {money(low)} confirmed by the airline{vs}{choices}"
-        return Alert(kind="deal", title=title, lines=lines, url=self._trip_url(trip))
+        title = f"✈️ {trip}: {money(low)} confirmed by the {'airlines' if deals[0].get('tickets', 1) > 1 else 'airline'}{vs}{choices}"
+        return Alert(kind="deal", title=title, lines=lines, url=self._trip_url(trip), story=story(deals))
 
     def process(self, trip: str, *, checks: list[dict], beat: float | None, target: float | None,
-                failures: list[str], now: datetime, previous: dict[str, float] | None = None) -> list[Alert]:
-        """checks: this run's airline-direct results ({key, price, fares, depart, ret, watched, links}).
-        beat: the price to beat *before* this run. previous: last airline-direct price per `option_key`."""
+                failures: list[str], now: datetime, previous: dict[str, float] | None = None,
+                about: dict | None = None) -> list[Alert]:
+        """checks: this run's airline-direct results ({key, price, fares, depart, ret, watched, links}), or the total of a
+        trip with several stops ({key, price, depart, ret, tickets, lines}).
+        beat: the price to beat *before* this run. previous: last airline-direct price per `option_key`. about: the rest of an email's
+        `Story`; each check then has its `choice`."""
+        def story(found: list[dict], was: float | None = None) -> Story | None:
+            return Story(price=found[0]["price"], beat=beat, was=was, target=target, choices=[c["choice"] for c in found[:MAX_CHOICES]],
+                         **about) if about else None
+
         sent: list[Alert] = []
         previous = previous or {}
         deals: dict[str, dict] = {}  # the same flights can be checked as one ticket and as two: keep the cheaper
@@ -108,11 +170,12 @@ class AlertEngine:
             if c.get("watched") and before is not None and before - price >= self.min_drop \
                     and self._fresh(f"drop:{trip}:{key}", price):
                 a = Alert(kind="drop", title=f"↓ {trip}: watched flights dropped {money(before - price)} to {money(price)}",
-                          lines=_details(c) + ([f"Your best is still {money(beat)}"] if beat is not None else []), url=self._trip_url(trip))
+                          lines=_details(c) + ([f"Your best is still {money(beat)}"] if beat is not None else []),
+                          url=self._trip_url(trip), story=story([c], before))
                 if self._send({f"drop:{trip}:{key}": price}, trip, a, now):
                     sent.append(a)
         if deals:
-            a = self._deals(trip, list(deals.values()), beat)
+            a = self._deals(trip, list(deals.values()), beat, story)
             if self._send({f"deal:{trip}:{k}": c["price"] for k, c in deals.items()}, trip, a, now):
                 sent.append(a)
         if failures:

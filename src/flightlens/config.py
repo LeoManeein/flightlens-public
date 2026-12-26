@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
@@ -36,7 +36,9 @@ def _window(v):
     if isinstance(v, (list, tuple)):
         if len(v) != 2:
             raise ValueError("time window must be [start, end]")
-        return {"start": v[0], "end": v[1]}
+        v = {"start": v[0], "end": v[1]}
+    if isinstance(v, dict) and not (v.get("start") or v.get("end")) and v.keys() <= {"start", "end"}:
+        return None  # no limit
     return v
 
 
@@ -177,6 +179,14 @@ class TourConfig(_Model):
     places: list[TourPlace] = Field(min_length=2, max_length=6)
     any_order: bool = False
     home_by: Literal["fly", "own"] = "fly"  # own: no flight home is searched
+    there: LegPrefs = Field(default_factory=LegPrefs)    # flights that leave home
+    between: LegPrefs = Field(default_factory=LegPrefs)  # flights from stop to stop
+    home: LegPrefs = Field(default_factory=LegPrefs)     # flights that come home
+
+    @model_serializer(mode="wrap")
+    def _times_only_when_set(self, handler):
+        """Without limits the times are left out, so a version from before them can still read the trip after a rollback."""
+        return {k: v for k, v in handler(self).items() if k not in ("there", "between", "home") or getattr(self, k) != LegPrefs()}
 
 
 class TripConfig(_Model):

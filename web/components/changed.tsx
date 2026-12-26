@@ -18,12 +18,12 @@ export function Changed({ field, className = "", children }: { field: string; cl
 }
 
 /** Scroll to a field and pulse it, opening the section it is in. A field that isn't shown right now falls back
- *  to what hides it: the date type, or how often it searches. */
+ *  to what hides it: the date type, the list of stops, or how often it searches. */
 export function jumpTo(field: string) {
   // Two frames: on a phone the chat has to close before the form can scroll.
   requestAnimationFrame(() => requestAnimationFrame(() => {
-    const el = document.querySelector<HTMLElement>(`[data-field="${field}"]`) 
-      ?? document.querySelector<HTMLElement>(`[data-field="${field.startsWith("monitor.") ? "monitor.enabled" : "date_mode"}"]`);
+    const find = (name: string) => document.querySelector<HTMLElement>(`[data-field="${name}"]`);
+    const el = find(field) ?? (field.startsWith("monitor.") ? find("monitor.enabled") : field.startsWith("tour") ? find("tour") ?? find("destination") : find("date_mode"));
     if (!el) return;
     for (let d = el.closest("details"); d; d = d.parentElement?.closest("details") ?? null) d.open = true;
     const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;

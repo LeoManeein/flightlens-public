@@ -15,16 +15,16 @@ def combine_one_ways(outs: list[CashOffer], rets: list[CashOffer], limit: int = 
     that return to the airport they left from. `same_city`: only pairs that fly home from the city they landed in.
     `min_hours`: only pairs that leave at least that long there. Pairs that fly home before landing are left out, unless
     `flyable` is off."""
-    def tickets():
-        return ((o, r) for o in outs for r in rets
-                if (not flyable or lands_in_time(o.itineraries[-1], r.itineraries[0]))
-                and (not same_home or o.itineraries[0].origin == r.itineraries[-1].destination)
-                and (not same_city or in_same_city(o.itineraries[-1].destination, r.itineraries[0].origin))
-                and (not min_hours or hours_there(o.itineraries[-1], r.itineraries[0]) >= min_hours))
-    pairs = heapq.nsmallest(limit, tickets(), key=lambda p: p[0].price + p[1].price)
+    # A full list can be 300 flights each way, so go through the pairs once.
+    tickets = [(o, r) for o in outs for r in rets
+               if (not same_home or o.itineraries[0].origin == r.itineraries[-1].destination)
+               and (not same_city or in_same_city(o.itineraries[-1].destination, r.itineraries[0].origin))
+               and (not flyable or lands_in_time(o.itineraries[-1], r.itineraries[0]))
+               and (not min_hours or hours_there(o.itineraries[-1], r.itineraries[0]) >= min_hours)]
+    pairs = heapq.nsmallest(limit, tickets, key=lambda p: p[0].price + p[1].price)
     if cost:
         kept = {(id(o), id(r)) for o, r in pairs}
-        best = heapq.nsmallest(limit, tickets(),
+        best = heapq.nsmallest(limit, tickets,
                                key=lambda p: cost(p[0].itineraries + p[1].itineraries, p[0].price + p[1].price))
         pairs += [(o, r) for o, r in best if (id(o), id(r)) not in kept]
     return [

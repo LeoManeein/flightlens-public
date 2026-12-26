@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import localFont from "next/font/local";
+import { EmailOffer } from "@/components/email-offer";
 import { Header } from "@/components/header";
 import { KeyGate } from "@/components/key-gate";
 import { THEME_SCRIPT } from "@/lib/theme";
@@ -19,6 +20,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <div className="shell">
           <Header />
           <KeyGate />
+          <EmailOffer />
           <main>{children}</main>
         </div>
       </body>

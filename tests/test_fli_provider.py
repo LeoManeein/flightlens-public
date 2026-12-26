@@ -172,3 +172,87 @@ def test_the_alert_shows_what_google_sent_when_a_return_lookup_fails(monkeypatch
     AlertEngine(Store(), discord).process("trip", checks=[], beat=None, target=None, failures=[failure] * 6, now=NOW)
     assert discord.text.count('Google sent: [13, null, [["ErrorResponse"') == 5
     assert len(discord.text) < 4000  # longer alerts are cut off
+
+
+# ---- the whole list, and only what was asked for -------------------------------------------------
+
+def _pages(monkeypatch, answer):
+    """A provider whose pages come from `answer(url, filters)` as Fli results."""
+    from fli.search import flights
+    urls = []
+    p = FliProvider(pacer=Pacer(0, 0))
+    real = p.client._fetch_flights
+
+    def fetch(filters, **kw):
+        monkeypatch.setattr(flights, "fetch_payload", lambda client, url: urls.append(url) or [None] * 4)
+        real(filters, **kw)
+        return answer(filters)
+    monkeypatch.setattr(p.client, "_fetch_flights", fetch)
+    return p, urls
+
+
+def _row(frm, to, leaves, hours, price, number="1", currency="USD"):
+    from datetime import timedelta
+
+    from fli.models import Airline, Airport, FlightLeg
+    at = datetime.fromisoformat(leaves)
+    return FlightResult(price=price, currency=currency, duration=hours * 60, stops=0, legs=[FlightLeg(
+        airline=Airline.DL, flight_number=number, departure_airport=Airport[frm], arrival_airport=Airport[to], departure_datetime=at,
+        arrival_datetime=at + timedelta(hours=hours), duration=hours * 60)])
+
+
+def test_every_page_asks_for_the_whole_list(monkeypatch):
+    """Google's page has only about 9 flights until "View more flights" is pressed (2026-12-26: 9 of 126)."""
+    from flightlens.providers.fli_provider import EVERY_FLIGHT
+    there, home = _row("BOS", "DEN", "2038-01-08T08:00", 4, 200), _row("DEN", "BOS", "2038-01-10T08:00", 4, 300)
+    p, urls = _pages(monkeypatch, lambda f: [home if f.flight_segments[0].selected_flight else there])
+    assert len(p.search_round_trip("BOS", "DEN", date(2038, 1, 8), date(2038, 1, 10), max_stops=1).offers) == 1
+    p.search_one_way("BOS", "DEN", date(2038, 1, 8), max_stops=1)
+    assert len(urls) == 3 and all(u.endswith(f"&{EVERY_FLIGHT}") for u in urls)
+
+
+def test_return_flights_are_looked_up_for_departures_that_fit_the_rules(monkeypatch):
+    """The cheapest five were all too long, so the round trip that fits was never priced."""
+    from flightlens.config import TripPrefs
+    long = [_row("BOS", "DEN", f"2038-01-08T0{n}:00", 14, 100 + n, str(n)) for n in range(1, 7)]
+    fits = _row("BOS", "DEN", "2038-01-08T08:00", 4, 200, "77")
+    home = _row("DEN", "BOS", "2038-01-10T08:00", 4, 300, "88")
+    p, _ = _pages(monkeypatch, lambda f: [home] if f.flight_segments[0].selected_flight else [*long, fits])
+
+    def numbers(prefs):
+        out = p.search_round_trip("BOS", "DEN", date(2038, 1, 8), date(2038, 1, 10), max_stops=1, prefs=prefs)
+        return {o.itineraries[0].segments[0].flight_number for o in out.offers}
+    assert numbers(TripPrefs(max_duration_hours=6)) == {"77"}
+    assert numbers(TripPrefs(max_duration_hours=2)) == {"1", "2", "3", "4", "5"}  # none fits: the cheapest show why
+
+
+def test_a_flight_that_was_not_asked_for_is_never_shown(monkeypatch):
+    good = _row("BOS", "DEN", "2038-01-08T08:00", 4, 200)
+    wrong = [_row("BOS", "COS", "2038-01-08T08:00", 4, 90), _row("BOS", "DEN", "2038-01-09T08:00", 4, 80),
+             _row("BOS", "DEN", "2038-01-08T09:00", 4, 70, currency="CAD")]
+    p, _ = _pages(monkeypatch, lambda f: [*wrong, good])
+    assert [o.price for o in p.search_one_way("BOS", "DEN", date(2038, 1, 8), max_stops=1).offers] == [200]
+    p, _ = _pages(monkeypatch, lambda f: wrong)
+    out = p.search_one_way("BOS", "DEN", date(2038, 1, 8), max_stops=1)
+    assert out.status == SearchStatus.SOURCE_ERROR and "another route" in out.error  # unknown, not "no flights"
+
+
+def test_a_list_cut_off_by_google_gets_the_nonstops_added(monkeypatch):
+    """Google stops at the 300 cheapest, which left out dear nonstops from New York to London (2026-12-26)."""
+    from fli.models import MaxStops
+    from fli.search import SearchFlights
+    cheap = [_row("BOS", "DEN", "2038-01-08T08:00", 9, 100, str(n)) for n in range(300)]
+    nonstops, asked = [cheap[0], _row("BOS", "DEN", "2038-01-08T09:00", 4, 900, "9999")], []
+
+    def fetch(self, filters, *, tracker, **kw):
+        asked.append(filters.stops)
+        rows = nonstops if filters.stops == MaxStops.NON_STOP else cheap
+        tracker.record(len(rows))
+        return rows
+    monkeypatch.setattr(SearchFlights, "_fetch_flights", fetch)
+    out = FliProvider(pacer=Pacer(0, 0)).search_one_way("BOS", "DEN", date(2038, 1, 8), max_stops=1)
+    assert len(out.offers) == 301 and out.offers[-1].price == 900
+    assert asked == [MaxStops.ONE_STOP_OR_FEWER, MaxStops.NON_STOP]
+    asked.clear()
+    FliProvider(pacer=Pacer(0, 0)).search_one_way("BOS", "DEN", date(2038, 1, 8), max_stops=0)
+    assert asked == [MaxStops.NON_STOP]

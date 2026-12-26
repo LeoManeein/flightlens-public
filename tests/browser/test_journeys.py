@@ -140,7 +140,7 @@ def test_the_form_saves_a_new_trip(page, size):
     page.get_by_label("Target price").fill("280")
     page.get_by_label("Leave no earlier than").fill("2038-02-05")
     page.get_by_label("Leave no later than").fill("2038-02-12")
-    page.get_by_role("button", name="Nonstop").click()
+    page.get_by_role("button", name="Nonstop", exact=True).click()
     fits(page)
     page.get_by_role("button", name="Save trip").click()
 
@@ -153,7 +153,7 @@ def test_the_form_saves_a_new_trip(page, size):
     expect(page.get_by_label("Target price")).to_have_value("280")
     expect(page.get_by_label("Leave no earlier than")).to_have_value("2038-02-05")
     expect(page.get_by_label("Leave no later than")).to_have_value("2038-02-12")
-    expect(page.get_by_role("button", name="Nonstop")).to_have_attribute("aria-pressed", "true")
+    expect(page.get_by_role("button", name="Nonstop", exact=True)).to_have_attribute("aria-pressed", "true")
 
 
 def test_a_failed_search_is_never_no_flights(page):
@@ -384,3 +384,96 @@ def test_the_same_home_airport_can_be_asked_for_with_several_stops(page, size):
     page.get_by_role("option", name="New York").first.click()
     expect(rule).to_be_visible()
     fits(page)
+
+
+@WIDTHS
+def test_a_friend_is_offered_emails_and_can_say_yes_or_no(page, size):
+    page.set_viewport_size(size)
+    said = []
+    me = {"email": "ana@example.com", "role": "friend", "needs_key": False, "has_trips": True, "email_alerts": False, "offer_email": True}
+    page.route("**/api/me", lambda r: r.fulfill(json=me))
+    page.route("**/api/alerts/email", lambda r: (said.append(r.request.post_data_json), r.fulfill(json={})))
+    page.goto("/")
+    offer = page.get_by_role("region", name="Email alerts")
+    expect(offer).to_contain_text("ana@example.com")
+    fits(page)
+    offer.get_by_role("button", name="Email me").click()
+    expect(offer).to_contain_text("Email alerts are on")
+    page.reload()
+    offer.get_by_role("button", name="Not now").click()
+    expect(offer).to_have_count(0)
+    assert said == [{"on": True}, {"on": False}]
+
+
+@WIDTHS
+def test_the_chat_fills_in_several_stops_and_undo_takes_them_out(page, size):
+    page.set_viewport_size(size)
+    stop = {"nights": 3, "by": "fly", "overnight": False}
+    both = [{"place": "DEN", **stop}, {"place": "SEA", **stop}]
+    answers = [
+        {"reply": "Denver, then Seattle.", "changes": {"name": "west", "origin": "BOS", "tour": {
+            "leave": "2038-03-06", "back": "2038-03-14", "flex_days": 0, "any_order": False, "home_by": "fly", "places": both}}},
+        {"reply": "A day either way.", "changes": {
+            "tour.flex_days": 1, "tour.there.depart_between": {"start": "17:00:00", "end": None},
+            "tour.places": [both[0], {**both[1], "nights": 4}]}},
+        {"reply": "Just Denver.", "changes": {"tour": None, "destination": "DEN"}}]
+    asked = []
+
+    def answer(r):
+        if r.request.method == "GET":
+            return r.fulfill(json={"available": True, "left_percent": None})
+        asked.append(r.request.post_data_json["messages"])
+        r.fulfill(json={"left_percent": None, "rejected": [], "suggestions": [], **answers.pop(0)})
+    page.route("**/api/trip-assistant", answer)
+    chat, form = page.get_by_role("complementary", name="Trip assistant"), page.locator(".form")
+
+    def say(text: str) -> None:
+        if not chat.is_visible():
+            page.get_by_role("button", name="Fill in with AI").click()
+        chat.get_by_role("textbox", name="Message").fill(text)
+        page.keyboard.press("Enter")  # clicking Send would make Playwright scroll the page
+
+    page.goto("/edit")
+    page.get_by_role("button", name="Fill in with AI").click()
+    chat.get_by_role("button", name="Close").click()
+    expect(chat).to_be_hidden()
+    expect(page.get_by_role("button", name="Fill in with AI")).to_be_focused()
+    say("Denver, then Seattle")
+    expect(chat).to_contain_text("one stay → DEN 3 nights, SEA 3 nights")
+    if size == DESKTOP:
+        expect(form.get_by_role("group", name="Nights in Denver")).to_be_in_viewport()
+    expect(form.get_by_role("group", name="Nights in Seattle")).to_contain_text("3 nights")
+    say("A day either way, and a night more in Seattle")
+    expect(chat).to_contain_text("A day either way.")
+    expect(form.get_by_role("group", name="Nights in Seattle")).to_contain_text("4 nights")
+    expect(form.get_by_text("Updated, was exactly these")).to_have_count(1)
+    expect(chat).to_contain_text("any time → 5 PM or later")
+    expect(form.get_by_text("Leaves 5 PM or later")).to_have_count(1)
+    fits(page)
+    say("Only Denver")
+    expect(form.get_by_role("button", name="Add a stop")).to_have_count(1)
+    # What each answer replaced goes along, so "put it back" can be answered.
+    assert asked[2][1]["replaced"]["tour"] is None and asked[2][3]["replaced"]["tour.places"][1]["nights"] == 3
+    chat.get_by_role("button", name=re.compile("^Undo")).last.click()
+    expect(form.get_by_role("group", name="Nights in Seattle")).to_contain_text("4 nights")
+    fits(page)
+
+
+@WIDTHS
+def test_flight_times_of_a_trip_with_several_stops(page, size):
+    """A limit on the flights between stops picks other flights at once, without a new search."""
+    page.set_viewport_size(size)
+
+    def set_between(part: str) -> None:
+        page.goto("/edit?name=west-coast")
+        page.get_by_role("group", name="Flights between stops: part of the day").get_by_role("button", name=part).click()
+        fits(page)
+        page.get_by_role("button", name="Save trip").click()
+        page.wait_for_url("**/trip?name=west-coast")
+    set_between("Afternoon")
+    flights = page.get_by_role("region", name="Your flights")
+    expect(flights).to_contain_text("UA303")
+    expect(flights).to_contain_text("DL307")
+    expect(page.locator(".price")).to_contain_text("$535")
+    set_between("Any time")
+    expect(page.locator(".price")).to_contain_text("$500")

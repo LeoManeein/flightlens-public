@@ -226,3 +226,20 @@ def test_backup_answer_is_reused_by_the_seller_check(tmp_path):
     out = SerpApiProvider(c, 10).search_one_way("BOS", "DEN", date(2038, 1, 8), max_stops=1)
     verify_offer(out.offers[0], c, False)
     assert c.calls == 1 and c.cache_hits == 1 and json.dumps(out.query)
+
+
+def test_a_paid_search_asks_for_the_whole_list_unless_only_nonstops_count():
+    """9 of 155 flights were listed without it (2026-12-26). The first page always has every nonstop; the whole list may not."""
+    asked = []
+
+    def handler(request):
+        asked.append((request.url.params.get("show_hidden"), request.url.params.get("no_cache")))
+        return google(request) if len(asked) != 1 else httpx.Response(200, json={})
+    p = SerpApiProvider(client(handler), 10)
+    assert p.search_one_way("BOS", "DEN", date(2038, 1, 8), max_stops=1).offers
+    assert asked == [("true", None), (None, "true")]  # an empty answer is asked again as it always worked
+    asked[1:] = []
+    assert "max_stops" not in p.search_one_way("BOS", "DEN", date(2038, 1, 9), max_stops=1).query
+    assert p.search_one_way("BOS", "DEN", date(2038, 1, 9), max_stops=0).query["max_stops"] == 0  # more stops need a new search
+    p.search_round_trip("BOS", "DEN", date(2038, 1, 8), date(2038, 1, 10), max_stops=1)
+    assert asked[1:] == [("true", None), (None, None), ("true", None), ("true", None)]

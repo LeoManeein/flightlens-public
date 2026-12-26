@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS alerts (
 CREATE TABLE IF NOT EXISTS quotes (
   id INTEGER PRIMARY KEY, trip TEXT, depart TEXT, ret TEXT, price REAL, seller TEXT, note TEXT,
   freshness TEXT, created_at TEXT, flights TEXT);
+CREATE TABLE IF NOT EXISTS tour_totals (
+  id INTEGER PRIMARY KEY, trip TEXT, at TEXT, needs TEXT, depart TEXT, ret TEXT, price REAL, flights TEXT);
 CREATE INDEX IF NOT EXISTS offers_run ON offers (run_id, depart, ret);
 CREATE INDEX IF NOT EXISTS pair_results_run ON pair_results (run_id);
 CREATE INDEX IF NOT EXISTS searches_run ON searches (run_id);
@@ -241,7 +243,8 @@ class Store:
         with self.db:
             self.db.execute("UPDATE trips SET name = ?, body = ?, updated_at = ? WHERE name = ?",
                             (new, json.dumps(body), datetime.now().isoformat(timespec="seconds"), old))
-            for table in ("runs", "pair_results", "verifications", "oneway_verifications", "job_runs", "quotes", "alerts"):
+            for table in ("runs", "pair_results", "verifications", "oneway_verifications", "job_runs", "quotes", "alerts",
+                          "tour_totals"):
                 self.db.execute(f"UPDATE {table} SET trip = ? WHERE trip = ?", (new, old))  # noqa: S608 — fixed table names
             # Alert keys (alerts.py) hold the trip's name too. Left as they were, the same deal would alert again.
             self.db.execute("UPDATE OR REPLACE alerts SET key = kind || ':' || :new || substr(key, length(kind || ':' || :old) + 1) "
@@ -359,6 +362,16 @@ class Store:
                             "ON CONFLICT(key) DO UPDATE SET price = excluded.price, title = excluded.title, sent_at = excluded.sent_at",
                             (key, kind, trip, price, title, at.isoformat(timespec="seconds")))
 
+    def save_tour_total(self, trip: str, at: datetime, total: dict) -> None:
+        """What a trip with several stops cost in all when the airlines had confirmed every ticket."""
+        with self.db:
+            self.db.execute("INSERT INTO tour_totals (trip, at, needs, depart, ret, price, flights) VALUES (?,?,?,?,?,?,?)",
+                            (trip, at.isoformat(timespec="seconds"), total["needs"], total["depart"], total["ret"], total["price"],
+                             total["key"]))
+
+    def tour_totals(self, trip: str) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT * FROM tour_totals WHERE trip = ? ORDER BY id", (trip,))]
+
     def recent_alerts(self, limit: int = 30) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM alerts ORDER BY sent_at DESC LIMIT ?", (limit,))]
 
@@ -398,7 +411,9 @@ class _SerpCache:
     def put(self, key: str, data: dict) -> None:
         if not data or not any(data.get(k) for k in ("best_flights", "other_flights", "booking_options")):
             return  # never cache empty answers: they are usually transient
-        with self.store.db:
+        with self.store.db:  # an answer can be half a megabyte, and an old one is never read again
+            self.store.db.execute("DELETE FROM serp_cache WHERE fetched_at < ?",
+                                  ((datetime.now() - self.ttl).isoformat(timespec="seconds"),))
             self.store.db.execute("INSERT INTO serp_cache (key, fetched_at, body) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE "
                                   "SET fetched_at = excluded.fetched_at, body = excluded.body",
                                   (key, datetime.now().isoformat(timespec="seconds"), json.dumps(data)))

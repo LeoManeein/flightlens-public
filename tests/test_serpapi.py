@@ -139,7 +139,7 @@ def test_empty_result_is_retried_once_without_cache():
     assert v.status == VerifyStatus.VERIFIED and v.calls == 3 and seen[:2] == [None, "true"]
 
 
-def test_queries_are_unfiltered():
+def test_queries_never_combine_stops_with_the_whole_list():
     params = []
 
     def handler(request):
@@ -147,7 +147,7 @@ def test_queries_are_unfiltered():
         return fixture_handler(request)
 
     verify_offer(offer(alaska_one_way(), price=270), client(handler), carry_on_required=True)
-    assert all("stops" not in p and "show_hidden" not in p for p in params)
+    assert all("stops" not in p for p in params)
 
 
 def test_ticket_checks_are_shared_across_offers_via_cache():
@@ -163,3 +163,58 @@ def test_call_budget_is_enforced():
     c = client(fixture_handler, max_calls=1)
     v = verify_offer(offer(alaska_one_way(), price=270), c, carry_on_required=True)
     assert v.status == VerifyStatus.SOURCE_ERROR and "budget" in v.error and c.calls == 1
+
+
+# ---- the first page has every nonstop, the whole list has the flights with a stop -----------------
+
+class Kept(dict):
+    put = dict.__setitem__
+
+
+def two_lists(asked, hidden_empty=False):
+    """The first page has only the nonstop, the whole list only the flight with a stop (as when Google cuts it off)."""
+    def handler(request):
+        p = dict(request.url.params)
+        if "booking_token" in p:
+            return httpx.Response(200, json={"booking_options": [{"together": {"book_with": "Delta", "airline": True, "price": 200}}]})
+        asked.append("whole" if "show_hidden" in p else "fresh" if "no_cache" in p else "first")
+        whole = _row("DL 7", "BOS", "ORD", "2038-01-08 07:00", "2038-01-08 09:00", "booking_token", "B")
+        whole["flights"] += _row("DL 8", "ORD", "DEN", "2038-01-08 10:00", "2038-01-08 12:00", "x", "x")["flights"]
+        first = _row("DL 1", "BOS", "DEN", "2038-01-08 07:00", "2038-01-08 12:00", "booking_token", "B")
+        rows = [first] if "show_hidden" not in p else [] if hidden_empty else [whole]
+        return httpx.Response(200, json={"other_flights": rows})
+    return handler
+
+
+NONSTOP = itin(seg("DL1", "BOS", "DEN", "2038-01-08T07:00", "2038-01-08T12:00"))
+ONE_STOP = itin(seg("DL7", "BOS", "ORD", "2038-01-08T07:00", "2038-01-08T09:00"),
+                seg("DL8", "ORD", "DEN", "2038-01-08T10:00", "2038-01-08T12:00"))
+
+
+def test_a_flight_with_a_stop_is_checked_against_the_whole_list():
+    for flight, expected in ((ONE_STOP, ["whole"]), (NONSTOP, ["first"])):
+        asked = []
+        v = verify_offer(offer(flight, price=200), client(two_lists(asked)), carry_on_required=False)
+        assert v.status == VerifyStatus.VERIFIED and asked == expected and v.calls == 2
+
+
+def test_a_list_already_paid_for_is_used_whichever_it_is():
+    from flightlens.verify.serpapi import WHOLE_LIST, SerpApiClient
+    asked = []
+
+    def everything(request):
+        if "booking_token" in request.url.params:
+            return two_lists([])(request)
+        asked.append(1)
+        return httpx.Response(200, json={"other_flights": [
+            _row("DL 1", "BOS", "DEN", "2038-01-08 07:00", "2038-01-08 12:00", "booking_token", "B")]})
+    c = SerpApiClient(KEY, http=httpx.Client(transport=httpx.MockTransport(everything)), cache=Kept())
+    c.flights(departure_id="BOS", arrival_id="DEN", outbound_date="2038-01-08", type="2", **WHOLE_LIST)
+    assert verify_offer(offer(NONSTOP, price=200), c, carry_on_required=False).status == VerifyStatus.VERIFIED
+    assert len(asked) == 1
+
+
+def test_a_flight_missing_from_the_short_retry_is_unknown_not_gone():
+    asked = []
+    v = verify_offer(offer(ONE_STOP, price=200), client(two_lists(asked, hidden_empty=True)), carry_on_required=False)
+    assert asked == ["whole", "fresh"] and v.status == VerifyStatus.SOURCE_ERROR

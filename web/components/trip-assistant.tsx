@@ -2,20 +2,54 @@
 import { RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { jumpTo } from "@/components/changed";
 import { Button, Pill } from "@/components/kit";
-import { api, ApiError } from "@/lib/api";
+import { Mood, Sun } from "@/components/sun";
+import { api, ApiError, Tour } from "@/lib/api";
 import { plural } from "@/lib/format";
-import { Change, FormState, getField, inForm, label, putField, same, show } from "@/lib/trip-fields";
+import { Change, FormState, getField, inForm, label, putField, same, show, withTimes } from "@/lib/trip-fields";
 
 type Answer = { left_percent: number | null; reply: string; changes: Record<string, unknown>; rejected: { field: string; reason: string }[]; suggestions: string[] };
 type Message = { role: "user" | "assistant"; content: string; filled?: Change[]; kept?: string[]; rejected?: string[]; suggestions?: string[] };
 
-// Tab (or the first card) puts the example in the box to edit; the questions are sent as they are.
-const EXAMPLE = {
-  new: "Long weekend in Denver in March, leaving Friday after work and back Sunday or Monday, nonstop, under $300",
-  edit: "Make it nonstop only, and leave after 5 PM on the way out",
-};
-const QUESTIONS = ["What’s still missing?", "Which dates will this search?", "How are flights ranked?", "What does an automatic search do?"];
+// An example goes in the box to edit first (Tab takes the one shown there); the prompts are sent as they are.
+const EXAMPLES = [
+  { title: "A long weekend", text: "Long weekend in Denver in March, leaving Friday after work and back Sunday or Monday, nonstop, under $300" },
+  { title: "Several stops", text: "Denver for 3 nights, then Seattle for 2, leaving the first Friday in May after work" },
+];
+const EDIT = "Make it nonstop only, and leave after 5 PM on the way out";
+
+/** What to offer for the trip in the form, leaving out what it already does. */
+function prompts({ tour, destination, prefs, outbound }: FormState): string[] {
+  const timed = [outbound.depart_between, outbound.arrive_between].some((w) => w?.start || w?.end);
+  const offers: [string, boolean][] = tour ? [
+    ["Any order, if it’s cheaper", !tour.any_order],
+    ["No overnight flights", ![tour.there, tour.between, tour.home].every((leg) => leg?.arrive_same_day)],
+    ["Stay longer somewhere", true],
+  ] : [
+    ["Nonstop only", !!destination && prefs.max_stops > 0],
+    ["Leave after 5 PM", !!destination && !timed],
+    ["Add another stop", !!destination],
+  ];
+  return [...offers.filter(([, on]) => on).map(([text]) => text), "How do you pick the best flights?"];
+}
 const dateFields = ["date_mode", "dates.start", "dates.end", "dates.patterns", "dates.pairs"];
+
+const SUNSET = 240;  // ms, as in globals.css
+
+/** The way into the chat, beside the form's title. It keeps its place while the chat is open, so the form doesn't move up.
+ *  `back`: the chat was closed, so the sun comes up here again. */
+export function Invitation({ editing, open, back, onOpen }: { editing: boolean; open: boolean; back: boolean; onOpen: () => void }) {
+  const button = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (back) button.current?.focus({ preventScroll: true }); }, [back]);
+  return (
+    <button ref={button} type="button" className="invitation" inert={open} onClick={onOpen}>
+      <Sun size={36} rising={back} />
+      <span>
+        <span className="block font-medium">{editing ? "Tell me what to change" : "Tell me about your trip"}</span>
+        <span className="block text-sm text-muted">Fill in with AI</span>
+      </span>
+    </button>
+  );
+}
 
 /** Chat beside the trip form. The form owns the state: it is read fresh for every message, answers are
  *  merged into what is on screen when they arrive, and a field edited in the meantime keeps the edit. */
@@ -54,10 +88,18 @@ export function TripAssistant({ open, onClose, form, live, editing, ready, left,
   }, [text, open, messages.length]);
 
   const out = left === 0;
-  const example = messages.length ? null : EXAMPLE[editing ? "edit" : "new"];
-  const fillExample = () => { if (example) { setText(example); input.current?.focus(); } };
+  const example = messages.length ? null : editing ? EDIT : EXAMPLES[0].text;
+  const offered = prompts(form);
+  const fill = (words: string) => { setText(words); input.current?.focus(); };
+  const [closing, setClosing] = useState(false);
+  useEffect(() => {
+    if (!closing) return;
+    const t = setTimeout(() => { setClosing(false); onClose(); }, SUNSET);
+    return () => clearTimeout(t);
+  }, [closing, onClose]);
+  const close = () => { if (matchMedia("(prefers-reduced-motion: reduce)").matches) onClose(); else setClosing(true); };
   const goTo = (field: string) => {
-    if (!matchMedia("(min-width: 64rem)").matches) onClose();  // on a phone the chat covers the form
+    if (!matchMedia("(min-width: 64rem)").matches) close();  // on a phone the chat covers the form
     jumpTo(field);
   };
 
@@ -72,18 +114,21 @@ export function TripAssistant({ open, onClose, form, live, editing, ready, left,
       const recent = history.slice(-31);  // always odd, so it starts and ends with the user
       const a = await api<Answer>("/api/trip-assistant", {
         method: "POST", signal: abort.signal,
-        body: JSON.stringify({ form: sent, editing, messages: recent.map((m) => ({ role: m.role, content: (m.content || "OK").slice(0, 4000) })) }),
+        body: JSON.stringify({ form: sent, editing, messages: recent.map((m) => ({ role: m.role, content: (m.content || "OK").slice(0, 4000),
+          replaced: Object.fromEntries((m.filled ?? []).map((c) => [c.field, c.from ?? null])) })) }),
       });
       onLeft(a.left_percent);
       const now = live.current ?? sent;
       const wouldSwitchMode = a.changes.date_mode !== undefined && a.changes.date_mode !== now.date_mode;
       const keepDates = now.date_mode !== sent.date_mode || (wouldSwitchMode && !same(now.dates, sent.dates));
+      const keepStops = !now.tour !== !sent.tour;  // stops were added or removed by hand meanwhile, and the answer is about the form before that
       const filled: Change[] = [], kept: string[] = [];
       let next = now;
-      for (const [field, value] of Object.entries(a.changes)) {
+      for (const [field, sentValue] of Object.entries(a.changes)) {
+        const value = field === "tour" && sentValue ? withTimes(sentValue as Tour) : sentValue;
         const from = getField(now, field);
         if (same(from, value)) continue;
-        if ((keepDates && dateFields.includes(field)) || !same(from, getField(sent, field))) {
+        if (keepStops || (keepDates && dateFields.includes(field)) || !same(from, getField(sent, field))) {
           kept.push(label(field));
           continue;
         }
@@ -110,15 +155,17 @@ export function TripAssistant({ open, onClose, form, live, editing, ready, left,
   };
 
   const last = messages.at(-1);
+  const mood: Mood = busy ? "thinking" : unsent || last?.role !== "assistant" ? "waiting" : last.suggestions?.length ? "asking" : last.filled?.length ? "happy" : "waiting";
   return (
-    <aside aria-label="Trip assistant" className={`assistant ${open ? "" : "hidden"}`}>
+    <aside aria-label="Trip assistant" className={`assistant ${open ? "" : "hidden"} ${closing ? "closing" : ""}`}>
       <div className="assistant-panel">
       <div className="flex items-center justify-between gap-2.5 border-b border-line px-4 py-3.5">
-        <div className="min-w-0">
+        <Sun size={40} mood={mood} rising />
+        <div className="min-w-0 flex-1">
           <h2>Trip assistant</h2>
           <p className="text-sm text-muted">{busy ? "Thinking…" : left === null ? "Sees your form as you edit it" : `${left}% of this month’s AI help left`}</p>
         </div>
-        <Button className="!px-3 !py-1.5 text-sm" onClick={onClose}>Close</Button>
+        <Button className="!px-3 !py-1.5 text-sm" onClick={close}>Close</Button>
       </div>
 
       <div ref={scroller} className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden scroll-smooth p-4 motion-reduce:scroll-auto" aria-live="polite">
@@ -127,8 +174,8 @@ export function TripAssistant({ open, onClose, form, live, editing, ready, left,
             <h2 className="mt-2">{editing ? "What should change?" : "Where to next?"}</h2>
             <p className="text-muted">Describe the trip and I’ll fill in the form. Nothing is saved until you press Save trip.</p>
             {left !== null && <p className="text-sm text-muted">Your messages and this form are sent to OpenAI. FlightLens’s owner sees how much you use, not what you write.</p>}
-            <button type="button" className="starter" onClick={fillExample}><span className="block font-medium">Start from an example</span><span className="block text-sm text-muted">{example}</span></button>
-            {QUESTIONS.map((q) => <button key={q} type="button" className="starter" disabled={out} onClick={() => send(q)}>{q}</button>)}
+            {!editing && EXAMPLES.map((e) => <button key={e.title} type="button" className="starter" onClick={() => fill(e.text)}><span className="block font-medium">{e.title}</span><span className="block text-sm text-muted">{e.text}</span></button>)}
+            {offered.map((q) => <button key={q} type="button" className="starter" disabled={out} onClick={() => send(q)}>{q}</button>)}
           </>
         )}
         {messages.map((m, i) => m.role === "user" ? <p key={i} className="said rise">{m.content}</p> : (
@@ -159,7 +206,7 @@ export function TripAssistant({ open, onClose, form, live, editing, ready, left,
       <form className="border-t border-line px-4 py-3" onSubmit={(e) => { e.preventDefault(); send(); }}>
         {messages.length > 0 && (
           <div className="mb-2 flex gap-1.5 overflow-x-auto p-0.5 [scrollbar-width:none]">
-            {QUESTIONS.map((q) => <Pill key={q} on={false} aria-pressed={undefined} className="shrink-0 !px-2.5 !py-1 text-xs" onClick={() => send(q)} disabled={busy || out}>{q}</Pill>)}
+            {offered.map((q) => <Pill key={q} on={false} aria-pressed={undefined} className="shrink-0 !px-2.5 !py-1 text-xs" onClick={() => send(q)} disabled={busy || out}>{q}</Pill>)}
           </div>
         )}
         <textarea ref={input} rows={2} maxLength={4000} aria-label="Message" value={text} className="input block max-h-[40vh] resize-none"
@@ -168,7 +215,7 @@ export function TripAssistant({ open, onClose, form, live, editing, ready, left,
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); }
             // Only in an empty box, so Tab still moves on once there is text (Shift+Tab always does).
-            if (e.key === "Tab" && !e.shiftKey && example && !text) { e.preventDefault(); fillExample(); }
+            if (e.key === "Tab" && !e.shiftKey && example && !text) { e.preventDefault(); fill(example); }
           }} />
         <div className="mt-2 flex items-center justify-between gap-2">
           <span className="text-sm text-muted">Shift+Enter for a new line</span>

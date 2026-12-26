@@ -58,6 +58,15 @@ def flight_code(serp_flight_number: str) -> str:
     return re.sub(r"\s+", "", serp_flight_number)
 
 
+# Google's "View more flights" (docs/providers.md, 2026-12-26). Its first page has every nonstop but few flights with a stop, and
+# the whole list ends at the 300 cheapest, which can leave out a dear nonstop. So each is asked for what only it is sure to have.
+WHOLE_LIST = {"show_hidden": "true"}
+
+
+def listed(data: dict) -> list[dict]:
+    return (data.get("best_flights") or []) + (data.get("other_flights") or [])
+
+
 def new_http() -> httpx.Client:
     return httpx.Client(timeout=60)
 
@@ -101,6 +110,10 @@ class SerpApiClient:
         if self._cache is not None:
             self._cache.put(key, data)  # the cache ignores empty results
         return data
+
+    def cached(self, **params) -> dict | None:
+        """An answer already paid for, if there is one."""
+        return self._cache.get(cache_key(params)) if self._cache is not None else None
 
     def _request(self, params: dict) -> dict:
         if self.max_calls is not None and self.calls >= self.max_calls:

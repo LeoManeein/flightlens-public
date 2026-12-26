@@ -34,3 +34,13 @@ def test_latest_run_offers_round_trip_through_storage(tmp_path):
     run_id, _, offers = store.latest_run("test")
     assert run_id == 1 and offers and offers == sorted(offers, key=lambda o: o.price)
     assert len({(o.key, o.ticketing) for o in offers}) == len(offers)
+
+
+def test_paid_answers_too_old_to_use_are_removed(tmp_path):
+    from datetime import timedelta
+    s = Store(tmp_path / "x.db")
+    c = s.serp_cache(timedelta(hours=3))
+    c.put("old", {"best_flights": [1]})
+    s.db.execute("UPDATE serp_cache SET fetched_at = '2026-01-01T00:00:00'")
+    c.put("new", {"best_flights": [2]})
+    assert [r[0] for r in s.db.execute("SELECT key FROM serp_cache")] == ["new"] and c.get("new") == {"best_flights": [2]}

@@ -20,12 +20,13 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 from flightlens import accounts, keys
+from flightlens.alerts import NullNotifier, money
 from flightlens.budget import BudgetSettings, BudgetStatus, budget_status
 from flightlens.carry_on import CarryOnRules
 from flightlens.config import WINDOWS, TripConfig
 from flightlens.dates import expand_date_pairs
 from flightlens.filters import Evaluation, evaluate_offer
-from flightlens.models import CashOffer
+from flightlens.models import CashOffer, Itinerary
 from flightlens.providers.serpapi_provider import SerpApiProvider
 from flightlens.search import NOT_SEARCHED, RETRY_AFTER_S, PairStatus, TripSearchResult, plan_paid, run_trip_search
 from flightlens.storage import Store
@@ -224,11 +225,12 @@ def save_serpapi_key(paths: Paths, key: str) -> dict:
 
 
 def remove_friend(paths: Paths) -> bool:
-    """End a friend's access and delete their saved key. Their trips are kept."""
+    """End a friend's access, delete their saved key and turn their emails off. Their trips are kept."""
     with _ACCESS:
         if not accounts.remove(paths, paths.person):
             return False
         keys.forget(open_store(paths))
+        open_store(paths).put_setting("email_alerts", {})  # off, and asked again if they are invited back
         return True
 
 
@@ -309,11 +311,12 @@ def one_way_evaluations(store: Store, trip: TripConfig, paths: Paths, run_id: in
 
 
 def tour_prices(store: Store, trip: TripConfig, paths: Paths, checked: bool = True, recent: int | None = None,
-                dearer: bool = False) -> TourPrices:
-    """A trip with several stops, priced from its stored searches. `checked`: with the airlines' prices still current."""
+                dearer: bool = False, sure: bool = False, valid: timedelta = CHECK_WINDOW) -> TourPrices:
+    """A trip with several stops, priced from its stored searches. `checked`: with the airlines' prices still current, which
+    is for as long as `valid`."""
     from flightlens.flights import oneway_checks
-    since = (datetime.now() - CHECK_WINDOW).isoformat(timespec="seconds")
-    return TourPrices(store, trip, rules(paths), oneway_checks(store, trip.name, since) if checked else None, recent, dearer)
+    since = (datetime.now() - valid).isoformat(timespec="seconds")
+    return TourPrices(store, trip, rules(paths), oneway_checks(store, trip.name, since) if checked else None, recent, dearer, sure)
 
 
 def tour_evaluations(store: Store, trip: TripConfig, paths: Paths) -> list[list[Evaluation]]:
@@ -438,6 +441,69 @@ def alert_baseline(store: Store, trip: TripConfig, now: datetime) -> tuple[float
     return (beat["price"] if beat else None), previous
 
 
+def confirmed_total(store: Store, trip: TripConfig, paths: Paths, now: datetime) -> dict | None:
+    """The lowest total of a trip with several stops with every ticket confirmed by the airlines, for its alerts. A check
+    counts for as long as scheduled runs reuse it: they ask again only about the flights whose price moved. `needs` is what
+    the trip asks for, because the totals of two different trips don't compare."""
+    import json as _json
+
+    from flightlens.airports import place
+    from flightlens.alerts import Choice
+    from flightlens.links import booking_links
+    from flightlens.watch import flights_text
+    valid = max(CHECK_WINDOW, timedelta(days=min(trip.monitor.recheck_after_days, 365)))
+    best = tour_prices(store, trip, paths, recent=1, sure=True, valid=valid).best(day=now.date())
+    if not best or not best.tickets or best.plan.leave < now.date():
+        return None
+    if best.short and (page := tour_prices(store, trip, paths, recent=1, valid=valid).best(day=now.date())) and not page.short:
+        return None  # only until the flights that don't cut a stay short are confirmed
+    leave, back = best.plan.leave, best.plan.back
+    stays = ", ".join(f"{(at := place(trip.tour.places[i].place))['city'] or at['code']} {n}"
+                      for i, n in zip(best.plan.order, best.stays, strict=True))
+    oldest = datetime.fromisoformat(min(f.check["checked_at"] for f in best.tickets))
+    lines = [f"{leave:%b} {leave.day} to {back:%b} {back.day}. Nights: {stays}"]
+    if best.short:
+        lines.append("A stay is shorter than you asked for, because of when the flights land")
+    for f in best.tickets:
+        [link] = booking_links(f.offer)
+        lines.append(f"{money(f.price)}  [{link['label']}]({link['url']})" + (f"  {f.check['fares']}" if f.check["fares"] else ""))
+    lines.append(f"Separate tickets. Oldest airline price: {oldest:%b} {oldest.day}, {oldest:%H:%M}")
+    choice = Choice(price=best.price, dates=f"{day_text(leave)} to {day_text(back)}",
+                    notes=[f"Nights: {stays}", *(lines[1:2] if best.short else []), lines[-1]],
+                    flights=[_tour_card(f) for f in best.flights if f])
+    rules_now = trip.prefs.model_dump(mode="json", exclude={"pto_day_cost", "extra_day_value"})
+    return {"key": " / ".join(flights_text(f.offer) for f in best.tickets), "price": best.price, "tickets": len(best.tickets),
+            "depart": leave.isoformat(), "ret": back.isoformat(), "lines": lines, "choice": choice, "order": best.plan.order,
+            "needs": _json.dumps([sorted(trip.origins), trip.tour.model_dump(mode="json"), rules_now, best.short], sort_keys=True)}
+
+
+def tour_beat(store: Store, trip: TripConfig, total: dict, now: datetime) -> float | None:
+    """The price to beat of a trip with several stops: the lowest total confirmed lately, or else on the last day that had one."""
+    from flightlens.watch import price_to_beat
+    rows = [{"verified_price": r["price"], "sellers": None, "checked_at": r["at"], "depart": r["depart"], "ret": r["ret"],
+             "flights": r["flights"]} for r in store.tour_totals(trip.name)
+            if r["needs"] == total["needs"] and r["depart"] >= now.date().isoformat()]
+    beat = price_to_beat([], rows, now, weekly=trip.monitor.enabled and trip.monitor.weekday is not None, or_last=True)
+    return beat and beat["price"]
+
+
+def remember_total(store: Store, trip: TripConfig, paths: Paths, total: dict, beat: float | None, failures: list[str],
+                   now: datetime, sends: bool) -> None:
+    """Keep a run's confirmed total for the next one to compare with. Left out: one whose message wasn't sent, so it is tried
+    again (`sends`: messages are set up and on), and a higher one from a run that couldn't check everything. The usual price
+    would look like a drop after that."""
+    from flightlens.alerts import AlertEngine
+    from flightlens.watch import option_key
+    lower = beat is not None and total["price"] < beat
+    if lower and sends:
+        key = f"deal:{trip.name}:{option_key(total['depart'], total['ret'], total['key'])}"
+        if AlertEngine(store, None, min_drop=trip.monitor.alert_min_drop)._fresh(key, total["price"]):
+            return
+    n = tour_prices(store, trip, paths, checked=False, recent=1).counts()
+    if lower or not failures and not n["failed"] + n["limited"] + n["missing"]:
+        store.save_tour_total(trip.name, now, total)
+
+
 def date_old_alerts(store: Store, trip: str) -> None:
     """Alerts were once remembered by flight numbers alone. Give each the dates of the check it was sent for, so it
     neither repeats nor silences the same flights on other dates."""
@@ -460,24 +526,187 @@ def discord_url(paths: Paths) -> str:
     return _owner_secret(paths, "DISCORD_WEBHOOK_URL")
 
 
+def _email_sender(paths: Paths) -> tuple[str, str]:
+    """The owner's Resend key and the address alerts come from. Friends only get emails sent with them (`email_notifier`)."""
+    owner = replace(paths, person="")
+    return _owner_secret(owner, "RESEND_API_KEY"), _owner_secret(owner, "FLIGHTLENS_EMAIL_FROM")
+
+
+def email_alerts_status(paths: Paths) -> dict:
+    """Whether someone can get alerts by email, whether they turned them on, and where they go. A friend's only go to the
+    address they were invited with. The owner's go where they said, never on their own to the address they sign in with."""
+    from flightlens import email_alerts
+    saved = open_store(paths).get_setting(email_alerts.SETTING, {})
+    to = saved.get("to")
+    if paths.person:
+        to = next((p["email"] for p in accounts.people(paths) if p["id"] == paths.person), None)
+    return {"available": bool(to or not paths.person) and all(_email_sender(paths)), "on": bool(saved.get("on") and to), "to": to,
+            "answered": "on" in saved}
+
+
+def set_email_alerts(paths: Paths, on: bool, to: str | None = None) -> None:
+    """`to`: the owner's only."""
+    from flightlens import email_alerts
+    store = open_store(paths)
+    store.put_setting(email_alerts.SETTING, store.get_setting(email_alerts.SETTING, {}) | {"on": on} | ({"to": to} if to else {}))
+
+
+_TESTING = threading.Lock()
+
+
+def may_test_email(paths: Paths, today: date) -> bool:
+    """Counts someone's test emails. Everyone shares one daily limit at Resend."""
+    from flightlens import email_alerts
+    with _TESTING:
+        store = open_store(paths)
+        saved, day = store.get_setting(email_alerts.SETTING, {}), today.isoformat()
+        sent = saved.get("tests", {}).get(day, 0)
+        if sent >= email_alerts.TESTS_A_DAY:
+            return False
+        store.put_setting(email_alerts.SETTING, saved | {"tests": {day: sent + 1}})
+        return True
+
+
+def email_notifier(paths: Paths):
+    from flightlens.email_alerts import EmailNotifier
+    status = email_alerts_status(paths)
+    if not (status["available"] and status["on"]):
+        return NullNotifier()
+    return EmailNotifier(*_email_sender(paths), status["to"], os.environ.get("FLIGHTLENS_PUBLIC_URL") or "")
+
+
 def notifier_for(paths: Paths):
-    from flightlens.alerts import DiscordNotifier, NullNotifier
+    """Where problems go: the owner's Discord. A friend has only their own email, if they turned that on."""
+    from flightlens.alerts import DiscordNotifier
+    if paths.person:
+        return email_notifier(paths)
     url = discord_url(paths)
     return DiscordNotifier(url) if url else NullNotifier()
 
 
+def alerts_for(paths: Paths):
+    """Where a trip's alerts go. The owner's flight prices go to their email once it is on, and Discord keeps the problems."""
+    from flightlens.alerts import ByKind
+    problems = notifier_for(paths)
+    if paths.person or isinstance(mail := email_notifier(paths), NullNotifier):
+        return problems
+    return ByKind(mail, mail if isinstance(problems, NullNotifier) else problems)
+
+
+def tell_email_failed(paths: Paths, why: str, now: datetime) -> None:
+    """The owner hears on Discord, once a day, that their own flight emails aren't arriving."""
+    from flightlens.alerts import Alert
+    store, key = open_store(paths), f"email:{now.date().isoformat()}"
+    alert = Alert(kind="failure", title="⚠️ A flight alert email wasn't sent",
+                  lines=[f"{why}. It is tried again at the trip's next search."])
+    if store.alert_state(key) is None and notifier_for(paths).send(alert):
+        store.record_alert(key, "email_failure", None, None, alert.title, now)
+
+
+def airline_name(code: str) -> str:
+    from fli.models import Airline
+    known = Airline.__members__.get(code) or Airline.__members__.get(f"_{code}")
+    return known.value if known else code
+
+
+def day_text(d: date) -> str:
+    return f"{d:%a, %b} {d.day}"
+
+
+def flight_card(it: Itinerary, **ticket):
+    """One flight for an alert's email. Times are local to each airport."""
+    from flightlens.airports import place
+    from flightlens.alerts import Flight
+    a, b = (place(x)["city"] or x for x in (it.origin, it.destination))
+    later = (it.arrive.date() - it.depart.date()).days
+    lands = f"{it.arrive:%-I:%M %p}" + (f" {'the next day' if later == 1 else day_text(it.arrive)}" if later else "")
+    names = " + ".join(f"{airline_name(s.carrier)} {s.flight_number}" for s in it.segments)
+    via = ", ".join(s.destination for s in it.segments[:-1])
+    stops = f"{it.stops} stop{'s' if it.stops > 1 else ''} ({via})" if via else "nonstop"
+    return Flight(label=f"{a} to {b}", when=f"{day_text(it.depart)}, {it.depart:%-I:%M %p} to {lands}", about=f"{names}, {stops}", **ticket)
+
+
+def _tour_card(f):
+    """A flight of a trip with several stops. The two flights of a round trip share a ticket, shown on the first of them."""
+    from flightlens.links import booking_links
+    if f.side:
+        return flight_card(f.it, fares="Same round-trip ticket as the first flight")
+    both = "Round-trip ticket, both flights" if len(f.offer.itineraries) > 1 else ""
+    return flight_card(f.it, price=f.price, fares=". ".join(x for x in (f.check["fares"], both) if x), url=booking_links(f.offer)[0]["url"])
+
+
+def _choice(v: Verification):
+    from flightlens.alerts import Choice
+    from flightlens.links import booking_links
+    its, links = v.offer.itineraries, booking_links(v.offer)
+    leave, back = its[0].depart.date(), its[-1].depart.date()
+    split = len(links) == len(its) and len(its) > 1
+    return Choice(price=v.price, dates=day_text(leave) + (f" to {day_text(back)}" if len(its) > 1 else ""),
+                  nights=(back - leave).days if len(its) > 1 else None, fares=v.fares,
+                  flights=[flight_card(it, url=links[i]["url"] if split else None) for i, it in enumerate(its)],
+                  notes=["Two separate tickets"] if split else [], url=None if split else links[0]["url"])
+
+
+HISTORY_DAYS = 30
+
+
+def price_history(store: Store, trip: TripConfig, total: dict | None, now: datetime) -> dict:
+    """Earlier prices for an alert's email: one a day, the last found that day. Only one kind of price at a time: search
+    prices and airline prices don't compare."""
+    from flightlens.alerts import Past
+    from flightlens.summary import run_prices
+    if total:
+        kind = "Lowest total the airlines confirmed, by day"
+        rows = [(r["at"], r["price"]) for r in store.tour_totals(trip.name) if r["needs"] == total["needs"]]
+        rows.append((now.isoformat(), total["price"]))
+    else:
+        runs = run_prices(store.db, trip.name, trip.monitor.recheck_after_days, store.runs_for(trip))
+        kind, rows = "Lowest price the airlines confirmed, by day", [(r["at"], r["confirmed"]) for r in runs]
+        if len({at[:10] for at, price in rows if price is not None}) < 2:
+            kind = "Lowest price in each day's search, before the airline confirms it"
+            rows = [(r["at"], r["price"]) for r in runs]
+    days = {at[:10]: price for at, price in rows if price is not None}
+    return {"history_of": kind, "history": [Past(on=date.fromisoformat(day), price=price)
+                                            for day, price in sorted(days.items())[-HISTORY_DAYS:]]}
+
+
+def alert_about(store: Store, trip: TripConfig, total: dict | None, now: datetime) -> dict:
+    from flightlens.airports import place
+
+    def city(x: str) -> str:
+        return (at := place(x))["city"] or at["code"]
+    route = f"{city(trip.origin)} to {city(trip.destination)}"
+    if total:
+        stops = list(dict.fromkeys(city(trip.tour.places[i].place) for i in total["order"]))
+        route = " and ".join(x for x in (", ".join(stops[:-1]), stops[-1]) if x)
+    return {"route": route, **price_history(store, trip, total, now)}
+
+
 def run_alerts(store: Store, trip: TripConfig, vs: list[Verification], beat: float | None, previous: dict[str, float],
-               failures: list[str], notifier, now: datetime) -> list:
+               failures: list[str], notifier, now: datetime, total: dict | None = None) -> list:
+    """`total`: what a trip with several stops costs in all (confirmed_total), instead of `vs`."""
     from flightlens.alerts import AlertEngine
     from flightlens.links import booking_links
     from flightlens.watch import flights_text, matches_watch
+    confirmed = [v for v in vs if v.status == VerifyStatus.VERIFIED]
     checks = [{"key": flights_text(v.offer), "price": v.price, "fares": v.fares,
                "depart": v.offer.itineraries[0].depart.date().isoformat(), "ret": v.offer.itineraries[-1].depart.date().isoformat(),
                "watched": any(matches_watch(v.offer, w) for w in trip.watch), "links": booking_links(v.offer)}
-              for v in vs if v.status == VerifyStatus.VERIFIED]
+              for v in confirmed]
+    if total:
+        checks = [total]
+    about = None
+    if checks:
+        try:
+            if not total:
+                for c, v in zip(checks, confirmed, strict=True):
+                    c["choice"] = _choice(v)
+            about = alert_about(store, trip, total, now)
+        except Exception as e:  # noqa: BLE001 — the price matters more than its layout
+            log.warning("an alert goes out without its price history: %s", type(e).__name__)
     engine = AlertEngine(store, notifier, public_url=os.environ.get("FLIGHTLENS_PUBLIC_URL"), min_drop=trip.monitor.alert_min_drop)
     return engine.process(trip.name, checks=checks, beat=beat, target=trip.target_price, failures=failures,
-                          now=now, previous=previous)
+                          now=now, previous=previous, about=about)
 
 
 def _first_per_watch(trip: TripConfig, evals: list[Evaluation]) -> list[Evaluation]:
@@ -540,6 +769,7 @@ def person_status(paths: Paths) -> dict:
             "has_key": has_key}
 
 
+EMAIL_PROBLEM = "alert email not sent: "
 _TELLING = threading.Lock()  # two runs that fail together send one message
 
 
@@ -556,7 +786,8 @@ def tell_owner(paths: Paths, job_id: int, now: datetime) -> None:
             if not problem or not email or store.alert_state(key) is not None:
                 return
             url = os.environ.get("FLIGHTLENS_PUBLIC_URL")
-            alert = Alert(kind="failure", title=f"⚠️ {email}: a search failed", lines=problem.splitlines()[:5],
+            what = "an alert email wasn't sent" if problem.startswith(EMAIL_PROBLEM) else "a search failed"
+            alert = Alert(kind="failure", title=f"⚠️ {email}: {what}", lines=problem.splitlines()[:5],
                           url=f"{url.rstrip('/')}/admin" if url else None)
             if notifier_for(owner).send(alert):
                 store.record_alert(key, "friend_failure", None, None, alert.title, now)
@@ -715,12 +946,22 @@ def _run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: i
                     pass
                 if any(v.status == VerifyStatus.SOURCE_ERROR for v in vs):
                     status = "partial"
+        total = confirmed_total(store, trip, paths, now()) if trip.tour and kind in ("verify", "track") else None
+        if trip.tour:
+            beat = tour_beat(store, trip, total, now()) if total else None
+        n = None
         if trip.monitor.alerts:
-            n = notifier or notifier_for(paths)
+            n = notifier or alerts_for(paths)
             deals = [] if trip.tour else [v for v in vs if len(v.offer.itineraries) == 2]
-            sent = run_alerts(store, trip, deals, beat, previous, failures, n, now())
+            sent = run_alerts(store, trip, deals, beat, previous, failures, n, now(), total)
             if sent:
                 parts.append("alert sent: " + "; ".join(a.title for a in sent))
+            if why := getattr(n, "failed", None):
+                problems.append(EMAIL_PROBLEM + why)
+                if not paths.person:
+                    tell_email_failed(paths, why, now())
+        if total:
+            remember_total(store, trip, paths, total, beat, failures, now(), trip.monitor.alerts and not isinstance(n, NullNotifier))
         store.finish_job(job_id, status, "; ".join(parts) or "nothing to do", calls, run_id,
                          "\n".join(dict.fromkeys(without_trip(trip, p) for p in problems)) or None)
     except Exception as e:  # recorded on the job; the scheduler keeps going

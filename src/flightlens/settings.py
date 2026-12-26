@@ -5,11 +5,12 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 from flightlens.config import MonitorConfig, TripConfig, TripPrefs, split_airports
+from flightlens.email_alerts import SETTING as EMAIL_ALERTS
 from flightlens.keys import SETTING as SERPAPI_KEY
 from flightlens.storage import Store
 
 BUNDLE_VERSION = 1
-NOT_EXPORTED = {"provider_usage", SERPAPI_KEY}  # machine state and secrets, not preferences
+NOT_EXPORTED = {"provider_usage", SERPAPI_KEY, EMAIL_ALERTS}  # machine state, secrets and what each person agreed to
 
 
 class Defaults(BaseModel):

@@ -37,7 +37,8 @@ From live testing in December 2026. The fixtures in `tests/fixtures/` follow the
   connection. Google probably treats data-center addresses differently; not confirmed.
 - The blank answer arrives where results go, so Fli took it for results and skipped its retry. `fli_provider.py` treats
   flight lists it can't read as no answer, so Fli retries. If that fails it stays a `SOURCE_ERROR`.
-- Fix: searches run on a home computer when one is connected (`home.py`). Otherwise the server searches by itself.
+- Fix: searches run on a home computer when one is connected (`home.py`). A hosted server never contacts Google itself: without the
+  home computer, scheduled searches use the SerpApi backup, within its limit.
 
 ### Several airports in one search
 
@@ -56,11 +57,23 @@ From live testing in December 2026. The fixtures in `tests/fixtures/` follow the
 ## SerpApi quirks (seen live 2026-12-05)
 
 - Adding `stops` + `show_hidden` made some queries return **no results** for flights that
-  exist. FlightLens sends plain queries and matches flights itself.
+  exist. FlightLens never sends `stops` and matches flights itself.
 - Google sometimes returns an empty result, and SerpApi **caches it for about 1 hour**. A retry
   with `no_cache=true` usually succeeds, so FlightLens retries once. An empty result after the
   retry is a SOURCE_ERROR, never "no flights".
 - Repeating a cached query is free, but `no_cache` retries cost a search.
+
+## Google's first page is not the whole list (2026-12-26)
+
+- The search page lists about 9 flights until "View more flights" is pressed, and Fli reads the page as first shown: 9 of 126
+  flights in one test. All nonstops were there; most flights with a stop weren't.
+- Pressing the button adds `tfu=EgYIABABGAA` to the address. `fli_provider.py` adds it to every page: still one request per page, and
+  the same prices.
+- The whole list stops at the 300 cheapest flights, which can leave out dear nonstops on busy routes. A full list is followed by one for
+  fewer stops. Some dear flights with a stop can still be missing.
+- SerpApi's `show_hidden` is the same button. On one route it gave exactly the same flights and prices as the free search. Paid
+  searches use it when stops are allowed. They also end at 300, and FlightLens doesn't pay for a second list.
+- A round trip asks for returns for only the 5 cheapest departures that fit the trip's rules.
 
 ## What the first seller check showed
 

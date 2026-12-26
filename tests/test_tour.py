@@ -53,8 +53,9 @@ class Fares:
                 rows.append(offer(itin(flight), price=price))
         return SearchOutcome.success(self.name, "one_way", query, rows)
 
-    def search_round_trip(self, origin, dest, out, back, *, max_stops):
+    def search_round_trip(self, origin, dest, out, back, *, max_stops, out_leg=None, ret_leg=None, prefs=None):
         self.asked.append((origin, dest, out.isoformat(), back.isoformat()))
+        self.legs = out_leg, ret_leg
         if "all" in self.fail or "round" in self.fail:
             return SearchOutcome.failure(self.name, "round_trip", {}, "HTTP 429")
         there, home = ((datetime.fromisoformat(f"{day}T09:00"), a, b) for day, a, b in ((out, origin, dest), (back, dest, origin)))
@@ -562,7 +563,7 @@ def test_a_confirmed_flight_is_not_swapped_for_a_cheaper_unconfirmed_one(app, se
     assert leg["price"] == 160 and leg["picked"].startswith("DL18") and min(o["price"] for o in leg["options"]) == 150
 
 
-def test_a_round_trip_is_confirmed_once_and_not_alerted_on(app, seller):
+def test_a_round_trip_is_confirmed_once(app, seller):
     c, search = app
     search(Fares(both=150), body(("DEN", 5), ("SEA", 4), ("DEN", 3)), kind="track")
     assert sorted(len(o.itineraries) for o in seller[0]) == [1, 1, 2]
@@ -772,20 +773,99 @@ def test_a_total_with_one_unconfirmed_flight_is_not_confirmed(app, seller):
     assert t["best"]["price"] == 460 and not t["best"]["confirmed"]
 
 
-def test_only_failures_are_alerted_on(app, seller, monkeypatch):
-    from test_alerts import Capture
-    c, search = app
-    n = Capture()
-    monkeypatch.setattr(services, "notifier_for", lambda paths: n)
-    trip = body(*FIXED) | {"target_price": 1000}
-    search(Fares(), trip, kind="track")
-    assert n.sent == []
-    search(Fares(fail=[("SEA", "MIA", "2038-02-15")]), kind="track")
-    assert [a.kind for a in n.sent] == ["failure"]
-
-
 def test_a_trip_without_stops_is_saved_as_before():
     """After a rollback, the version before this one must still be able to read it."""
     t = make(*LOOP)
     assert "tour" in t.to_json()
     assert "tour" not in TripConfig(name="x", origin="BOS", destination="DEN", dates={}).to_json()
+
+
+# ---- when flights leave and land ---------------------------------------------------------------------
+
+EVENING, NIGHT = {"depart_between": {"start": "17:00", "end": None}}, {"arrive_between": {"start": None, "end": "15:00"}}
+
+
+def timed(*places, **times) -> dict:
+    b = body(*places)
+    return b | {"tour": b["tour"] | times}
+
+
+def picked(c) -> list[str]:
+    """The hour each flight of the best plan leaves."""
+    flights = c.get(URL).json()["chosen"]["flights"]
+    return [next(o for o in f["options"] if o["key"] == f["picked"])["itineraries"][0]["depart"][11:13] for f in flights]
+
+
+@pytest.mark.parametrize("part, hours, price", [("there", ["18", "12", "12", "12"], 440), ("between", ["12", "18", "18", "12"], 480),
+                                                ("home", ["12", "12", "12", "18"], 440)])
+def test_each_time_limit_covers_only_its_own_flights_and_needs_no_new_search(app, part, hours, price):
+    c, search = app
+    search(Fares(), body(*FIXED))
+    assert picked(c) == ["12"] * 4 and one(c)["best"]["price"] == 400
+    c.put(f"/api/trips/{NAME}", json=timed(*FIXED, **{part: EVENING}))
+    assert picked(c) == hours and one(c)["best"]["price"] == price
+
+
+def test_no_flight_at_the_right_time_is_not_a_failure_and_says_why(app):
+    c, search = app
+    search(Fares(), timed(*FIXED, home={"depart_between": {"start": "20:00", "end": None}}))
+    v = c.get(URL).json()
+    assert v["chosen"]["price"] is None and v["chosen"]["flights"][-1]["state"] == "none" and v["searches"]["failed"] == 0
+    assert "departs 12:00, outside 20:00" in v["chosen"]["flights"][-1]["options"][0]["reasons"][0]
+
+
+def test_a_round_trip_keeps_to_the_times_and_is_searched_with_them(app):
+    c, search = app
+    fares = Fares(both=50)  # leaves at 9 both ways
+    search(fares, timed(*LOOP, home=NIGHT))
+    assert one(c)["best"]["price"] == 250 and fares.legs[1].arrive_between.end.hour == 15
+    c.put(f"/api/trips/{NAME}", json=timed(*LOOP, there=EVENING))
+    assert one(c)["best"]["price"] == 440
+
+
+def test_a_flight_can_be_asked_to_land_the_day_it_leaves(app):
+    c, search = app
+    search(Fares(hours=8), timed(*FIXED, there=EVENING))
+    assert one(c)["best"]["price"] == 440
+    c.put(f"/api/trips/{NAME}", json=timed(*FIXED, there=EVENING | {"arrive_same_day": True}))
+    assert one(c)["best"] is None
+
+
+def test_times_are_saved_only_when_set_so_older_versions_and_totals_stay_the_same():
+    assert not {"there", "between", "home"} & make(*FIXED).to_json()["tour"].keys()
+    kept = TripConfig(name=NAME, **timed(*FIXED, home=NIGHT)).to_json()["tour"]
+    assert kept["home"]["arrive_between"] == {"start": None, "end": "15:00:00"} and "there" not in kept
+
+
+def test_times_left_from_when_the_trip_was_one_stay_do_not_count(app):
+    c, search = app
+    search(Fares(), body(*FIXED) | {"outbound": EVENING, "return": EVENING})
+    assert one(c)["best"]["price"] == 400
+
+
+def test_loosened_times_say_that_the_round_trip_has_not_been_searched(app):
+    """The round trip is searched with the limits, so one outside them was never seen: its price is unknown."""
+    c, search = app
+    search(Fares(both=50), timed(*LOOP, there=EVENING, home=NIGHT))
+    missing = lambda: c.get(URL).json()["searches"]["missing"]  # noqa: E731
+    assert missing() == 0
+    for looser in ({"there": EVENING}, {"home": NIGHT}, {"there": {"depart_between": {"start": "16:00", "end": None}}, "home": NIGHT}):
+        c.put(f"/api/trips/{NAME}", json=timed(*LOOP, **looser))
+        assert missing() == 1
+    c.put(f"/api/trips/{NAME}", json=timed(*LOOP, there={"depart_between": {"start": "18:00", "end": None}}, home=NIGHT))
+    assert missing() == 0  # stricter: what was found is only judged again
+    search(Fares(both=50), timed(*LOOP))
+    assert missing() == 0
+
+
+def test_passing_through_home_halfway_uses_the_limit_between_stops(app):
+    c, search = app
+    search(Fares(), timed(("DEN", 4), ("BOS", 5), ("SEA", 3), there=EVENING, home=EVENING))
+    assert picked(c) == ["18", "12", "12", "18"]
+    c.put(f"/api/trips/{NAME}", json=timed(("DEN", 4), ("BOS", 5), ("SEA", 3), between=EVENING))
+    assert picked(c) == ["12", "18", "18", "12"]
+
+
+def test_a_time_limit_without_a_time_is_no_limit():
+    nothing = {"depart_between": {"start": None, "end": None}}
+    assert "there" not in TripConfig(name=NAME, **timed(*FIXED, there=nothing)).to_json()["tour"]

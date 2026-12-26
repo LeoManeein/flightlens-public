@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel
 
-from flightlens.config import LegPrefs
+from flightlens.config import LegPrefs, TripPrefs
 from flightlens.models import SearchOutcome, SellerConfidence
 from flightlens.providers.base import CashProvider
 
@@ -59,6 +59,7 @@ class HomeSearch(BaseModel):
     out_leg: LegPrefs | None = None
     ret_leg: LegPrefs | None = None
     top_n: int = 5
+    prefs: TripPrefs | None = None
 
     def mismatch(self, out: SearchOutcome) -> str | None:
         """Why an answer can't be used for this search, if it can't."""
@@ -139,7 +140,7 @@ def run_search(provider: CashProvider, s: HomeSearch) -> SearchOutcome:
     if s.kind == "one_way":
         return provider.search_one_way(s.origin, s.dest, s.day, max_stops=s.max_stops)
     return provider.search_round_trip(s.origin, s.dest, s.day, s.ret_day, max_stops=s.max_stops, out_leg=s.out_leg,
-                                      ret_leg=s.ret_leg, top_n=s.top_n)
+                                      ret_leg=s.ret_leg, top_n=s.top_n, prefs=s.prefs)
 
 
 class HomeFirst:
@@ -161,9 +162,10 @@ class HomeFirst:
         return self._run(HomeSearch(kind="one_way", origin=origin, dest=dest, day=day, max_stops=max_stops))
 
     def search_round_trip(self, origin: str, dest: str, out_day: date, ret_day: date, *, max_stops: int,
-                          out_leg: LegPrefs | None = None, ret_leg: LegPrefs | None = None, top_n: int = 5) -> SearchOutcome:
+                          out_leg: LegPrefs | None = None, ret_leg: LegPrefs | None = None, top_n: int = 5,
+                          prefs: TripPrefs | None = None) -> SearchOutcome:
         return self._run(HomeSearch(kind="round_trip", origin=origin, dest=dest, day=out_day, ret_day=ret_day,
-                                    max_stops=max_stops, out_leg=out_leg, ret_leg=ret_leg, top_n=top_n))
+                                    max_stops=max_stops, out_leg=out_leg, ret_leg=ret_leg, top_n=top_n, prefs=prefs))
 
 
 # ---- the home side -------------------------------------------------------------------------------

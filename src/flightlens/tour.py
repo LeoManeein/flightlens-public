@@ -16,6 +16,7 @@ from math import asin, comb, cos, radians, sin, sqrt
 from typing import TYPE_CHECKING, NamedTuple
 
 from flightlens.airports import place, same_city
+from flightlens.asked import asked, looser
 from flightlens.carry_on import CarryOnRules
 from flightlens.config import LegPrefs, TripConfig, split_airports
 from flightlens.filters import Evaluation, evaluate_offer
@@ -371,6 +372,7 @@ class Found:
     searched: dict[Hop, tuple[str, str | None]] = field(default_factory=dict)  # → status, error
     prices: list[tuple] = field(default_factory=list)
     rounds: list[CashOffer] = field(default_factory=list)
+    queries: dict[Hop, dict] = field(default_factory=dict)  # what was asked, with the rules it was asked with (asked.py)
 
     def state(self, hop: Hop, options: list[Flight]) -> str:
         """ok | none (nothing fits) | failed (unknown) | limited (left out to stay within the limit) | new (never searched)"""
@@ -385,11 +387,12 @@ class TourPrices:
     """The stored prices of a trip with several stops, against its rules as they are now."""
 
     def __init__(self, s: Store, trip: TripConfig, rules: CarryOnRules, checks: dict[str, dict] | None = None,
-                 recent: int | None = None, dearer: bool = False):
+                 recent: int | None = None, dearer: bool = False, sure: bool = False):
         """`checks`: current seller checks by flight (flights.oneway_checks). They only count for the latest run.
         `recent`: read only this many runs, when the whole history isn't needed.
-        `dearer`: count flights that only need a dearer fare for the carry-on, to choose what to ask the airlines about."""
-        self.trip, self.rules, self.checks, self.dearer = trip, rules, checks or {}, dearer
+        `dearer`: count flights that only need a dearer fare for the carry-on, to choose what to ask the airlines about.
+        `sure`: count only flights the airlines gave a price for, so every total is confirmed."""
+        self.trip, self.rules, self.checks, self.dearer, self.sure = trip, rules, checks or {}, dearer, sure
         self.runs = self._load(s, recent)
         self.now = self.runs[-1] if self.runs else None
         self._options: dict[tuple[int, bool], dict[Hop, list[Flight]]] = {}
@@ -403,7 +406,9 @@ class TourPrices:
         for r in s.db.execute(f"SELECT run_id, query, status, error FROM searches WHERE run_id IN {within}", (ids,)):  # noqa: S608
             q = json.loads(r["query"])
             back = q.get("ret") and date.fromisoformat(q["ret"])
-            runs[r["run_id"]].searched[Hop(date.fromisoformat(q["date"]), q["origin"], q["dest"], back)] = r["status"], r["error"]
+            hop = Hop(date.fromisoformat(q["date"]), q["origin"], q["dest"], back)
+            runs[r["run_id"]].searched[hop] = r["status"], r["error"]
+            runs[r["run_id"]].queries[hop] = q
         for r in s.db.execute(f"SELECT run_id, offer FROM offers WHERE run_id IN {within}", (ids,)):  # noqa: S608
             runs[r["run_id"]].rounds.append(CashOffer.model_validate_json(r["offer"]))
         for r in s.db.execute(f"SELECT * FROM leg_prices WHERE run_id IN {within}", (ids,)):  # noqa: S608
@@ -434,6 +439,8 @@ class TourPrices:
                     if h.back and (h.day, h.back) == (out.depart.date(), ret.depart.date()) and out.origin in h.frm.split(",") \
                             and ret.destination in h.frm.split(",") and {out.destination, ret.origin} <= set(h.to.split(",")):
                         found[h].append(flight)
+            if self.sure:
+                found = {h: [f for f in fs if f.confirmed] for h, fs in found.items()}
             self._options[run.id, checked] = {h: sorted(fs, key=lambda f: (f.price, f.it.depart)) for h, fs in found.items()}
         return self._options[run.id, checked]
 
@@ -442,9 +449,21 @@ class TourPrices:
                       observed_at=datetime.fromisoformat(at), freshness=Freshness(freshness))
         return self._judge(o, check)
 
+    def _times(self, it: Itinerary) -> LegPrefs:
+        """When this flight may leave and land. Going by its airports and day, not its place in the plan: the order can change,
+        and a trip can pass through home halfway."""
+        t, homes, day = self.trip.tour, self.trip.origins, it.depart.date()
+        if it.origin in homes and day in self._leave_or_back[0]:
+            return t.there
+        return t.home if it.destination in homes and day in self._leave_or_back[1] else t.between
+
+    @cached_property
+    def _leave_or_back(self) -> tuple[set[date], ...]:
+        return tuple(set(days) for days in zip(*_days(self.trip), strict=True))
+
     def _judge(self, o: CashOffer, check: dict | None) -> Flight:
         price = o.price
-        e = evaluate_offer(o, [LegPrefs()] * len(o.itineraries), self.trip.prefs, self.rules)
+        e = evaluate_offer(o, [self._times(it) for it in o.itineraries], self.trip.prefs, self.rules)
         if check and self.trip.prefs.carry_on_required and check["carry_on"] == CarryOn.EXCLUDED:
             check = None  # asked before the trip needed a carry-on: what a fare with one costs is unknown
         if check:  # an airline price below today's lowest fare was asked before a rise
@@ -550,8 +569,11 @@ class TourPrices:
 
     def counts(self) -> dict:
         """How the latest run's searches went, for the flights the trip needs now."""
-        need = searches(self.trip, date.today())
+        need, rules = searches(self.trip, date.today()), asked(self.trip)
         states = [self.now.state(h, self.options(self.now).get(h, [])) if self.now else "new" for h in need]
+        if self.now:  # a search with stricter rules than now may have left out a cheaper flight
+            states = ["new" if s in ("ok", "none") and looser(rules, self.now.queries[h]) else s
+                      for h, s in zip(need, states, strict=True)]
         return {"total": len(need), "failed": states.count("failed"), "limited": states.count("limited"), "missing": states.count("new")}
 
     def needs(self, day: date) -> set[Hop]:
@@ -567,13 +589,13 @@ class TourPrices:
     def _history(self) -> list[dict]:
         need, out = set(searches(self.trip)), []
         for r in self.runs:
-            asked = need & r.searched.keys()
-            if asked:
-                bad = [h for h in asked if r.searched[h][0] == "source_error"]
+            known = need & r.searched.keys()
+            if known:
+                bad = [h for h in known if r.searched[h][0] == "source_error"]
                 over = sum(r.state(h, []) == "limited" for h in bad)
                 best = self.best(r, checked=False, day=date.fromisoformat(r.at[:10]))
                 out.append({"id": r.id, "limited": over, "at": r.at, "price": best and best.price, "confirmed": None,
-                            "failed": len(bad) == len(asked), "missed": len(bad), "searched": len(asked)})
+                            "failed": len(bad) == len(known), "missed": len(bad), "searched": len(known)})
         return out
 
 

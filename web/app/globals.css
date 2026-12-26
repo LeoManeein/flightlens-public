@@ -219,7 +219,8 @@
   .save-bar p { overflow-wrap: anywhere; }
 
   .form { width: 100%; max-width: 900px; min-width: 0; margin: 0 auto; padding: 22px; }
-  .edit.chat { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) clamp(340px, 24vw, 460px); }
+  .edit { --chat: clamp(340px, 24vw, 460px); }
+  .edit.chat { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) var(--chat); }
   .route { display: grid; grid-template-columns: minmax(0, 1fr) 56px minmax(0, 1fr); align-items: start; margin: 18px 0; padding-bottom: 20px; border-bottom: 1px solid var(--line); }
   .airport { width: 100%; min-height: 64px; background: none; font-size: 60px; font-weight: 600; letter-spacing: -.05em; line-height: 1; text-overflow: ellipsis; border-radius: 6px; }
   .airport { height: 84px; }
@@ -243,6 +244,7 @@
   .stop .remove { height: 40px; }
   .hop { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; padding: 8px 0; font-size: 13px; }
   .hop .select { min-height: 36px; }
+  .hop .picker, .hop .picker select { max-width: 100%; }
   .stop.ends { grid-template-columns: minmax(0, 1fr) auto; }
   .ends-day { display: flex; gap: 10px; align-items: center; font-size: 13px; color: var(--muted); }
   .ends-day .input { width: auto; min-height: 40px; }
@@ -305,6 +307,17 @@
   .changed { border-radius: 4px; background: color-mix(in srgb, var(--accent) 14%, transparent); box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 14%, transparent); animation: changed 1.2s ease-out; }
   .assistant { border-left: 1px solid var(--line); background: var(--card); }
   .assistant-panel { position: sticky; top: 0; display: flex; flex-direction: column; height: calc(100vh - 62px); }
+  .invitation { display: flex; align-items: center; gap: 10px; padding: 7px 16px 7px 8px; border: 1px solid var(--ink); border-radius: 10px; background: var(--card); line-height: 1.35; }
+  .invitation:hover .sun-body { transform: translateY(-3px); }
+  /* The assistant's mascot (sun.tsx). It rises when the chat opens and sets when it closes. */
+  .sun { flex: none; }
+  .sun-body { transition: transform .25s ease-out; }
+  .sun.rising .sun-rise { animation: sunrise .7s cubic-bezier(.2, 1.3, .4, 1) .1s backwards; }
+  .assistant .sun.rising .sun-rise { animation-delay: .2s; }  /* once the panel is mostly in */
+  .assistant.closing .sun.rising .sun-rise { animation: sunset .2s ease-in forwards; }
+  .sun[data-mood="thinking"] .sun-body { animation: bob 1.4s ease-in-out infinite; }
+  .sun-look { transform: translate(var(--look-x, 0px), var(--look-y, 0px)); transition: transform .12s ease-out; }
+  .sun-eye { transform-box: fill-box; transform-origin: center; animation: blink 4.5s infinite; }
   .starter { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
   .starter:hover { border-color: var(--muted); }
   .starter:disabled { opacity: .5; }
@@ -362,8 +375,26 @@
 @keyframes fly { from { clip-path: inset(-10px 100% -10px 0); } to { clip-path: inset(-10px 0 -10px 0); } }
 
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+@keyframes from-right { from { transform: translateX(100%); } }
+@keyframes to-right { to { transform: translateX(100%); } }
+@keyframes sunrise { from { transform: translateY(16px); } }
+@keyframes sunset { to { transform: translateY(16px); } }
+@keyframes bob { 50% { transform: translateY(6px); } }
+@keyframes blink { 0%, 94%, 100% { transform: scaleY(1); } 97% { transform: scaleY(.1); } }
 @keyframes digit { from { transform: rotateX(90deg); opacity: .2; } }
 @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+
+/* Room beside the form: the assistant slides in from the right, and the form glides over instead of jumping. */
+@media (min-width: 1024px) {
+  .edit.chat { animation: make-room .36s cubic-bezier(.3, 0, .1, 1); }
+  .edit.chat:has(> .closing) { animation: give-back .24s cubic-bezier(.4, 0, .2, 1) forwards; }
+  .edit, .assistant { overflow-x: clip; }
+  .assistant .assistant-panel { width: calc(var(--chat) - 1px); }  /* its full width from the start, so nothing in it wraps on the way */
+  .invitation { transition: opacity .2s, visibility .2s; }
+  .edit.chat:not(:has(> .closing)) .invitation { opacity: 0; visibility: hidden; }
+}
+@keyframes make-room { from { grid-template-columns: minmax(0, 1fr) 0px; } }
+@keyframes give-back { to { grid-template-columns: minmax(0, 1fr) 0px; } }
 
 @media (max-width: 760px) {
   .shell { --edge: 16px; }
@@ -431,7 +462,8 @@
 /* No room beside the form: the assistant covers it. */
 @media (max-width: 1023px) {
   .edit.chat { display: block; }
-  .assistant { position: fixed; inset: 0; z-index: 20; border: 0; }
+  .assistant { position: fixed; inset: 0; z-index: 20; border: 0; animation: from-right .36s cubic-bezier(.3, 0, .1, 1); }
+  .assistant.closing { animation: to-right .24s cubic-bezier(.4, 0, .2, 1) forwards; }
   .assistant-panel { height: 100%; }
 }
 

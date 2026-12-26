@@ -78,7 +78,7 @@ def trip_names(client):
 # ---- who gets in --------------------------------------------------------------------------------
 def test_only_the_owner_and_invited_people_get_in(as_, friends):
     assert as_(OWNER).get("/api/me").json() == {"email": OWNER, "role": "owner", "needs_key": False,
-                                                    "has_trips": False}
+                                                    "has_trips": False, "email_alerts": None, "offer_email": False}
     assert as_(ANA).get("/api/me").json()["role"] == "friend"
     for path in ("/api/me", "/api/trips", "/", "/api/docs"):
         assert as_("stranger@example.com").get(path).status_code == 403
@@ -321,7 +321,8 @@ def test_a_friend_cannot_read_or_answer_the_owners_home_searches(as_, friends):
 
 def test_local_mode_is_the_owner(tmp_path):
     c = TestClient(create_app(Paths(tmp_path)))
-    assert c.get("/api/me").json() == {"email": None, "role": "owner", "needs_key": False, "has_trips": False}
+    assert c.get("/api/me").json() == {"email": None, "role": "owner", "needs_key": False, "has_trips": False,
+                                             "email_alerts": None, "offer_email": False}
 
 
 def test_invites_record_when(paths):

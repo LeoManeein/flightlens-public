@@ -13,6 +13,8 @@ import math
 import random
 import threading
 import time
+from collections import Counter
+from collections.abc import Callable
 from datetime import date, datetime
 
 from fli.models import Airport, MaxStops, PassengerInfo, SeatType, SortBy, TripType
@@ -21,7 +23,8 @@ from fli.models.google_flights.flights import FlightSearchFilters
 from fli.search import SearchFlights, SearchParseError, _tfs, flights
 from fli.search.client import Client
 
-from flightlens.config import LegPrefs, TimeWindow, split_airports
+from flightlens.config import LegPrefs, TimeWindow, TripPrefs, split_airports
+from flightlens.filters import evaluate_itinerary
 from flightlens.home import HomeOffline, never_on_server
 from flightlens.models import CashOffer, Freshness, Itinerary, SearchOutcome, Segment, Ticketing
 
@@ -30,10 +33,17 @@ LOCALE = {"currency": "USD", "country": "US", "language": "en"}
 # Google throttles a burst from one IP (2026-12-06: 33 back-to-back searches from one server, 7 came back
 # as ErrorResponse after the first ~17). Space requests out; Fli's own retry only waits ~2 s in total.
 MIN_GAP_S, MAX_GAP_S = 2.0, 4.0
+# Google's page lists about 9 flights until "View more flights" is pressed. This is what pressing it adds to the address
+# (docs/providers.md). Without it the app missed 117 of 126 flights in one search, with it a search is still one request.
+EVERY_FLIGHT = "tfu=EgYIABABGAA"
+# Even then Google stops at 300, keeping the cheapest. A list this long gets the nonstops and other shorter flights added.
+FULL_LIST = 290
+# Returns kept for each departure of a round trip: those that fit the rules, and a few that show why others don't.
+KEEP_FITTING, KEEP_OTHERS = 40, 5
 
 
 log = logging.getLogger(__name__)
-_extract_payload, _fetch_payload = _tfs.extract_payload, flights.fetch_payload
+_extract_payload, _fetch_payload, _page_url = _tfs.extract_payload, flights.fetch_payload, _tfs.page_url
 _unreadable = threading.local()  # start of the unreadable answer to the current page; Fli fetches return flights in threads
 
 
@@ -63,7 +73,12 @@ def _fetch_or_show(client, url: str):
     return payload
 
 
+def _full_page_url(*args, **kw) -> str:
+    return f"{_page_url(*args, **kw)}&{EVERY_FLIGHT}"
+
+
 _tfs.extract_payload = _results_only
+flights.page_url = _full_page_url
 flights.fetch_payload = _fetch_or_show
 
 
@@ -112,6 +127,8 @@ class Pacer:
 _PACER = Pacer()
 
 _STOPS = {0: MaxStops.NON_STOP, 1: MaxStops.ONE_STOP_OR_FEWER, 2: MaxStops.TWO_OR_FEWER_STOPS}
+_FEWER_STOPS = {MaxStops.ANY: MaxStops.TWO_OR_FEWER_STOPS, MaxStops.TWO_OR_FEWER_STOPS: MaxStops.ONE_STOP_OR_FEWER,
+                MaxStops.ONE_STOP_OR_FEWER: MaxStops.NON_STOP}
 
 
 def _code(enum_member) -> str:
@@ -165,11 +182,71 @@ def _leg_restrictions(leg: LegPrefs | None) -> TimeRestrictions | None:
     return _restrictions(leg.depart_between, leg.arrive_between) if leg else None
 
 
+class _Search(SearchFlights):
+    """Fli asks for the return flights of the cheapest few departures. These are the cheapest that fit the trip's rules, so a full
+    list doesn't spend them on long flights nobody can take. If none fits, they are the cheapest, to show why."""
+
+    def __init__(self):
+        super().__init__()
+        self.fits: Callable[[Itinerary], bool] | None = None
+
+    def _fetch_flights(self, filters, *, tracker=None, **kw):
+        listed = []
+
+        class Count:
+            def record(self, rows: int) -> None:
+                listed.append(rows)
+                if tracker is not None:
+                    tracker.record(rows)
+        found = super()._fetch_flights(filters, tracker=Count(), **kw)
+        fewer = _FEWER_STOPS.get(filters.stops)
+        if fewer is None or not listed or listed[0] < FULL_LIST:
+            return found
+        more = self._fetch_flights(filters.model_copy(update={"stops": fewer}), **kw | {"capture_session": False})
+        every = {_itinerary(f).key: f for f in [*(more or []), *(found or [])]}
+        return sorted(every.values(), key=lambda f: (f.price is None, f.price or 0)) or None
+
+    def _expand_multi_leg(self, flights, filters, **kw):
+        fitting = [f for f in flights if self.fits(_itinerary(f))] if self.fits else flights
+        return super()._expand_multi_leg(fitting or flights, filters, **kw)
+
+
+def _fits(leg: LegPrefs | None, max_stops: int, prefs: TripPrefs | None) -> Callable[[Itinerary], bool]:
+    prefs = prefs or TripPrefs(max_stops=max_stops)
+    return lambda it: not evaluate_itinerary(it, leg or LegPrefs(), prefs) and not set(prefs.exclude_carriers) & set(it.carriers)
+
+
+def _worth_keeping(offers: list[CashOffer], fits: Callable[[Itinerary], bool]) -> list[CashOffer]:
+    """A long-haul round trip can list hundreds of returns for each departure, and all of them are saved."""
+    kept, seen = [], Counter()
+    for o in sorted(offers, key=lambda o: o.price):
+        group = o.itineraries[0].key, fits(o.itineraries[1])
+        seen[group] += 1
+        if seen[group] <= (KEEP_FITTING if group[1] else KEEP_OTHERS):
+            kept.append(o)
+    return kept
+
+
+def _as_asked(offers: list[CashOffer], *legs: tuple[str, str, date]) -> list[CashOffer]:
+    """Only flights on the route and day asked for, priced in dollars. Google has always answered with those, but a wrong one
+    would be shown as a real price. If none is right, the answer isn't usable."""
+    def right(o: CashOffer) -> bool:
+        return o.currency == LOCALE["currency"] and o.price > 0 and all(
+            it.origin in split_airports(a) and it.destination in split_airports(b) and it.depart.date() == day
+            for it, (a, b, day) in zip(o.itineraries, legs, strict=True))
+    good = [o for o in offers if right(o)]
+    if len(good) < len(offers):
+        log.warning("Left out %d of %d flights that aren't what was asked for", len(offers) - len(good), len(offers))
+    if offers and not good:
+        raise SearchParseError("Google answered with flights for another route, day or currency")
+    return good
+
+
 class FliProvider:
     name = "fli"
 
     def __init__(self, client: SearchFlights | None = None, pacer: Pacer | None = None):
-        self.client = client or SearchFlights()
+        self.client = client or _Search()
         self.pacer = pacer or _PACER
 
     def _segment(self, o: str, d: str, day: date, tr: TimeRestrictions | None = None) -> FlightSegment:
@@ -190,13 +267,13 @@ class FliProvider:
             self.pacer.wait()
             rows = self.client.search(f, **LOCALE) or []
             now = datetime.now()
-            offers = [offer_from_fli([r], now) for r in rows if r.price is not None]
+            offers = _as_asked([offer_from_fli([r], now) for r in rows if r.price is not None], (origin, dest, day))
             return SearchOutcome.success(self.name, "one_way", query, offers)
         except Exception as e:  # noqa: BLE001 — any provider failure is a SOURCE_ERROR, not "no flights"
             return SearchOutcome.failure(self.name, "one_way", query, _reason(e))
 
     def search_round_trip(self, origin, dest, out_day, ret_day, *, max_stops, out_leg: LegPrefs | None = None,
-                          ret_leg: LegPrefs | None = None, top_n=5) -> SearchOutcome:
+                          ret_leg: LegPrefs | None = None, top_n=5, prefs: TripPrefs | None = None) -> SearchOutcome:
         query = {"origin": origin, "dest": dest, "out": out_day.isoformat(), "ret": ret_day.isoformat(),
                  "max_stops": max_stops, "top_n": top_n}
         try:
@@ -204,9 +281,12 @@ class FliProvider:
                     self._segment(dest, origin, ret_day, _leg_restrictions(ret_leg))]
             never_on_server()
             self.pacer.wait()
+            self.client.fits = _fits(out_leg, max_stops, prefs)
             combos = self.client.search(self._filters(TripType.ROUND_TRIP, segs, max_stops), top_n=top_n, **LOCALE) or []
             now = datetime.now()
-            offers = [offer_from_fli(list(c), now) for c in combos if c[-1].price is not None]
+            offers = _as_asked([offer_from_fli(list(c), now) for c in combos if c[-1].price is not None],
+                               (origin, dest, out_day), (dest, origin, ret_day))
+            offers = _worth_keeping(offers, _fits(ret_leg, max_stops, prefs))
             return SearchOutcome.success(self.name, "round_trip", query, offers)
         except Exception as e:  # noqa: BLE001
             return SearchOutcome.failure(self.name, "round_trip", query, _reason(e))

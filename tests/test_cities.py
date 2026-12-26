@@ -99,6 +99,9 @@ def test_checking_a_ticket_that_comes_home_to_another_airport_asks_for_both():
     class Client:
         asked = []
 
+        def cached(self, **params):
+            return None
+
         def flights(self, **params):
             self.asked.append(params)
             return {"best_flights": [{"flights": [{"flight_number": "XX 1", "departure_airport": {}}]}]}

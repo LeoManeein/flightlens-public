@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from flightlens.filters import Evaluation
 from flightlens.models import CarryOn, CashOffer, Itinerary, SellerConfidence, Ticketing
-from flightlens.verify.serpapi import SerpApiClient, SerpApiError, asked_at, carry_on_from_baggage, flight_code
+from flightlens.verify.serpapi import WHOLE_LIST, SerpApiClient, SerpApiError, asked_at, carry_on_from_baggage, flight_code, listed
 
 
 class VerifyStatus(StrEnum):
@@ -151,10 +151,6 @@ def select_categories(groups: list[list[Evaluation]], limit: int, max_calls: int
     return selected
 
 
-def _rows(data: dict) -> list[dict]:
-    return (data.get("best_flights") or []) + (data.get("other_flights") or [])
-
-
 def _match(rows: list[dict], it: Itinerary) -> dict | None:
     codes = [s.code for s in it.segments]
     dep = it.depart.strftime("%Y-%m-%d %H:%M")
@@ -208,24 +204,31 @@ def _priced(codes: list[str], data: dict, carry_on_required: bool) -> TicketChec
 
 
 def _base(it: Itinerary) -> dict:
-    # Deliberately unfiltered: `stops` + `show_hidden` made SerpApi return nothing for some dates (2026-12-05).
+    # Never with `stops`: together with `show_hidden` it made SerpApi return nothing for some dates (2026-12-05).
     return {"departure_id": it.origin, "arrival_id": it.destination, "outbound_date": it.depart.date().isoformat()}
 
 
-def _search_rows(c: SerpApiClient, **params) -> list[dict]:
-    rows = _rows(c.flights(**params))
+def _find(c: SerpApiClient, it: Itinerary, **params) -> dict | None:
+    """The search row of this flight: from an answer already paid for, or from the list that is sure to have it."""
+    lists = [WHOLE_LIST, {}] if it.stops else [{}, WHOLE_LIST]
+    for which in lists:
+        if (paid := c.cached(**params, **which)) and (row := _match(listed(paid), it)):
+            c.cache_hits += 1
+            return row
+    rows, fresh = listed(c.flights(**params, **lists[0])), False
     if not rows:
         # SerpApi caches Google's occasional empty answer for ~1h; a fresh retry usually succeeds (seen 2026-12-05).
-        rows = _rows(c.flights(**params, no_cache="true"))
-    if not rows:
+        rows, fresh = listed(c.flights(**params, no_cache="true")), True
+    row = _match(rows, it)
+    if not rows or fresh and it.stops and not row:  # the retry has only the first page, so it proves nothing about this flight
         raise SerpApiError("SerpApi returned no flights for a route the search provider just listed — likely transient")
-    return rows
+    return row
 
 
 def _check_one_way(c: SerpApiClient, it: Itinerary, carry_on_required: bool) -> TicketCheck:
     params = {**_base(it), "type": "2"}
     codes = [s.code for s in it.segments]
-    row = _match(_search_rows(c, **params), it)
+    row = _find(c, it, **params)
     if not row or not row.get("booking_token"):
         return TicketCheck(flights=codes, found=False)
     return _priced(codes, c.flights(**params, booking_token=row["booking_token"]), carry_on_required)
@@ -237,10 +240,10 @@ def _check_round_trip(c: SerpApiClient, out: Itinerary, ret: Itinerary, carry_on
             "arrival_id": ",".join(dict.fromkeys([out.destination, ret.origin]))}
     params = {**_base(out), **ends, "type": "1", "return_date": ret.depart.date().isoformat()}
     codes = [s.code for s in out.segments + ret.segments]
-    o_row = _match(_search_rows(c, **params), out)
+    o_row = _find(c, out, **params)
     if not o_row or not o_row.get("departure_token"):
         return TicketCheck(flights=codes, found=False)
-    r_row = _match(_search_rows(c, **params, departure_token=o_row["departure_token"]), ret)
+    r_row = _find(c, ret, **params, departure_token=o_row["departure_token"])
     if not r_row or not r_row.get("booking_token"):
         return TicketCheck(flights=codes, found=False)
     return _priced(codes, c.flights(**params, booking_token=r_row["booking_token"]), carry_on_required)

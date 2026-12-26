@@ -15,7 +15,9 @@ from typing import Any, Literal
 import openai
 from pydantic import BaseModel, Field, ValidationError
 
-from flightlens.config import WINDOWS, DateSpec, TripConfig, split_airports
+from flightlens import tour
+from flightlens.airports import place
+from flightlens.config import WINDOWS, DateSpec, TourConfig, TripConfig, split_airports
 from flightlens.dates import expand_date_pairs
 from flightlens.workdays import WorkCalendar
 
@@ -31,7 +33,29 @@ FIELDS = {
     "name": "short trip name, lowercase-with-dashes, e.g. \"denver-ski\"",
     "origin": "departure airports, 3-letter IATA codes joined by commas, e.g. \"BOS\" or \"JFK,LGA,EWR\". One search covers them all",
     "destination": "arrival airports, same form. Several cities are fine (\"LIS,OPO,FAO\") when any of them would do for one trip",
-    "target_price": "target round-trip price in USD, or null",
+    "tour": "only ever null: turns a trip with several stops back into one stay. Set `destination` too",
+    "tour.places": "several stops: every city in order, without home, 2 to 6 of them: "
+                   "[{\"place\": \"DEN\", \"nights\": 3, \"by\": \"fly\", \"overnight\": false}]. "
+                   "place: the airports of that one city. nights: at least this many there, 0-60. "
+                   "by: how they arrive at this stop, from the stop before it. For the first stop that is the trip from home. "
+                   "\"fly\" finds a flight, \"own\" means they get there themselves (train, car, a ticket they have). "
+                   "overnight: only with \"own\", true when they arrive the next day",
+    "tour.leave": "several stops: the day they leave home, YYYY-MM-DD",
+    "tour.back": "several stops: the day they leave the last stop for home, YYYY-MM-DD",
+    "tour.flex_days": "several stops: both of those days can be this many days earlier or later: 0, 1 or 2",
+    "tour.any_order": "several stops: true/false: the stops can be in any order, whichever is cheapest",
+    "tour.home_by": "several stops: \"fly\" finds a flight home, \"own\" means they get home themselves",
+    "tour.there.depart_between": "several stops: when flights from home may leave, airport-local: {\"start\": \"17:00\", \"end\": null}; "
+                                 "either end may be null; null = any time",
+    "tour.there.arrive_between": "several stops: when flights from home may land, same shape",
+    "tour.there.arrive_same_day": "several stops: true/false: flights from home must land the day they leave",
+    "tour.between.depart_between": "several stops: when flights from one stop to the next may leave, same shape. One limit covers them all",
+    "tour.between.arrive_between": "several stops: when flights from one stop to the next may land, same shape",
+    "tour.between.arrive_same_day": "several stops: true/false: flights between stops must land the day they leave",
+    "tour.home.depart_between": "several stops: when the flight home may leave, same shape",
+    "tour.home.arrive_between": "several stops: when the flight home may land, same shape",
+    "tour.home.arrive_same_day": "several stops: true/false: the flight home must land the day it leaves",
+    "target_price": "target price in USD for all flights together, or null",
     "date_mode": "\"patterns\" (repeating weekdays in a range) or \"pairs\" (specific dates). Only the active mode's dates are saved",
     "dates.start": "patterns mode: first possible departure date, YYYY-MM-DD or null",
     "dates.end": "patterns mode: last possible departure date (not return date), YYYY-MM-DD or null",
@@ -71,9 +95,14 @@ FIELDS = {
     "monitor.max_calls_per_run": "most paid SerpApi calls per run",
     "monitor.recheck_after_days": "re-check a seller once its last check is this many days old",
     "monitor.recheck_price_move": "...or once its search price moves by this many dollars",
-    "monitor.alerts": "true/false: send Discord alerts",
+    "monitor.alerts": "true/false: send price alerts for this trip",
     "monitor.alert_min_drop": "alert again about the same option only after a further drop of this many dollars",
 }
+# What a trip with several stops doesn't use: its stops and days are in `tour`.
+ONE_STAY = {f for f in FIELDS if f in ("destination", "date_mode", "outbound_dates", "inbound_dates", "prefs.min_hours_at_destination",
+                                       "prefs.other_city_home", "prefs.pto_day_cost", "prefs.extra_day_value")
+            or f.startswith(("dates.", "outbound.", "return."))}
+NEW_TOUR = {"leave": "", "back": "", "flex_days": 0, "places": [], "any_order": False, "home_by": "fly"}
 FieldName = Literal[tuple(FIELDS)]  # type: ignore[valid-type]
 
 SYSTEM = """You help the user fill in the trip form of FlightLens, a personal flight search app. You sit in a side \
@@ -81,6 +110,9 @@ panel next to the form. The user can also edit the form by hand, and only the us
 
 Each of the user's messages comes with the current form. It is the truth: if it differs from what was said earlier in the \
 chat, the user changed it by hand, so keep their value unless they now ask for something else.
+"Replaced earlier" lists what your answers in this chat overwrote, newest first. When they want something back ("put Seattle \
+back", "go back to the three cities"), restore exactly that from it: the same order, nights, dates and times. "What it was \
+before" means the newest entry with that field, not the oldest. Leave the rest of the form as it is now.
 
 Return `changes` for the fields the user's latest message settles, and `reply` for what to say to them.
 - `value` is the field's new value encoded as JSON: "\\"DEN\\"", "0", "true", "null", "[\\"F9\\"]". A list replaces the whole list.
@@ -92,15 +124,36 @@ questions at a time, needed fields first. Don't ask about optional fields that h
 if their description hints at it.
 - For a city with several airports, use all of its own main ones and say which, unless they named one or left one \
 out. Don't add airports of other cities nearby; you may suggest them.
-- A trip here is one stay: out, then back. For several cities in a row, with flights between them, tell the user to press \
-"Add a stop" on the form and fill in the stops there. You can't fill those in, so don't fill in something else instead.
+- A trip is either one stay (out, then back) or several stops: staying in one city after another, with a way between them. Use \
+the `tour` fields only for several stops, and then not `destination`, the dates, `outbound`, `return` or the ranking, which only one stay \
+has. "Lisbon or Porto" is one stay with a choice; "Lisbon, then Porto" is several stops.
+- For several stops, send `tour.places` whole every time, with every stop. Nights are the fewest they want in each place. Spare \
+nights go where flights are cheapest, so the stops may ask for fewer nights than the trip has, never more. As soon \
+as they name the cities, fill them in, even with a question still open: without nights from them, put in a few for each that \
+leave some spare, and say so. If they give the nights but not the day home, add \
+them up, with a day for each overnight flight.
+- If they must be somewhere on certain days, such as for a wedding, choose the nights of every stop so that they add up to the \
+whole trip with none to spare and that stop falls on those days. Spare nights could move it.
+- If what they ask for doesn't fit, such as too many nights for their days or too many searches, still fill in the closest that \
+does, say what you left out, and ask which should give.
+- A trip with several stops can do nothing outside its `tour` fields. If they ask for something it can't, say so and keep the \
+stops; never offer one stay instead, which would lose them.
+- For a stop without an airport of its own, such as Kyoto, fill in the main airports people use for it and say which. If they'd \
+normally take a train or car from the stop before, use "own" there and say so.
+- If they already have a round trip to some city and want to go on from there, that city is `origin`, not a stop. If they \
+have only the flight out, `origin` is still home and the first stop is "own". If they have only the flight home, `tour.home_by` is "own".
 - For each flight, limit when it leaves or when it lands, not both. When you set one, set the other to null, unless the user \
 asks for both.
+- A latest landing time is only a time of day, so a flight that lands at 6 AM the next morning passes "by 10 PM". When they \
+mean the day it leaves ("home by 10 PM"), also set that flight's arrive_same_day to true. Don't for a flight that normally \
+lands the next day, such as overnight to Europe. When they drop the time limits, set arrive_same_day to false too.
 - Turn on automatic searches only if they ask for them.
 - If they ask about the form, answer from the field guide below. Often there is nothing to change; then return no changes.
 - They may ask anything else about the trip, such as when to go or which airport is closer. Answer briefly from general \
 knowledge, say when you aren't sure, and change fields only if they ask you to.
-- Flights are ranked by value, lowest first: price + PTO days used x the PTO day cost - days there x the extra day value.
+- How flights are ranked, for the kind of trip they have: one stay goes by value, lowest first: price + PTO days used x the PTO \
+day cost - days there x the extra day value. Several stops go by the total price of all flights, lowest first, and plans that \
+would cut a stay short come last. The user's rules (stops, times, airlines) leave flights out before any ranking.
 - You cannot search flights and don't know any fares or schedules. Never state or guess a price or availability; searching \
 starts from the trip's page after saving.
 - Never say the trip is saved. When nothing needed is missing, tell them to review the form and press "Save trip".
@@ -138,6 +191,7 @@ UNAVAILABLE = "The assistant isn't available right now."
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(min_length=1, max_length=4000)
+    replaced: dict[str, Any] = {}   # in an answer: the fields it changed, with their values from before
 
 
 class ChatRequest(BaseModel):
@@ -165,7 +219,7 @@ def make_client(key: str) -> openai.OpenAI | None:
 def _put(tree: dict, path: str, value: Any) -> None:
     *parents, leaf = path.split(".")
     for p in parents:
-        tree = tree[p]
+        tree = tree.setdefault(p, {})
     tree[leaf] = value
 
 
@@ -195,6 +249,12 @@ def _check(field: str, raw: str, taken: set[str]) -> Any:
         value = ",".join(split_airports(str(value or "")))
         if not re.fullmatch(r"[A-Z]{3}(,[A-Z]{3})*", value):
             raise ValueError("must be 3-letter airport codes joined by commas")
+    if field == "tour":
+        if value is not None:
+            raise ValueError("can only be null; use the separate tour fields for the stops")
+        return None
+    if field.startswith("tour."):
+        return _check_tour(field.removeprefix("tour."), value)
     # An otherwise empty trip, so half-typed values elsewhere in the form can't fail this field.
     probe: dict[str, Any] = {"name": "", "origin": "", "destination": "",
                              **{k: {} for k in ("dates", "outbound", "return", "prefs", "monitor")}}
@@ -218,15 +278,124 @@ def _check(field: str, raw: str, taken: set[str]) -> Any:
         raise ValueError("must be 0-10")
     if field == "dates.pairs" and any(ret < dep for dep, ret in value):
         raise ValueError("a return date is before its departure")
-    if field.endswith("_between") and value is not None:
-        start, end = (time.fromisoformat(value[key]) if value[key] else None for key in ("start", "end"))
-        if any(t is not None and t.tzinfo is not None for t in (start, end)):
-            raise ValueError("use airport-local times without a time zone")
-        if start is not None and end is not None and end < start:
-            raise ValueError("the end of a time window is before its start")
+    if field.endswith("_between"):
+        _check_window(value)
     if field == "monitor.times" and any(time.fromisoformat(t).tzinfo is not None for t in value if t not in WINDOWS):
         raise ValueError("use server-local times without a time zone")
     return value
+
+
+def _check_window(value: dict[str, str | None] | None) -> None:
+    start, end = (time.fromisoformat(value[key]) if value and value[key] else None for key in ("start", "end"))
+    if any(t is not None and t.tzinfo is not None for t in (start, end)):
+        raise ValueError("use airport-local times without a time zone")
+    if start is not None and end is not None and end < start:
+        raise ValueError("the end of a time window is before its start")
+
+
+def _check_tour(part: str, value: Any) -> Any:
+    stop = {"nights": 0}
+    probe = {"leave": "2030-01-01", "back": "2030-01-02", "places": [{"place": "AAA", **stop}, {"place": "BBB", **stop}]}
+    _put(probe, part, value)
+    try:
+        t = TourConfig.model_validate(probe)
+        if "." in part:
+            flights, rule = part.split(".")
+            value = getattr(t, flights).model_dump(mode="json")[rule]
+            if rule.endswith("_between"):
+                _check_window(value)
+            return value
+        value = t.model_dump(mode="json")[part]
+    except ValidationError as e:
+        raise ValueError(f"{'.'.join(map(str, e.errors()[0]['loc'][1:]))} {e.errors()[0]['msg']}".strip()) from None
+    if part == "places" and not all(re.fullmatch(r"[A-Z]{3}(,[A-Z]{3})*", p["place"]) for p in value):
+        raise ValueError("each place must be 3-letter airport codes joined by commas")
+    if part == "places" and (unknown := [c for p in value for c in p["place"].split(",") if place(c)["lat"] is None]):
+        raise ValueError(f"no airport has the code {', '.join(unknown)}. For a city without an airport, use the nearest main ones")
+    return value
+
+
+def _tour_trip(form: dict[str, Any]) -> TripConfig | None:
+    """The trip with several stops in this form, or None while something in it is missing."""
+    try:
+        # Not checked as a whole: `tour.problem` says what is wrong with it.
+        return TripConfig.model_construct(origin=form["origin"], tour=TourConfig.model_validate(form["tour"])) if form["origin"] else None
+    except (KeyError, ValidationError):
+        return None
+
+
+def _tour_problem(form: dict[str, Any], today: date) -> str | None:
+    if not (trip := _tour_trip(form)):
+        return None
+    if (trip.tour.leave - today).days + trip.tour.flex_days < 0:
+        return "the day they leave is in the past"
+    return tour.problem(trip)
+
+
+def _what_fits(form: dict[str, Any], today: date) -> str:
+    """The least to give up, of moving days and any order, for stops that can't be searched as asked."""
+    t = form["tour"]
+    for any_order in dict.fromkeys((t["any_order"], False)):
+        for flex in range(t["flex_days"], -1, -1):
+            if not _tour_problem({**form, "tour": {**t, "any_order": any_order, "flex_days": flex}}, today):
+                return f". It fits with tour.flex_days {flex} and tour.any_order {json.dumps(any_order)}: send that, and tell the user"
+    return ""
+
+
+def _times_of_one_stay(form: dict[str, Any]) -> dict[str, Any]:
+    """The flight times already set, for the stops that take the place of one stay."""
+    legs = (("there", form.get("outbound")), ("home", form.get("return")))
+    return {part: leg for part, leg in legs if isinstance(leg, dict) and any(leg.values())}
+
+
+def _flights_left_out(now: dict[str, Any] | None, after: dict[str, Any]) -> list[str]:
+    """The fields that newly say the traveler gets from home, or back, without a flight. The model mixes up `by` now and then,
+    and that flight would silently not be searched."""
+    def own(t: dict[str, Any] | None) -> dict[str, bool]:
+        return {"tour.places": bool(t and t["places"]) and t["places"][0].get("by") == "own",
+                "tour.home_by": bool(t) and t.get("home_by") == "own"}
+    before = own(now)
+    return [f for f, is_own in own(after).items() if is_own and not before[f]]
+
+
+def _review_tour(changes: dict[str, Any], rejected: list[dict[str, str]], form: dict[str, Any], today: date, final: bool) -> None:
+    """Several stops start and end as one change, so undoing it never leaves half a list. Stops that can't be searched are
+    refused once; after that they stay, because the form says what is wrong and can't be saved."""
+    def reject(fields, reason: str) -> None:
+        for f in fields:
+            changes.pop(f, None)
+            rejected.append({"field": f, "reason": reason})
+
+    now, parts = form.get("tour"), [f for f in changes if f.startswith("tour.")]
+    if "tour" in changes:
+        if parts:
+            reject(["tour"], "leave this out while the trip has several stops")
+        elif not now:
+            del changes["tour"]
+        else:  # the flights from and to home keep their times, as when the stops are removed by hand
+            for leg, part in (("outbound", "there"), ("return", "home")):
+                for rule, value in (now.get(part) or {}).items():
+                    if f"{leg}.{rule}" in FIELDS:
+                        changes.setdefault(f"{leg}.{rule}", value)
+    if not (parts or now) or "tour" in changes:
+        return
+    reject([f for f in changes if f in ONE_STAY], "a trip with several stops doesn't use this")
+    if not now and parts and "tour.places" not in changes:
+        return reject(parts, "list the stops in tour.places")
+    after = deepcopy(now or {**NEW_TOUR, **_times_of_one_stay(form)})
+    for f in parts:
+        _put(after, f.removeprefix("tour."), changes[f])
+    if not final and (gone := _flights_left_out(now, after)):
+        return reject(gone, "this means they get there without a flight, so no flight from or to home would be searched. Use \"fly\" "
+                            "unless they said they don't need that flight. If they did, send it again and say so in the reply")
+    if (parts or "origin" in changes) and not final:
+        whole = {"origin": changes.get("origin", form.get("origin")), "tour": after}
+        if why := _tour_problem(whole, today):
+            return reject(parts or ["origin"], why + _what_fits(whole, today))
+    if not now:
+        for f in parts:
+            del changes[f]
+        changes["tour"] = after
 
 
 def _round_trips(form: dict[str, Any], cal: WorkCalendar, today: date) -> list[tuple[date, date]]:
@@ -272,13 +441,14 @@ def _reject_dead_dates(changes: dict[str, Any], rejected: list[dict[str, str]], 
 
 
 def _review(answer: Answer, taken: set[str], form: dict[str, Any], cal: WorkCalendar,
-            today: date) -> tuple[dict[str, Any], list[dict[str, str]]]:
+            today: date, final: bool = False) -> tuple[dict[str, Any], list[dict[str, str]]]:
     changes, rejected = {}, []
     for c in answer.changes:
         try:
             changes[c.field] = _check(c.field, c.value, taken)
         except ValueError as e:
             rejected.append({"field": c.field, "reason": str(e)})
+    _review_tour(changes, rejected, form, today, final)
     if "date_mode" not in changes:
         if changes.get("dates.pairs"):
             changes["date_mode"] = "pairs"
@@ -316,12 +486,43 @@ def _date_summary(dates: list, format_date) -> str:
 
 def _context(form: dict[str, Any], taken: set[str], cal: WorkCalendar, today: date) -> str:
     """What the model needs to know right now. Dates and gaps are worked out here, not by the model."""
+    several = bool(form.get("tour"))
     current = {}
     for f in FIELDS:
+        if f in ONE_STAY if several else f.startswith("tour."):
+            continue
         try:
             current[f] = _get(form, f)
         except (KeyError, TypeError):
             current[f] = None
+    searched, gaps = _tour_facts(form, today) if several else _stay_facts(form, cal, today)
+    if several:
+        current.pop("tour")
+        stay, unfinished = _stay_facts(form, cal, today)
+        if not unfinished:
+            searched += (f"\nIf it becomes one stay again (tour null), its earlier values are still there and come back by themselves: "
+                         f"{form['destination']}. {stay.splitlines()[0]}")
+    missing = [f for f in ("name", "origin") if not form.get(f)] + gaps
+    return (f"Today is {today:%A %Y-%m-%d}.\nThis trip is {'several stops' if several else 'one stay'}.\n"
+            f"Current form: {json.dumps(current)}\n{searched}\n"
+            f"Still missing: {', '.join(missing) or 'nothing'}\n"
+            f"Names already used by other trips: {', '.join(sorted(taken)) or 'none'}")
+
+
+def _tour_facts(form: dict[str, Any], today: date) -> tuple[str, list[str]]:
+    stops = form["tour"]
+    gaps = [what for what, ok in (("a city for every stop", all(p.get("place") for p in stops.get("places", []))),
+                                  ("the day they leave home", stops.get("leave")), ("the day they fly home", stops.get("back"))) if not ok]
+    if not (trip := _tour_trip(form)):
+        return "Flights this form would search: unknown until it is filled in", gaps
+    if why := _tour_problem(form, today):
+        return f"This form can't be searched or saved: {why}", gaps
+    total = tour.nights_to_spend(trip)
+    return (f"Leaves {trip.tour.leave:%a %Y-%m-%d}, starts home {trip.tour.back:%a %Y-%m-%d}: {total} nights for the stops, "
+            f"{total - tour.asked_nights(trip)} of them spare. Searches needed: {len(tour.searches(trip, today))}"), gaps
+
+
+def _stay_facts(form: dict[str, Any], cal: WorkCalendar, today: date) -> tuple[str, list[str]]:
     try:
         pairs = _round_trips(form, cal, today)
         searched = _date_summary(pairs, lambda p: f"{p[0]:%a %Y-%m-%d} to {p[1]:%a %Y-%m-%d}")
@@ -329,15 +530,25 @@ def _context(form: dict[str, Any], taken: set[str], cal: WorkCalendar, today: da
         pairs, searched = [], "unknown (a date in the form is incomplete)"
     outbound = _one_way_dates(form.get("outbound_dates"), today)
     inbound = _one_way_dates(form.get("inbound_dates"), today)
-    missing = [f for f in ("name", "origin", "destination") if not form.get(f)]
-    if not (pairs or outbound or inbound):
-        missing.append("travel dates")
-    return (f"Today is {today:%A %Y-%m-%d}.\nCurrent form: {json.dumps(current)}\n"
-            f"Round trips this form would search: {searched}\n"
+    gaps = ["destination"] * (not form.get("destination")) + ["travel dates"] * (not (pairs or outbound or inbound))
+    return (f"Round trips this form would search: {searched}\n"
             f"Outbound-only dates this form would search: {_date_summary(outbound, lambda d: f'{d:%a %Y-%m-%d}')}\n"
-            f"Inbound-only dates this form would search: {_date_summary(inbound, lambda d: f'{d:%a %Y-%m-%d}')}\n"
-            f"Still missing: {', '.join(missing) or 'nothing'}\n"
-            f"Names already used by other trips: {', '.join(sorted(taken)) or 'none'}")
+            f"Inbound-only dates this form would search: {_date_summary(inbound, lambda d: f'{d:%a %Y-%m-%d}')}"), gaps
+
+
+def _replaced(messages: list[ChatMessage]) -> list[str]:
+    """What earlier answers overwrote, newest first, so the user can ask for it back."""
+    lines = []
+    for asked, answer in zip(messages, messages[1:], strict=False):
+        old = {f: v for f, v in answer.replaced.items() if f in FIELDS}
+        if isinstance(stops := old.get("tour"), dict):  # it can't be sent whole, so list the fields that can
+            old = {f: v for f, v in old.items() if f != "tour" and f not in ONE_STAY}
+            for part, value in stops.items():
+                rules = {f"{part}.{r}": v for r, v in value.items() if v} if isinstance(value, dict) else {part: value}
+                old |= {f"tour.{k}": v for k, v in rules.items()}
+        if old:
+            lines.append(f"- by the answer to {json.dumps(asked.content[:200], ensure_ascii=False)}: {json.dumps(old)}")
+    return lines[::-1]
 
 
 def _size(messages: list[dict]) -> int:
@@ -400,12 +611,18 @@ def _suggestions(answer: Answer) -> list[str]:
 
 def prepare(req: ChatRequest, trip_names: set[str], cal: WorkCalendar, today: date | None = None) -> list[dict]:
     """What will be sent to the model. A long chat loses its oldest messages; a form too big for any trip is refused."""
-    latest = {"role": "user", "content": [
-        {"type": "input_text", "text": _context(req.form, trip_names - {req.editing}, cal, today or date.today())},
-        {"type": "input_text", "text": f"User's message: {req.messages[-1].content}"}]}
+    context, old = _context(req.form, trip_names - {req.editing}, cal, today or date.today()), _replaced(req.messages)
+
+    def message() -> dict:
+        text = "\n".join([context, *(["Replaced earlier, newest first:", *old] if old else [])])
+        return {"role": "user", "content": [{"type": "input_text", "text": text},
+                                            {"type": "input_text", "text": f"User's message: {req.messages[-1].content}"}]}
+
+    while _size([latest := message()]) > MAX_INPUT_BYTES and old:
+        del old[-1]
     if _size([latest]) > MAX_INPUT_BYTES:
         raise TooLong("There is too much in the form for the assistant to read.")
-    history = [m.model_dump() for m in req.messages[:-1]]
+    history = [m.model_dump(include={"role", "content"}) for m in req.messages[:-1]]
     while history and _size([*history, latest]) > MAX_INPUT_BYTES:
         del history[:2]  # a question and its answer
     return [*history, latest]
@@ -422,7 +639,8 @@ def respond(client: openai.OpenAI, req: ChatRequest, trip_names: set[str], cal: 
         problems = "; ".join(f"{r['field']}: {r['reason']}" for r in rejected)
         messages = messages + [{"role": "assistant", "content": answer.model_dump_json()},
                      {"role": "user", "content": f"The app refused some values ({problems}) and applied nothing. Send the complete "
-                                                 "answer again with those fixed, or ask the user instead. Don't mention this message."}]
+                                                 "answer again with those fixed, or ask the user instead, with "
+                                                 "everything else still filled in. Don't mention this message."}]
         answer = _ask(client, messages, bill)
-        changes, rejected = _review(answer, taken, req.form, cal, today)
+        changes, rejected = _review(answer, taken, req.form, cal, today, final=True)
     return {"reply": answer.reply, "changes": changes, "rejected": rejected, "suggestions": _suggestions(answer)}

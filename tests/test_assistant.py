@@ -262,3 +262,216 @@ def test_a_city_can_fill_in_several_airports():
     for bad in ('"New York"', '"JFK,NYCX"', '""'):
         with pytest.raises(ValueError):
             assistant._check("origin", bad, set())
+
+
+def stops(*codes, nights=2, **more):
+    return [{"place": c, "nights": nights, "by": "fly", "overnight": False} | more for c in codes]
+
+
+def with_stops(client, **more):
+    """The form with a trip of several stops in it, as the browser sends it."""
+    return {**blank(client), "name": "west", "origin": "BOS", "destination": "DEN",
+            "tour": {"leave": "2038-03-05", "back": "2038-03-12", "flex_days": 0, "places": stops("DEN", "SEA"), "any_order": False,
+                     "home_by": "fly", **more}}
+
+
+def test_several_stops_arrive_as_one_change_so_undo_removes_them_all(llm):
+    client, _, replies = llm
+    replies.append({"reply": "ok", "changes": [
+        change("tour.places", [{"place": "den", "nights": 3}, {"place": "SEA", "nights": 2, "by": "own"}]),
+        change("tour.leave", "2038-03-05"), change("origin", "BOS")]})
+    r = say(client, blank(client), "Denver 3 nights, then drive to Seattle for 2").json()
+    assert r["rejected"] == [] and r["changes"] == {"origin": "BOS", "tour": {
+        "leave": "2038-03-05", "back": "", "flex_days": 0, "any_order": False, "home_by": "fly",
+        "places": [*stops("DEN", nights=3), *stops("SEA", by="own")]}}
+
+
+def test_a_trip_that_has_stops_is_changed_part_by_part(llm):
+    client, _, replies = llm
+    replies.append({"reply": "ok", "changes": [change("tour.flex_days", 1), change("tour.places", stops("SEA", "DEN"))]})
+    assert say(client, with_stops(client)).json()["changes"] == {"tour.flex_days": 1, "tour.places": stops("SEA", "DEN")}
+
+
+def test_stops_can_become_one_stay_again(llm):
+    client, _, replies = llm
+    replies.append({"reply": "ok", "changes": [change("tour", None), change("destination", "DEN"),
+                                               change("dates.pairs", [["2038-03-05", "2038-03-12"]])]})
+    assert say(client, with_stops(client)).json()["changes"] == {
+        "tour": None, "destination": "DEN", "dates.pairs": [["2038-03-05", "2038-03-12"]], "date_mode": "pairs"}
+
+
+@pytest.mark.parametrize("changes, why", [
+    ([change("tour.places", stops("DEN", "SEA", nights=6))], "you asked for 12 nights, but these dates leave room for 7"),
+    ([change("tour.leave", "2020-03-05")], "in the past"),
+    ([change("tour.places", stops("Denver", "SEA"))], "3-letter airport codes"),
+    ([change("tour.places", stops("DEN"))], "at least 2 items"),
+    ([change("tour.places", stops("DEN", "XYZ"))], "no airport has the code XYZ"),
+    ([change("tour.leave", "2038-03-04"), change("outbound.depart_between", {"start": "17:00", "end": None})], "doesn't use this"),
+    ([change("tour", {"leave": "2038-03-05"})], "can only be null"),
+])
+def test_stops_that_cannot_be_searched_go_back_to_the_model_with_the_reason(llm, changes, why):
+    client, sent, replies = llm
+    replies += [{"reply": "Done", "changes": changes}, {"reply": "Which should give?", "changes": []}]
+    r = say(client, with_stops(client)).json()
+    assert r["reply"] == "Which should give?" and r["changes"] == {} and r["rejected"] == []
+    assert why in sent[1]["input"][-1]["content"]
+
+
+def test_too_many_searches_come_back_with_what_does_fit(llm):
+    client, sent, replies = llm
+    wide = [change("tour.places", stops("DEN", "PHX", "SEA")), change("tour.any_order", True), change("tour.flex_days", 1),
+            change("tour.back", "2038-03-14")]
+    replies += [{"reply": "Done", "changes": wide}, {"reply": "Fixed days", "changes": [*wide[:2], wide[3]]}]
+    r = say(client, with_stops(client)).json()
+    assert "It fits with tour.flex_days 0 and tour.any_order true" in sent[1]["input"][-1]["content"]
+    assert r["changes"]["tour.any_order"] is True and r["rejected"] == []
+
+
+def test_stops_still_wrong_after_the_second_try_stay_because_the_form_says_why(llm):
+    client, _, replies = llm
+    wrong = {"reply": "Too many nights. Which should give?", "changes": [change("tour.places", stops("DEN", "SEA", nights=6))]}
+    replies += [wrong, wrong]
+    assert say(client, with_stops(client)).json()["changes"] == {"tour.places": stops("DEN", "SEA", nights=6)}
+
+
+def test_the_model_is_told_the_nights_and_searches_worked_out_by_code(llm):
+    client, sent, replies = llm
+    replies += [{"reply": "ok", "changes": []}] * 3
+    say(client, with_stops(client))
+    told = json.dumps(sent[0]["input"])
+    assert "This trip is several stops" in told and "7 nights for the stops, 3 of them spare" in told and "Still missing: nothing" in told
+    assert "dates.patterns" not in told and "Round trips this form would search" not in told
+    say(client, with_stops(client, back="", places=stops("DEN", "")))      # half filled in, as the browser sends it
+    assert "Still missing: a city for every stop, the day they fly home" in json.dumps(sent[1]["input"])
+    say(client, blank(client))
+    assert "This trip is one stay" in json.dumps(sent[2]["input"])
+
+
+LATE = {"start": "17:00:00", "end": None}
+
+
+def test_flight_times_of_several_stops_are_set_part_by_part(llm):
+    client, sent, replies = llm
+    replies.append({"reply": "ok", "changes": [change("tour.there.depart_between", {"start": "17:00", "end": None}),
+                                               change("tour.between.arrive_same_day", True), change("tour.home.arrive_between", None)]})
+    r = say(client, with_stops(client)).json()
+    assert len(sent) == 1 and r["changes"] == {
+        "tour.there.depart_between": LATE, "tour.between.arrive_same_day": True, "tour.home.arrive_between": None}
+
+
+def test_new_stops_bring_their_times_and_those_already_in_the_form(llm):
+    client, _, replies = llm
+    form = blank(client) | {"origin": "BOS"}
+    form["return"] = {"depart_between": None, "arrive_between": {"start": None, "end": "21:00:00"}, "arrive_same_day": False}
+    replies.append({"reply": "ok", "changes": [change("tour.places", stops("DEN", "SEA")),
+                                               change("tour.there.depart_between", {"start": "17:00", "end": None})]})
+    got = say(client, form).json()["changes"]
+    assert list(got) == ["tour"] and got["tour"]["there"] == {"depart_between": LATE} and got["tour"]["home"] == form["return"]
+    assert "between" not in got["tour"]
+
+
+@pytest.mark.parametrize("window, why", [({"start": "20:00", "end": "08:00"}, "before its start"), ({"start": "late", "end": None}, "")])
+def test_a_flight_time_that_cannot_be_is_refused(window, why):
+    with pytest.raises(ValueError, match=why):
+        assistant._check("tour.home.depart_between", json.dumps(window), set())
+
+
+@pytest.mark.parametrize("own", [change("tour.places", [*stops("DEN", by="own"), *stops("SEA")]), change("tour.home_by", "own")])
+def test_leaving_out_the_flight_from_or_to_home_is_questioned_once(llm, own):
+    """Seen live: "Tokyo, Kyoto, then back to Tokyo" left out the flight from home without saying so."""
+    client, sent, replies = llm
+    replies += [{"reply": "Done", "changes": [own]}] * 2
+    r = say(client, with_stops(client)).json()
+    assert len(sent) == 2 and "no flight" in sent[1]["input"][-1]["content"]
+    assert list(r["changes"]) == [own["field"]]  # they did ask for it, so it stays the second time
+    form = with_stops(client, home_by="own", places=[*stops("DEN", by="own"), *stops("SEA")])
+    replies.append({"reply": "ok", "changes": [change("tour.flex_days", 1)]})
+    say(client, form)
+    assert len(sent) == 3  # it was that way already
+
+
+def test_a_train_between_stops_is_not_questioned(llm):
+    client, sent, replies = llm
+    replies.append({"reply": "ok", "changes": [change("tour.places", [*stops("DEN"), *stops("SEA", by="own")])]})
+    say(client, with_stops(client))
+    assert len(sent) == 1
+
+
+def test_the_model_sees_what_its_earlier_answers_replaced(llm):
+    """So "put it back" restores what was there. The form alone no longer shows it."""
+    client, sent, replies = llm
+    replies.append({"reply": "Seattle is back.", "changes": []})
+    gone = {"role": "assistant", "content": "Removed Seattle.", "replaced": {"tour.places": stops("DEN", "SEA", nights=3), "nonsense": 1}}
+    history = [{"role": "user", "content": "Remove Seattle"}, gone]
+    assert say(client, with_stops(client, places=stops("DEN", "LAX")), "put it back", history).status_code == 200
+    context = sent[0]["input"][-1]["content"][0]["text"]
+    line = next(x for x in context.splitlines() if "Remove Seattle" in x)
+    assert "tour.places" in line and '"SEA"' in line and "nonsense" not in context
+    assert all(m.keys() == {"role", "content"} for m in sent[0]["input"])
+
+
+def test_replaced_stops_are_listed_as_the_fields_that_bring_them_back(llm):
+    client, sent, replies = llm
+    replies.append({"reply": "ok", "changes": []})
+    tour = with_stops(client, places=stops("DEN", "SEA", "LAX"))["tour"]
+    gone = {"role": "assistant", "content": "One stay now.", "replaced": {"tour": tour, "destination": ""}}
+    say(client, blank(client), "go back to the three cities", [{"role": "user", "content": "just Denver"}, gone])
+    line = next(x for x in sent[0]["input"][-1]["content"][0]["text"].splitlines() if "just Denver" in x)
+    assert "tour.places" in line and "tour.leave" in line and '"tour":' not in line
+    assert '"destination"' not in line  # stops don't use it, so sending it back would be refused
+
+
+def test_old_values_are_dropped_before_the_message_gets_too_long(llm, monkeypatch):
+    client, sent, replies = llm
+    replies += [{"reply": "ok", "changes": []}] * 2
+    say(client, blank(client), "hi")
+    monkeypatch.setattr(assistant, "MAX_INPUT_BYTES", assistant._size(sent[0]["input"]) + 1500)
+    history = []
+    for n in range(4):
+        history += [{"role": "user", "content": f"change {n}"},
+                    {"role": "assistant", "content": "ok", "replaced": {"name": f"old{n}-" + "x" * 600}}]
+    assert say(client, blank(client), "hi", history).status_code == 200
+    context = json.dumps(sent[1]["input"])
+    assert "old3-" in context and "old0-" not in context
+
+
+def test_the_newest_old_value_comes_first(llm):
+    client, sent, replies = llm
+    replies.append({"reply": "ok", "changes": []})
+    history = []
+    for asked, old in (("after 5", None), ("after 8", {"start": "17:00:00", "end": None})):
+        history += [{"role": "user", "content": asked},
+                    {"role": "assistant", "content": "ok", "replaced": {"outbound.depart_between": old}}]
+    say(client, blank(client), "go back to the time before", history)
+    context = sent[0]["input"][-1]["content"][0]["text"]
+    assert context.index('"after 8"') < context.index('"after 5"')
+
+
+def test_the_one_stay_still_in_the_form_is_mentioned_beside_the_stops(llm):
+    """So "go back to just Denver" doesn't ask for dates that come back by themselves."""
+    client, sent, replies = llm
+    replies += [{"reply": "ok", "changes": []}] * 2
+    form = with_stops(client)
+    say(client, form)
+    form["dates"] = {**form["dates"], "start": "2038-03-01", "end": "2038-03-31", "patterns": [{"depart": "fri", "return": "sun"}]}
+    say(client, form)
+    without, kept = (s["input"][-1]["content"][0]["text"] for s in sent)
+    assert "one stay again" not in without
+    line = next(x for x in kept.splitlines() if "one stay again" in x)
+    assert "DEN" in line and "Fri 2038-03-05 to Sun 2038-03-07" in line
+
+
+def test_flight_times_move_along_when_stops_become_one_stay(llm):
+    """As the form does when the last but one stop is removed. Else "after 5 PM" would be gone without a word."""
+    client, _, replies = llm
+    none = {"depart_between": None, "arrive_between": None, "arrive_same_day": False}
+    form = with_stops(client, there=none | {"depart_between": LATE}, between=none, home=none | {"arrive_same_day": True})
+    replies.append({"reply": "ok", "changes": [change("tour", None), change("destination", "DEN"),
+                                               change("return.arrive_same_day", False)]})
+    got = say(client, form).json()["changes"]
+    assert got["outbound.depart_between"] == LATE and got["return.arrive_same_day"] is False  # the answer's own value stays
+
+
+@pytest.mark.parametrize("field", ["outbound.depart_between", "tour.home.arrive_between"])
+def test_an_empty_time_limit_is_no_limit(field):
+    assert assistant._check(field, '{"start": null, "end": null}', set()) is None

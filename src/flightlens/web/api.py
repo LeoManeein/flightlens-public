@@ -21,10 +21,11 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from flightlens import accounts, allowance, assistant, home, keys, offsite, services, tour
 from flightlens.airports import airport_name, cities, place, unsearchable
+from flightlens.asked import needs_search
 from flightlens.budget import BudgetSettings
 from flightlens.config import TOUR_ROUTE, DateSpec, TourConfig, TripConfig
 from flightlens.dates import expand_date_pairs
@@ -58,6 +59,12 @@ class InviteIn(BaseModel):
 
 class KeyIn(BaseModel):
     key: str
+
+
+class EmailAlertsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    on: bool
+    to: str | None = None  # only the owner may say
 
 
 class RenameIn(BaseModel):
@@ -220,7 +227,10 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
     @app.get("/api/me")
     def me(paths: Mine, request: Request):
         email = request.state.identity["email"] if require_access else None
-        return {"email": email, "role": "friend" if paths.person else "owner", "needs_key": services.needs_key(paths),
+        mail = services.email_alerts_status(paths)
+        return {"email": email, "email_alerts": mail["on"] if mail["available"] else None,
+                "offer_email": bool(paths.person and mail["available"] and not mail["answered"]),
+                "role": "friend" if paths.person else "owner", "needs_key": services.needs_key(paths),
                 "has_trips": bool(services.all_trips(services.open_store(paths), paths))}
 
     @app.put("/api/settings/serpapi-key")
@@ -448,11 +458,35 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
 
     @app.get("/api/alerts")
     def alerts(paths: Mine, limit: int = 30):
-        return {"alerts": services.open_store(paths).recent_alerts(limit), "webhook_configured": bool(services.discord_url(paths))}
+        return {"alerts": services.open_store(paths).recent_alerts(limit), "webhook_configured": bool(services.discord_url(paths)),
+                "email": services.email_alerts_status(paths)}
+
+    @app.put("/api/alerts/email")
+    def put_email_alerts(paths: Mine, body: EmailAlertsIn):
+        """Turn your own alert emails on or off. The owner says where theirs go; a friend's go to the invited address."""
+        status, to = services.email_alerts_status(paths), (body.to or "").strip()
+        if paths.person and body.to is not None:
+            raise HTTPException(422, "Emails go to the address you were invited with.")
+        if body.on and not paths.person and not accounts.EXACT_EMAIL.fullmatch(to):
+            raise HTTPException(422, "Enter one full email address, like name@example.com.")
+        if body.on and not status["available"]:
+            raise HTTPException(503, "Emails can’t be sent yet: FlightLens’s owner has to finish setting up the server.")
+        services.set_email_alerts(paths, body.on, to if body.on else None)
+        return services.email_alerts_status(paths)
 
     @app.post("/api/alerts/test")
-    def test_alert(paths: Mine):
-        from flightlens.alerts import Alert
+    def test_alert(paths: Mine, by: str = "discord"):
+        from flightlens.alerts import Alert, NullNotifier
+        if paths.person or by == "email":
+            to = services.email_notifier(paths)
+            if isinstance(to, NullNotifier):
+                raise HTTPException(400, "Turn on email alerts first.")
+            if not services.may_test_email(paths, date.today()):
+                raise HTTPException(429, "That’s enough test emails for today. Try again tomorrow.")
+            if not to.send(Alert(kind="test", title="FlightLens test email", lines=["Price alerts will arrive at this address."],
+                                 url=os.environ.get("FLIGHTLENS_PUBLIC_URL"))):
+                raise HTTPException(502, f"The email couldn’t be sent ({to.failed}). Try again later.")
+            return {"sent": True}
         if not services.discord_url(paths):
             raise HTTPException(400, "DISCORD_WEBHOOK_URL is not set")
         ok = services.notifier_for(paths).send(Alert(kind="test", title="✅ FlightLens test alert",
@@ -694,6 +728,9 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         inbound_only = one_way_results("inbound_results", t.inbound_dates, t.return_)
         return {"run": dict(run), "pairs": pairs, "outbound_only": outbound_only, "inbound_only": inbound_only,
                 "verifications": vers, "searches": searches,
+                # Rules loosened since the search: it left out flights that may fit now (asked.py).
+                "needs_search": needs_search(t, [json.loads(r["query"]) for r in s.db.execute(
+                    "SELECT query FROM searches WHERE run_id = ? AND status != 'source_error'", (run["id"],))]),
                 "price_to_beat": beat_json(s, t), "watched": watched,
                 "reference": [r.model_dump() for r in t.reference_observations], "target_price": t.target_price,
                 "from": place(t.origin), "to": place(t.destination)}

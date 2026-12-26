@@ -144,7 +144,8 @@ def test_a_key_still_being_tested_is_not_saved_after_its_owner_is_removed(paths,
 # ---- what needs a key ---------------------------------------------------------------------------
 def test_a_friend_cannot_add_trips_or_search_until_a_key_is_saved(as_, friends, serpapi, submitted):  # noqa: F811
     ana = as_(ANA)
-    assert ana.get("/api/me").json() == {"email": ANA, "role": "friend", "needs_key": True, "has_trips": False}
+    assert ana.get("/api/me").json() == {"email": ANA, "role": "friend", "needs_key": True, "has_trips": False,
+                                             "email_alerts": None, "offer_email": False}
     r = new_trip(ana)
     assert r.status_code == 409 and "SerpApi key" in r.json()["detail"]
     trip = as_(OWNER).get("/api/settings/defaults").json()["new_trip"] | {"name": "beach", "origin": "BOS", "destination": "DEN"}

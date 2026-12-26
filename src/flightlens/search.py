@@ -9,6 +9,7 @@ from enum import StrEnum
 from pydantic import BaseModel, Field
 
 from flightlens.airports import same_city
+from flightlens.asked import asked
 from flightlens.carry_on import CarryOnRules
 from flightlens.combine import combine_one_ways
 from flightlens.config import TripConfig, TripPrefs
@@ -128,20 +129,22 @@ def _can_pass(offer: CashOffer, prefs: TripPrefs, rules: CarryOnRules) -> bool:
         prefs.carry_on_required and rules.for_offer(offer) == CarryOn.EXCLUDED)
 
 
-def _pairings(trip: TripConfig) -> list[dict[str, bool]]:
-    """Which airports may go together, with each rule on and off, where the trip's airports make a difference. All are
+def _pairings(trip: TripConfig) -> list[dict]:
+    """Which flights may go together, with each rule about two of them on and off, where the trip has a use for it. All are
     saved and the trip's rules reject what they don't allow, so changing a rule needs no new search."""
     homes = (False, True) if len(trip.origins) > 1 else (False,)
     towns = (False, True) if any(not same_city(trip.destinations[0], d) for d in trip.destinations) else (False,)
-    return [{"same_home": h, "same_city": c} for h in homes for c in towns]
+    hours = (None, trip.prefs.min_hours_at_destination) if trip.prefs.min_hours_at_destination else (None,)
+    return [{"same_home": h, "same_city": c, "min_hours": m} for h in homes for c in towns for m in hours]
 
 
 def _per_airport(outs: list[CashOffer], rets: list[CashOffer], trip: TripConfig, cost) -> list[CashOffer]:
     """The best few for each airport of a trip with several, so a cheap one doesn't use up every place in the list."""
     if len(trip.origins) < 2 and len(trip.destinations) < 2:
         return []
-    mine = [[o for o in outs if o.itineraries[0].origin == home] for home in trip.origins]
-    mine += [[o for o in outs if o.itineraries[0].destination == away] for away in trip.destinations]
+    homes, aways = (side if len(side) > 1 else [] for side in (trip.origins, trip.destinations))
+    mine = [[o for o in outs if o.itineraries[0].origin == home] for home in homes]
+    mine += [[o for o in outs if o.itineraries[0].destination == away] for away in aways]
     return [c for some in mine for rule in _pairings(trip) for c in combine_one_ways(some, rets, limit=5, cost=cost, **rule)]
 
 
@@ -199,22 +202,31 @@ def _run_all(jobs, provider: CashProvider, backup: CashProvider | None, pairs, r
     return done
 
 
+def _with_rules(o: SearchOutcome, trip: TripConfig, query: dict | None = None) -> SearchOutcome:
+    """The answer with the rules it was searched with (asked.py). A one-way search knows only the stops, and only if its source
+    was given them."""
+    stops = {} if o.query.get("max_stops") is None else {"max_stops": o.query["max_stops"]}
+    rules = {"rules": asked(trip).model_dump(mode="json")} if o.kind == "round_trip" and o.status != SearchStatus.SOURCE_ERROR else {}
+    return o.model_copy(update={"query": {**(o.query if query is None else query), **stops, **rules}})
+
+
 def _run_tour_search(trip: TripConfig, provider: CashProvider, today: date, plan: PaidPlan | None, run) -> TripSearchResult:
     """A trip with several stops: one search for each flight and day it could need, and the round trips from home. The plans
     are compared later, from the stored prices (tour.py)."""
-    started, need, stops = datetime.now(), searches(trip, today), trip.prefs.max_stops
+    started, need, stops, t = datetime.now(), searches(trip, today), trip.prefs.max_stops, trip.tour
 
     def ask(src: CashProvider, h: Hop) -> SearchOutcome:
-        return src.search_round_trip(h.frm, h.to, h.day, h.back, max_stops=stops) if h.back \
+        return src.search_round_trip(h.frm, h.to, h.day, h.back, max_stops=stops, out_leg=t.there, ret_leg=t.home,
+                                     prefs=trip.prefs) if h.back \
             else src.search_one_way(h.frm, h.to, h.day, max_stops=stops)
     jobs = [(h, f"{'round trip' if h.back else 'one-way'} {h.frm}→{h.to} {h.day}", lambda src, h=h: ask(src, h))
             for h in need if plan is None or h in plan.keys]
     done = run(jobs)
     # Named here, not by the provider, so a stored search can always be matched to its flight.
-    asked = {h: {"origin": h.frm, "dest": h.to, "date": h.day.isoformat(), "tour": True,
+    named = {h: {"origin": h.frm, "dest": h.to, "date": h.day.isoformat(), "tour": True,
                  **({"ret": h.back.isoformat()} if h.back else {})} for h in need}
-    outcomes = [done[h].model_copy(update={"query": asked[h]}) if h in done
-                else SearchOutcome.failure(provider.name, "round_trip" if h.back else "one_way", asked[h], NOT_SEARCHED) for h in need]
+    outcomes = [_with_rules(done[h], trip, named[h]) if h in done
+                else SearchOutcome.failure(provider.name, "round_trip" if h.back else "one_way", named[h], NOT_SEARCHED) for h in need]
     return TripSearchResult(trip=trip, started_at=started, finished_at=datetime.now(), outcomes=outcomes, pairs=[])
 
 
@@ -249,7 +261,7 @@ def run_trip_search(trip: TripConfig, provider: CashProvider, rules: CarryOnRule
             jobs.append((("rt", p), f"round trip {p[0]} – {p[1]}",
                          lambda src, p=p: src.search_round_trip(home, away, p[0], p[1],
                                                                 max_stops=prefs.max_stops, out_leg=trip.outbound,
-                                                                ret_leg=trip.return_, top_n=top_n)))
+                                                                ret_leg=trip.return_, top_n=top_n, prefs=prefs)))
     done: dict[tuple, SearchOutcome] = {}
     if plan:
         for key, _, _ in jobs:
@@ -273,9 +285,15 @@ def run_trip_search(trip: TripConfig, provider: CashProvider, rules: CarryOnRule
         candidates = rts[p].offers if p in rts else []
         # Combined again without airlines that can't pass: many cheap ones would use up every place in the first list.
         fit_o, fit_r = ([o for o in legs_ if _can_pass(o, prefs, rules)] for legs_ in (good_o, good_r))
-        def cost(its, price):
-            return value_of(its, price, cal, prefs).effective_cost
-        for a, b in ((good_o, good_r), (fit_o, fit_r)):
+        worth: dict[tuple[int, int], float] = {}  # what two flights' days cost and gain: the same however they are compared
+
+        def cost(its, price, worth=worth):
+            pair = id(its[0]), id(its[1])
+            if pair not in worth:
+                worth[pair] = value_of(its, 0, cal, prefs).effective_cost
+            return price + worth[pair]
+        same = len(fit_o) == len(good_o) and len(fit_r) == len(good_r)
+        for a, b in ((good_o, good_r),) if same else ((good_o, good_r), (fit_o, fit_r)):
             candidates = candidates + [c for rule in _pairings(trip) for c in combine_one_ways(a, b, limit=15, cost=cost, **rule)]
             candidates += _per_airport(a, b, trip, cost)
         candidates += _cheapest(o_ok, r_ok, limit=10)
@@ -296,7 +314,7 @@ def run_trip_search(trip: TripConfig, provider: CashProvider, rules: CarryOnRule
             status = PairStatus.NO_MATCH if candidates else PairStatus.NO_RESULTS
         results.append(PairResult(dates=p, status=status, passing=passing, rejected=rejected, errors=errors))
 
-    outcomes = list(outs.values()) + list(rets.values()) + list(rts.values())
+    outcomes = [_with_rules(o, trip) for o in (*outs.values(), *rets.values(), *rts.values())]
     return TripSearchResult(trip=trip, started_at=started, finished_at=datetime.now(), outcomes=outcomes, pairs=results,
                             outbound_only=[(d, outs[d]) for d in extra_dates],
                             inbound_only=[(d, rets[d]) for d in inbound_dates])

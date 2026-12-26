@@ -24,7 +24,7 @@ const KINDS: [Kind, string][] = [["depart_between", "Leaves"], ["arrive_between"
 const other = (k: Kind): Kind => (k === "depart_between" ? "arrive_between" : "depart_between");
 
 /** One flight, limited by when it leaves or when it lands. A trip saved with both keeps both until its times are changed here. */
-export function FlightTime({ id, title, leg, onChange }: { id: "outbound" | "return"; title: string; leg: LegPrefs; onChange: (l: LegPrefs) => void }) {
+export function FlightTime({ id, title, leg, onChange }: { id: string; title: string; leg: LegPrefs; onChange: (l: LegPrefs) => void }) {
   const [picked, setPicked] = useState<Kind>("depart_between");
   const [kept, setKept] = useState<Partial<Record<Kind, Window>>>({});  // what was set before switching, so switching back brings it back
   const [typing, setTyping] = useState(false);

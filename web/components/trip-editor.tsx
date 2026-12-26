@@ -1,7 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AirportPicker, useCities } from "@/components/airport-picker";
 import { Changed, ChangesContext, ChangeStrip, jumpTo } from "@/components/changed";
 import { FlightTime, TimeThere } from "@/components/flight-times";
@@ -9,14 +9,14 @@ import { HowOften } from "@/components/how-often";
 import { Check, Dollars, Remove, Section, SkipAirlines, ValueChips } from "@/components/form-controls";
 import { Button, Choices, Field, Pill } from "@/components/kit";
 import { emptyPlace, StopsEditor, typed, useTourPlan } from "@/components/stops-editor";
-import { TripAssistant } from "@/components/trip-assistant";
+import { Invitation, TripAssistant } from "@/components/trip-assistant";
 import { DatePreview, TripDates, useTripDates } from "@/components/trip-dates";
 import { cityOf, codesOf, either } from "@/lib/airports";
 import { api, AssistantStatus, problems, TourPlan, Trip } from "@/lib/api";
 import { list, plural, windowText } from "@/lib/format";
 import { useMe } from "@/lib/me";
 import { morph } from "@/lib/morph";
-import { activeDates, Change, DateMode, FormState, inForm, show } from "@/lib/trip-fields";
+import { activeDates, ANY_TIME, Change, DateMode, FormState, inForm, show, TOUR_FLIGHTS, withTimes } from "@/lib/trip-fields";
 import { everyText, whenRuns, WINDOWS, windowOf } from "@/lib/search-times";
 import { stopsRule } from "@/lib/trips";
 
@@ -47,7 +47,7 @@ export default function TripEditor() {
 /** `at`: the field to scroll to first, when a link from the Trip page is about one. */
 function Editor({ name, at }: { name: string | null; at: string | null }) {
   const router = useRouter();
-  const friend = useMe()?.role === "friend";  // whose searches are paid as well (services.search_cost)
+  const me = useMe(), friend = me?.role === "friend";  // whose searches are paid as well (services.search_cost)
   const [trip, setTrip] = useState<Trip | null>(null);
   const [newName, setNewName] = useState(name ?? "");
   const [savedName, setSavedName] = useState(name);  // a rename can save before the rest of the form does
@@ -57,7 +57,8 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
   const usesPairs = (trip?.dates.pairs.length ?? 0) > 0 && !(trip?.dates.patterns.length);
   const [mode, setMode] = useState<DateMode>("patterns");
 
-  const [chatOpen, setChatOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false), [chatClosed, setChatClosed] = useState(false);  // closed: after it was open
+  const closeChat = useCallback(() => { setChatOpen(false); setChatClosed(true); }, []);
   const [ai, setAi] = useState<AssistantStatus | null>(null);
   useEffect(() => { api<AssistantStatus>("/api/trip-assistant").then(setAi).catch(() => {}); }, []);
   const aiOff = friend && ai?.available === false;
@@ -69,7 +70,7 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
   useEffect(() => {
     if (!name) api<{ new_trip: Trip }>("/api/settings/defaults").then((r) => setTrip(r.new_trip)).catch(() => setTrip(blank()));
     if (name) api<Trip>(`/api/trips/${encodeURIComponent(name)}`).then((t) => {
-      setTrip(t);
+      setTrip(t.tour ? { ...t, tour: withTimes(t.tour) } : t);
       setMode(t.dates.pairs.length && !t.dates.patterns.length ? "pairs" : "patterns");
     }).catch(() => setErrors(["This trip couldn’t be loaded. It may have been renamed or deleted."]));
   }, [name]);
@@ -93,13 +94,17 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
   const setMonitor = (patch: Partial<Trip["monitor"]>) => set({ monitor: { ...trip.monitor, ...patch } });
 
   const applyForm = ({ date_mode, ...next }: FormState) => {
-    setTrip(next); setNewName(next.name); setMode(date_mode);
+    const apply = () => { setTrip(next); setNewName(next.name); setMode(date_mode); };
+    if (!next.tour === !trip.tour) apply(); else morph(apply);
   };
 
   const highlighted = lastChanges.filter((c) => inForm(form, c));
   const reversed = dates.pairs.some(([a, b]) => a && b && b < a);
   const oneWay = [...(trip.outbound_dates ?? []), ...(trip.inbound_dates ?? [])].filter(Boolean).length;
   const tour = trip.tour ?? null, bookable = !!plan && !plan.problem;
+  // Only flights that are searched have times. In any order, any of the stops can be the first.
+  const flying = tour?.places.map((p) => p.by === "fly") ?? [];
+  const flown = tour ? TOUR_FLIGHTS.filter(([part]) => part === "home" ? tour.home_by === "fly" : part === "there" ? flying[0] || (tour.any_order && flying.some(Boolean)) : flying.slice(tour.any_order ? 0 : 1).some(Boolean)) : [];
   const homes = codesOf(trip.origin), both = tour ? [] : homes.filter((c) => codesOf(trip.destination).includes(c));
   const towns = [...new Set(codesOf(trip.destination).map((c) => cityOf(cities, c)?.name ?? c))];
   const missing = tour ? [!trip.origin && "where from", tour.places.some((p) => !p.place) && "a city for every stop", !(typed(tour.leave) && typed(tour.back)) && "the days you leave and fly home", !newName && "a trip name"].filter((m) => m !== false)
@@ -114,10 +119,8 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
 
   const addStop = () => {
     const [leave, back] = pairs[0] ?? ["", ""];
-    morph(() => {
-      setChatOpen(false);
-      set({ tour: { leave, back, flex_days: 0, any_order: false, home_by: "fly", places: [{ ...emptyPlace, place: trip.destination }, emptyPlace] } });
-    });
+    morph(() => set({ tour: { leave, back, flex_days: 0, any_order: false, home_by: "fly", places: [{ ...emptyPlace, place: trip.destination }, emptyPlace],
+      there: trip.outbound, between: ANY_TIME, home: trip.return } }));
   };
 
   const save = async () => {
@@ -168,14 +171,14 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
     <div className="form">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="form-title min-w-0 break-words">{savedName ? `Edit ${savedName}` : "New trip"}</h1>
-        {!chatOpen && !aiOff && !tour && <Button onClick={() => setChatOpen(true)}>Fill in with AI</Button>}
+        {!aiOff && <Invitation editing={!!savedName} open={chatOpen} back={chatClosed && !chatOpen} onOpen={() => setChatOpen(true)} />}
       </div>
       {!name && !tour && <p className="hint">Works best once you know roughly where and when. Still deciding? <a className="link" href="https://www.google.com/travel/explore" target="_blank" rel="noopener noreferrer">See where you could go on Google Flights<span aria-hidden> ↗</span><span className="sr-only">, opens a new tab</span></a>, then come back.</p>}
       {!chatOpen && <ChangeStrip changes={highlighted} onClear={() => setLastChanges([])} />}
 
       {tour ? (
         <StopsEditor origin={trip.origin} tour={tour} plan={plan} retry={retry} friend={friend} cities={cities} homeRule={homeRule} onOrigin={(origin) => set({ origin })} onChange={(tour) => set({ tour })}
-          onOne={(destination) => morph(() => set({ tour: null, destination }))} />
+          onOne={(destination) => morph(() => set({ tour: null, destination, outbound: tour.there ?? trip.outbound, return: tour.home ?? trip.return }))} />
       ) : (
       <div className="route">
         <Changed field="origin"><AirportPicker label="From" value={trip.origin} onChange={(origin) => set({ origin })} /></Changed>
@@ -264,6 +267,16 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
         <TimeThere where={towns.length ? `in ${list(towns).replace(/ and (?=[^,]*$)/, " or ")}` : "at your destination"} trip={trip} preview={preview} onChange={(min_hours_at_destination) => setPrefs({ min_hours_at_destination })} />
       </section></>}
 
+      {tour && flown.length > 0 && (
+        <section className="block-row">
+          <h2 className="!mb-1">Flight times</h2>
+          <p className="mb-4 text-sm text-muted">Limit when flights leave or when they land, not both. Times are local.</p>
+          <div className="flight-times">
+            {flown.map(([part, title]) => <FlightTime key={part} id={`tour.${part}`} title={title} leg={tour[part] ?? ANY_TIME} onChange={(leg) => set({ tour: { ...tour, [part]: leg } })} />)}
+          </div>
+        </section>
+      )}
+
       <section className="block-row flex flex-wrap items-end gap-x-10 gap-y-4">
         <Changed field="prefs.max_stops">
           <h2 className="mb-2.5">{tour ? "Layovers on each flight" : "Stops"}</h2>
@@ -298,7 +311,7 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
       <h2 className="border-t border-line pt-5 mb-2">More options</h2>
       <div className="rows">
         <Section title="Airlines and travel time" value={limits(trip)}
-          fields={["prefs.exclude_carriers", "prefs.max_duration_hours", "outbound.arrive_same_day", "return.arrive_same_day"]}>
+          fields={["prefs.exclude_carriers", "prefs.max_duration_hours", "outbound.arrive_same_day", "return.arrive_same_day", ...TOUR_FLIGHTS.map(([part]) => `tour.${part}.arrive_same_day`)]}>
           <div className="pair-grid">
             <Changed field="prefs.exclude_carriers"><SkipAirlines label="Airlines to skip" codes={trip.prefs.exclude_carriers} onChange={(exclude_carriers) => setPrefs({ exclude_carriers })} /></Changed>
             <Changed field="prefs.max_duration_hours"><Field label={tour ? "Longest travel time for each flight, in hours" : "Longest travel time each way, in hours"}>
@@ -306,18 +319,18 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
             </Field></Changed>
             {!tour && <><Changed field="outbound.arrive_same_day"><Check checked={trip.outbound.arrive_same_day} onChange={(arrive_same_day) => set({ outbound: { ...trip.outbound, arrive_same_day } })}>Flight there must land the day it leaves</Check></Changed>
             <Changed field="return.arrive_same_day"><Check checked={trip.return.arrive_same_day} onChange={(arrive_same_day) => set({ return: { ...trip.return, arrive_same_day } })}>Flight home must land the day it leaves</Check></Changed></>}
+            {tour && flown.map(([part, title]) => (
+              <Changed key={part} field={`tour.${part}.arrive_same_day`}><Check checked={!!tour[part]?.arrive_same_day} onChange={(arrive_same_day) => set({ tour: { ...tour, [part]: { ...ANY_TIME, ...tour[part], arrive_same_day } } })}>
+                {title} must land the day {part === "between" ? "they leave" : "it leaves"}</Check></Changed>
+            ))}
           </div>
         </Section>
         <PriceChecks tour={!!tour} friend={friend} monitor={trip.monitor} scheduled={scheduled} onChange={setMonitor} />
-        {!friend && tour && (
-          <Section title="Alerts" value={trip.monitor.alerts ? "Failed searches only" : "Off"} fields={[]}>
-            <Check checked={trip.monitor.alerts} onChange={(alerts) => setMonitor({ alerts })} hint="At most once a day. Price drops aren’t sent for trips with several stops yet, so check the trip’s page for those.">Message me on Discord when a search or price check fails</Check>
-          </Section>
-        )}
-        {!friend && !tour && (
-          <Section title="Price alerts" value={trip.monitor.alerts ? "On" : "Off"} fields={["monitor.alerts", "monitor.alert_min_drop"]}>
-            <Changed field="monitor.alerts"><Check checked={trip.monitor.alerts} onChange={(alerts) => setMonitor({ alerts })} hint="Also when a search or price check fails, at most once a day.">Message me on Discord when the price drops</Check></Changed>
-            <Changed field="monitor.alert_min_drop" className="mt-3.5 max-w-xs"><Field label="Same flight again only after it drops by another"><Dollars value={trip.monitor.alert_min_drop} onChange={(v) => setMonitor({ alert_min_drop: v ?? 0 })} /></Field></Changed>
+        {(!friend || me?.email_alerts != null) && (
+          <Section title="Price alerts" value={!trip.monitor.alerts ? "Off" : friend && !me?.email_alerts ? "Off in your settings" : "On"} fields={["monitor.alerts", "monitor.alert_min_drop"]}>
+            <Changed field="monitor.alerts"><Check checked={trip.monitor.alerts} onChange={(alerts) => setMonitor({ alerts })} hint={`${tour ? "For the whole trip, once the airlines confirm every ticket. " : ""}${friend ? "Also when a search or price check fails, at most once a day." : "If a search or price check fails, Discord tells you, at most once a day."}`}>{friend || me?.email_alerts ? "Email me" : "Message me on Discord"} when the {tour ? "total" : "price"} drops</Check></Changed>
+            {friend && !me?.email_alerts && <p className="mt-2 text-sm">Your emails are off. Save this trip, then turn them on in <Link href="/settings" className="link">Settings</Link>.</p>}
+            <Changed field="monitor.alert_min_drop" className="mt-3.5 max-w-xs"><Field label={`Same flight${tour ? "s" : ""} again only after ${tour ? "they drop" : "it drops"} by another`}><Dollars value={trip.monitor.alert_min_drop} onChange={(v) => setMonitor({ alert_min_drop: v ?? 0 })} /></Field></Changed>
           </Section>
         )}
         {!tour && <><Section title="How trips are ranked" value={`Day off $${trip.prefs.pto_day_cost}, extra day there $${trip.prefs.extra_day_value}`} fields={["prefs.pto_day_cost", "prefs.extra_day_value"]}>
@@ -375,7 +388,7 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
         </div>
       </div>
     </div>
-    <TripAssistant open={chatOpen} onClose={() => setChatOpen(false)} form={form} live={live} editing={savedName} ready={ready}
+    <TripAssistant open={chatOpen} onClose={closeChat} form={form} live={live} editing={savedName} ready={ready}
       left={ai?.left_percent ?? null} onLeft={(left_percent) => setAi({ available: true, left_percent })}
       onAnswer={(next, changes) => { if (changes.length) applyForm(next); setLastChanges(changes); }} onUndo={applyForm} />
     </div>
@@ -408,11 +421,12 @@ function summary(trip: Trip, { trips }: DatePreview, oneWay: number): string {
   ].filter(Boolean).join(", ");
 }
 
-function limits({ prefs, outbound, return: back }: Trip): string {
+function limits({ prefs, outbound, return: back, tour }: Trip): string {
+  const flights = tour ? TOUR_FLIGHTS.map(([part]) => tour[part]) : [outbound, back];
   return [
     prefs.exclude_carriers.length ? `Skip ${show("prefs.exclude_carriers", prefs.exclude_carriers)}` : null,
     prefs.max_duration_hours ? `up to ${prefs.max_duration_hours} h` : null,
-    outbound.arrive_same_day || back.arrive_same_day ? "lands the same day" : null,
+    flights.some((l) => l?.arrive_same_day) ? "lands the same day" : null,
   ].filter(Boolean).join(", ").replace(/^./, (c) => c.toUpperCase()) || "No limits";
 }
 

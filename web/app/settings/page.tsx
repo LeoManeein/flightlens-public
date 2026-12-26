@@ -4,9 +4,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Dollars, fullTime, ValueChips } from "@/components/form-controls";
 import { useTheme } from "@/components/header";
 import { Button, Choices, Field, Pill, Row, Technical } from "@/components/kit";
-import { api, Budget, problems, Trip, WorkCalendar } from "@/lib/api";
+import { api, Budget, EmailAlerts, problems, Trip, WorkCalendar } from "@/lib/api";
 import { monthDay, plural } from "@/lib/format";
-import { useMe } from "@/lib/me";
+import { forgetMe, useMe } from "@/lib/me";
 import { chooseTheme, THEMES } from "@/lib/theme";
 import { HowOften } from "@/components/how-often";
 import { whenRuns } from "@/lib/search-times";
@@ -32,7 +32,7 @@ export default function SettingsPage() {
   const [saved, setSaved] = useState<Settings | null>(null);
   const [now, setNow] = useState<Settings | null>(null);
   const [holidays, setHolidays] = useState<Holiday[]>([]);
-  const [alerts, setAlerts] = useState<boolean | null>(null);
+  const [alerts, setAlerts] = useState<boolean | null>(null), [mail, setMail] = useState<EmailAlerts | null>(null);
   const me = useMe();
   const [plan, setPlan] = useState<number | null>(null);
   const [lost, setLost] = useState(false);
@@ -48,10 +48,10 @@ export default function SettingsPage() {
   }), []);
   /** `before`: the saved settings until now. Settings changed on screen since then stay as they are. */
   const load = useCallback((before?: Settings) => Promise.all([
-    loadHolidays(), api<{ defaults: Defaults }>(PATHS.defaults), api<Budget>("/api/budget"), api<{ webhook_configured: boolean }>("/api/alerts?limit=1"),
+    loadHolidays(), api<{ defaults: Defaults }>(PATHS.defaults), api<Budget>("/api/budget"), api<{ webhook_configured: boolean; email: EmailAlerts }>("/api/alerts?limit=1"),
   ]).then(([calendar, d, b, a]) => {
     const all = { calendar, defaults: d.defaults, budget: b.settings };
-    setSaved(all); setPlan(b.plan_limit); setAlerts(a.webhook_configured); setLost(false);
+    setSaved(all); setPlan(b.plan_limit); setAlerts(a.webhook_configured); setMail(a.email); setLost(false);
     setNow((n) => (n && before ? keepEdits(n, before, all) : all));
   }).catch(() => setLost(true)), [loadHolidays]);
   useEffect(() => { load(); }, [load]);
@@ -151,8 +151,8 @@ export default function SettingsPage() {
             <Field label="Kept for searches you start" hint="Automatic searches never use these."><input type="number" min={0} className="input" value={budget.reserve} onChange={(e) => setBudget({ reserve: Number(e.target.value) })} /></Field>
           </div>
         </Row>
-        {me?.role === "friend" ? <Row title="Discord alerts" value="Not available yet"><p className="text-muted">Alerts can’t be sent to you yet. Your trips and prices are always here.</p></Row>
-          : <Alerts configured={alerts} />}
+        {me && mail && <EmailRow owner={me.role === "owner"} mail={mail} onChange={setMail} />}
+        {me?.role === "owner" && <Discord configured={alerts} flights={!mail?.on} />}
         <ThemeRow />
         <Backup onImported={() => load(saved)} />
       </div>
@@ -170,22 +170,48 @@ export default function SettingsPage() {
   );
 }
 
-function Alerts({ configured }: { configured: boolean | null }) {
+/** The owner's Discord channel: problems, and flight alerts until their email is on. */
+function Discord({ configured, flights }: { configured: boolean | null; flights: boolean }) {
   const [sent, setSent] = useState<{ text: string; error?: string } | null>(null);
   const test = () => {
     setSent({ text: "Sending…" });
     api("/api/alerts/test", { method: "POST" }).then(() => setSent({ text: "Sent. Check your Discord channel." })).catch((e) => setSent({ text: "That didn’t send.", error: problems(e)[0] }));
   };
   return (
-    <Row title="Discord alerts" value={configured ? "On" : "Not set up"}>
+    <Row title="App problems" value={configured ? "To Discord" : "Not set up"}>
       {configured ? <>
-        <p className="text-muted">You get a message when an airline price beats your best price or reaches your target, when a watched flight drops, and once a day if a search fails.</p>
+        <p className="text-muted">{flights ? "Flight alerts come here too, until you turn on email above. " : ""}You get a message, at most once a day for each problem, when a search fails, an email can’t be sent, a friend’s search fails or the backup fails.</p>
         <div className="mt-3 flex flex-wrap items-center gap-2.5"><Button onClick={test}>Send a test alert</Button><span role="status" className="text-sm">{sent?.text}</span></div>
         {sent?.error && <Technical className="mt-1.5" lines={[sent.error]} />}
       </> : <>
         <p className="text-muted">In Discord, open the channel’s settings, then Integrations, Webhooks, New Webhook, and copy its address. Then save it with this name and restart FlightLens. The README says where:</p>
         <code className="mt-2 block break-words font-mono text-sm">DISCORD_WEBHOOK_URL</code>
       </>}
+    </Row>
+  );
+}
+
+/** Flight alerts by email. Turning them on or off is saved right away. Only the owner says where theirs go. */
+function EmailRow({ owner, mail, onChange }: { owner: boolean; mail: EmailAlerts; onChange: (mail: EmailAlerts) => void }) {
+  const [note, setNote] = useState<string | null>(null), [busy, setBusy] = useState(false), [to, setTo] = useState(mail.to ?? "");
+  const run = (work: Promise<unknown>, doing: string, done: string) => {
+    setBusy(true); setNote(doing);
+    work.then(() => setNote(done)).catch((e) => setNote(problems(e)[0])).finally(() => setBusy(false));
+  };
+  const save = (on: boolean, done: string) => run(api<EmailAlerts>("/api/alerts/email", { method: "PUT", body: JSON.stringify(owner && on ? { on, to } : { on }) }).then((m) => { onChange(m); forgetMe(); }), "Saving…", done);
+  if (!mail.available && !mail.on) return <Row title="Flight alerts" value={owner ? "To Discord" : "Not available yet"}><p className="text-muted">{owner ? "To get them by email, set up Resend on the server. The README says how." : "Alerts can’t be sent to you yet. Your trips and prices are always here."}</p></Row>;
+  return (
+    <Row title="Flight alerts" value={!mail.on ? owner ? "To Discord" : "Off" : mail.available ? "By email" : "On, but can’t be sent right now"}>
+      {owner && <form className="mb-3.5 flex max-w-md flex-wrap items-end gap-2" onSubmit={(e) => { e.preventDefault(); if (!busy) save(true, "Saved. Flight alerts go to this address."); }}>
+        <div className="min-w-0 flex-1"><Field label="Send them to"><input type="email" required className="input" autoComplete="off" value={to} onChange={(e) => setTo(e.target.value)} /></Field></div>
+        {to.trim() !== (mail.to ?? "") && mail.on && <Button type="submit" disabled={busy}>Save address</Button>}
+      </form>}
+      <Check checked={mail.on} onChange={(on) => !busy && save(on, on ? "Turned on." : "Turned off.")} hint={`${mail.to && !owner ? `Sent to ${mail.to}, when` : "When"} an airline price beats your best price or reaches your target${owner ? ", or a watched flight drops. While this is off, they go to Discord." : ", and once a day if a search fails."} You can leave a trip out on its form.`}>Email me when a price drops</Check>
+      {!owner && <p className="mt-3 text-sm text-muted">A service called Resend delivers these emails. FlightLens’s owner has the account there, so they could see what’s in them, including your trips.</p>}
+      <div className="mt-3 flex flex-wrap items-center gap-2.5">
+        {mail.on && mail.available && <Button disabled={busy} onClick={() => run(api("/api/alerts/test?by=email", { method: "POST" }), "Sending…", "Sent. Check your inbox, and your spam folder.")}>Send a test email</Button>}
+        <span role="status" className="text-sm">{note}</span>
+      </div>
     </Row>
   );
 }

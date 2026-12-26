@@ -17,7 +17,7 @@ from fli.models import Airline
 from flightlens.config import LegPrefs, TripPrefs
 from flightlens.filters import evaluate_itinerary
 from flightlens.models import CashOffer, Freshness, Itinerary, SearchOutcome, Segment, Ticketing
-from flightlens.verify.serpapi import SerpApiClient, SerpApiError, asked_at, flight_code
+from flightlens.verify.serpapi import WHOLE_LIST, SerpApiClient, SerpApiError, asked_at, flight_code, listed
 
 LIVE_FOR = timedelta(minutes=10)  # an answer older than this (from a cache) is labelled CACHED
 
@@ -70,42 +70,43 @@ class SerpApiProvider:
         """At most `max_searches` paid calls, however many the shared client still allows."""
         self._client, self._stop_at, self._exclude = client, client.calls + max_searches, set(exclude_carriers)
 
-    def _ask(self, needed: int = 1, **params) -> tuple[list[dict], datetime]:
-        """Priced rows, asking once more past SerpApi's cache if the first answer is empty."""
-        for extra in ({}, {"no_cache": "true"}):
+    def _ask(self, max_stops: int, needed: int = 1, **params) -> tuple[list[dict], datetime]:
+        """Priced rows, asking once more past SerpApi's cache if the first answer is empty. The first page has every nonstop;
+        the whole list is asked for when stops are allowed, and the retry is without it."""
+        for extra in (WHOLE_LIST if max_stops else {}, {"no_cache": "true"}):
             if self._client.calls + needed > self._stop_at:
                 raise SerpApiError("this run's paid-search limit is used up")
             data = self._client.flights(**params, **extra)
-            rows = [r for r in (data.get("best_flights") or []) + (data.get("other_flights") or [])
-                    if r.get("price") is not None and r.get("flights")]
+            rows = [r for r in listed(data) if r.get("price") is not None and r.get("flights")]
             if rows:
                 return rows, asked_at(data) or datetime.now()
         raise SerpApiError("no flights returned, which SerpApi sometimes does for flights that exist")
 
     def search_one_way(self, origin: str, dest: str, day: date, *, max_stops: int) -> SearchOutcome:
-        query = {"origin": origin, "dest": dest, "date": day.isoformat()}
+        query = {"origin": origin, "dest": dest, "date": day.isoformat()} | ({} if max_stops else {"max_stops": 0})  # asked.py
         try:
-            rows, at = self._ask(departure_id=origin, arrival_id=dest, outbound_date=day.isoformat(), type="2")
+            rows, at = self._ask(max_stops, departure_id=origin, arrival_id=dest, outbound_date=day.isoformat(), type="2")
             return SearchOutcome.success(self.name, "one_way", query, [_offer([_itinerary(r)], r["price"], at) for r in rows])
         except Exception as e:  # noqa: BLE001 — any failure is a SOURCE_ERROR, not "no flights"
             return SearchOutcome.failure(self.name, "one_way", query, _reason(e))
 
     def search_round_trip(self, origin: str, dest: str, out_day: date, ret_day: date, *, max_stops: int,
-                          out_leg: LegPrefs | None = None, ret_leg: LegPrefs | None = None, top_n: int = 5) -> SearchOutcome:
+                          out_leg: LegPrefs | None = None, ret_leg: LegPrefs | None = None, top_n: int = 5,
+                          prefs: TripPrefs | None = None) -> SearchOutcome:
         """Returns for one outbound only, the cheapest that fits the rules: each further one is another paid call."""
         query = {"origin": origin, "dest": dest, "out": out_day.isoformat(), "ret": ret_day.isoformat()}
         params = {"departure_id": origin, "arrival_id": dest, "outbound_date": out_day.isoformat(), "type": "1",
                   "return_date": ret_day.isoformat()}
         try:
-            rows, _ = self._ask(needed=2, **params)
-            prefs = TripPrefs(max_stops=max_stops)
+            rows, _ = self._ask(max_stops, needed=2, **params)
+            prefs = prefs or TripPrefs(max_stops=max_stops)
             fits = [(r, it) for r in rows if r.get("departure_token")
                     and not evaluate_itinerary(it := _itinerary(r), out_leg or LegPrefs(), prefs)
                     and not self._exclude & set(it.carriers)]
             if not fits:
                 return SearchOutcome.success(self.name, "round_trip", query, [])
             row, out = min(fits, key=lambda f: f[0]["price"])
-            returns, at = self._ask(**params, departure_token=row["departure_token"])
+            returns, at = self._ask(max_stops, **params, departure_token=row["departure_token"])
             return SearchOutcome.success(self.name, "round_trip", query,
                                          [_offer([out, _itinerary(r)], r["price"], at) for r in returns])
         except Exception as e:  # noqa: BLE001

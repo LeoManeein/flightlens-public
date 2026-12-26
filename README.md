@@ -12,7 +12,7 @@ Flight search that ranks trips by what they really cost: the fare, the vacation 
 
 - **Searches every date pair** of a flexible trip, as round trips and as two separate one-ways.
 - **Searches by city.** Pick New York and it covers JFK, LaGuardia and Newark in one search. Leave out airports you don't want, or add another city. A trip may fly home to a different airport if that's better, unless you say no.
-- **Plans trips with several stops.** Say where you want to stay and the fewest nights in each place. It searches every flight from home and back, then finds the cheapest days, and the cheapest order if you allow any. Each flight is its own ticket, except that the first and last can be a round trip. Open any flight to see that day's other choices and what it cost in each search.
+- **Plans trips with several stops.** Say where you want to stay and the fewest nights in each place. It searches every flight from home and back, then finds the cheapest days, and the cheapest order if you allow any. Each flight is its own ticket, except that the first and last can be a round trip. Open any flight to see that day's other choices and what it cost in each search. Flights from home, between stops and home can each have their own times.
 - **Applies your rules:** departure and arrival windows, stops, duration, carry-on, and minimum time at the destination. Rejected options stay visible with the reason.
 - **Ranks by value**, not only price:
 
@@ -24,10 +24,11 @@ Flight search that ranks trips by what they really cost: the fare, the vacation 
 - **Lets you pick the flights.** Choose a departing and a return flight, and see what that pair cost in each earlier search.
 - **Says why a date has no price:** which rule hides the flights it found, and the one change that would show some.
 - **Confirms the seller.** A search price may come from an agency or leave out a bag, so shortlisted options are checked for the airline's own price and what that fare includes.
-- **Fills in the trip form from a description** (optional). The assistant uses the OpenAI API. It only proposes values, and you save the trip.
+- **Reads the whole flight list.** Google first shows only part of it: 9 of 126 flights in one test. If you loosen a rule that was part of the last search, the page says a new search is needed.
+- **Fills in the trip form from a description** (optional), including trips with several stops. The assistant uses the OpenAI API. It only proposes values, and you save the trip.
 - **Keeps going when the free search fails.** Scheduled runs can fill the gaps with a few paid searches, inside the same budget.
 - **Can be shared with invited friends** when hosted. Each person has their own database, and friends search with their own SerpApi key.
-- **Tracks prices** on a schedule and sends Discord alerts when an airline-direct fare beats your best known price.
+- **Tracks prices** on a schedule and alerts you by email or Discord when an airline-direct fare beats your best known price, for trips with several stops too. The email shows the price history.
 
 ## How it works
 
@@ -40,7 +41,7 @@ flowchart LR
   S --> F[Google Flights via Fli]
   S --> V[SerpApi seller check and backup]
   S --> DB[(SQLite)]
-  J --> D[Discord alerts]
+  J --> D[Email and Discord alerts]
 ```
 
 One process serves the dashboard, the API and the scheduler. A few decisions worth a look:
@@ -56,6 +57,8 @@ One process serves the dashboard, the API and the scheduler. A few decisions wor
 | When hosted, sign-in fails closed: missing settings block access instead of allowing it | [`auth.py`](src/flightlens/web/auth.py) |
 | Each person's trips are in a separate file, picked by the email they signed in with | [`accounts.py`](src/flightlens/accounts.py) |
 | A paid search plans which dates fit its limit first. The rest are "not searched", never "no flights" | [`search.py`](src/flightlens/search.py) |
+| A second, plain version of every rule is compared with the app on invented trips | [`test_accuracy_independent.py`](tests/test_accuracy_independent.py) |
+| Loosening a rule that was part of the search asks for a new one, because the old one left flights out | [`asked.py`](src/flightlens/asked.py) |
 | Whether a carry-on is included depends on the airline and the route | [`carry_on.py`](src/flightlens/carry_on.py), [`carry_on.yaml`](config/carry_on.yaml) |
 
 What I learned about each data source is in [docs/providers.md](docs/providers.md).
@@ -71,7 +74,7 @@ uv run flightlens import config/trips.example.yaml
 uv run flightlens serve          # http://127.0.0.1:8000
 ```
 
-Searching needs no key. For seller checks and alerts, copy `.env.example` to `.env` and add a [SerpApi](https://serpapi.com) key or a Discord webhook URL.
+Searching needs no key. For seller checks and alerts, copy `.env.example` to `.env` and add a [SerpApi](https://serpapi.com) key, a Discord webhook URL, or a Resend key for email.
 
 Or with Docker, which also needs a `.env` file:
 
@@ -110,6 +113,7 @@ Install and start it as shown in [Run it](#run-it). Skip the `import` line if yo
 | `SERPAPI_API_KEY` | Seller checks (the airline's own price and what the fare includes) and backup searches | Create an account at [serpapi.com](https://serpapi.com), then copy the key from [Manage API key](https://serpapi.com/manage-api-key) |
 | `OPENAI_API_KEY` | The trip assistant. Your messages, the form and your trip names go to OpenAI | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) |
 | `DISCORD_WEBHOOK_URL` | Price alerts | In Discord: channel settings → Integrations → Webhooks → New Webhook → Copy Webhook URL |
+| `RESEND_API_KEY` and `FLIGHTLENS_EMAIL_FROM` | Price alerts by email, once you turn them on under **Settings → Flight alerts** | [resend.com](https://resend.com): verify a domain you own, create a key that can only send, and use an address on that domain as the sender |
 
 Without them, search and ranking still work. The monthly limit comes from your SerpApi plan. To use less, set your own under **Settings → SerpApi budget**. Use **Send test alert** to check Discord.
 
@@ -147,7 +151,7 @@ Then point a Cloudflare Tunnel at `http://localhost:8000`. If the team domain, a
 
 To invite a friend, add their email on the **Admin** page and to your Cloudflare Access policy. They sign in, add their own SerpApi key, and see only their own trips.
 
-**6. Search from home (optional, macOS).** Google often answers a hosted server with blank pages, but not a home connection. `flightlens home` runs on your Mac, picks up the server's free searches and sends the results back. In Cloudflare, create a service token and add a Service Auth policy for it to the app. Set `FLIGHTLENS_URL`, `HOME_ACCESS_CLIENT_ID` and `HOME_ACCESS_CLIENT_SECRET` in the Mac's `.env`, then run `scripts/home_search.sh install`. The token can only reach the home search routes. While the Mac is asleep, the server searches by itself.
+**6. Search from home (optional, macOS).** Google often answers a hosted server with blank pages, but not a home connection. `flightlens home` runs on your Mac, picks up the server's free searches and sends the results back. In Cloudflare, create a service token and add a Service Auth policy for it to the app. Set `FLIGHTLENS_URL`, `HOME_ACCESS_CLIENT_ID` and `HOME_ACCESS_CLIENT_SECRET` in the Mac's `.env`, then run `scripts/home_search.sh install`. The token can only reach the home search routes. A server with `FLIGHTLENS_REQUIRE_ACCESS=1` never contacts Google itself. While the Mac is asleep, scheduled searches use the SerpApi backup, within its limit.
 
 ## Tests
 

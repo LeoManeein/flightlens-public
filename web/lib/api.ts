@@ -35,7 +35,8 @@ export type Trip = {
 };
 export type TourPlace = { place: string; nights: number; by: "fly" | "own"; overnight: boolean };
 /** The days the flights from and to home leave, which can move by `flex_days`. Nights are the least wanted. */
-export type Tour = { leave: string; back: string; flex_days: number; places: TourPlace[]; any_order: boolean; home_by: "fly" | "own" };
+export type Tour = { leave: string; back: string; flex_days: number; places: TourPlace[]; any_order: boolean; home_by: "fly" | "own";
+  there?: LegPrefs; between?: LegPrefs; home?: LegPrefs };  // when flights from home, between stops and home may leave and land. Missing: any time
 
 export type Watch = { label: string; out_date: string; out_flights: string[]; ret_date: string | null; ret_flights: string[] };
 export type Beat = {
@@ -62,8 +63,10 @@ export type RunSummary = Job & {
   edited?: boolean; tickets_confirmed?: number;  // `edited`: the trip has changed since, so what this run found can't be worked out
 };
 
-/** `needs_key`: a friend who hasn't saved a working SerpApi key, so can't add trips or search. */
-export type Me = { email: string | null; role: "owner" | "friend"; needs_key: boolean; has_trips: boolean };
+/** `needs_key`: a friend who hasn't saved a working SerpApi key, so can't add trips or search. `email_alerts`: whether they
+ *  turned theirs on. Null: not set up on the server. Until the owner's are on, their flight alerts go to Discord. `offer_email`: a
+ *  friend who hasn't said yes or no to them yet. */
+export type Me = { email_alerts: boolean | null; offer_email: boolean; email: string | null; role: "owner" | "friend"; needs_key: boolean; has_trips: boolean };
 /** An invited friend, with how their searches are doing (never what they search for). `status` is the worst of their trips' latest runs. */
 export type Person = {
   id: string; email: string; invited_at: string; signed_in_at: string | null; last_run: string | null; status: "ok" | "partial" | "failed" | null; errors: string[];
@@ -180,6 +183,7 @@ export type Results = {
   price_to_beat: Beat | null; watched: WatchStatus[]; from: Place; to: Place;
   leave_from: { code: string; price: number | null; confirmed: boolean }[];  // for a trip with several departure airports
   airport_names: Record<string, string>;
+  needs_search?: boolean;  // the rules are looser than in the last search, which left out flights that may fit now
 };
 export type History = {
   runs: { id: number; started_at: string; best_price: number | null; best_verified: number | null; failed: boolean; dates_failed: number }[];
@@ -231,4 +235,6 @@ export async function waitForJob(id: number, onUpdate?: (j: Job) => void): Promi
 export type WorkCalendar = { country: string; subdiv: string | null; extra_days_off: string[]; worked_holidays: string[];
   free_from: string | null; back_by: string | null };
 
+/** Alert emails (services.email_alerts_status). A friend's only go to the address they were invited with; the owner says where. */
+export type EmailAlerts = { available: boolean; on: boolean; to: string | null };
 export type SentAlert = { key: string; kind: string; trip: string | null; price: number | null; title: string; sent_at: string };
