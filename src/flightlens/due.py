@@ -11,6 +11,14 @@ GRACE_SECONDS = 6 * 3600
 WEEKLY_GRACE_SECONDS = 24 * 3600  # longer, because the next run is a week away
 
 
+def last_slot(trip, now: datetime, start: Callable[[str, str], time]) -> datetime | None:
+    """The trip's most recent run time today. A weekly trip's may also be yesterday's."""
+    days = [now.date()]
+    if trip.monitor.weekday is not None:
+        days = [d for d in (now.date(), now.date() - timedelta(days=1)) if WEEKDAYS[d.weekday()] == trip.monitor.weekday]
+    return max((s for d in days for h in trip.monitor.times if (s := datetime.combine(d, start(trip.name, h))) <= now), default=None)
+
+
 def missed_runs(trips, last_scheduled: dict[str, datetime], now: datetime, grace_hours: float,
                 start: Callable[[str, str], time] = lambda trip, hhmm: time.fromisoformat(hhmm),
                 saved: dict[str, datetime] | None = None, started: dict[str, datetime] | None = None) -> list[str]:
@@ -21,16 +29,10 @@ def missed_runs(trips, last_scheduled: dict[str, datetime], now: datetime, grace
     for t in trips:
         if not t.monitor.enabled:
             continue
-        weekly = t.monitor.weekday is not None
-        days = [now.date()]
-        if weekly:
-            days = [d for d in (now.date(), now.date() - timedelta(days=1)) if WEEKDAYS[d.weekday()] == t.monitor.weekday]
-        slots = [datetime.combine(d, start(t.name, h)) for d in days for h in t.monitor.times]
-        due = [s for s in slots if s <= now]
-        if not due:
+        slot = last_slot(t, now, start)
+        if slot is None:
             continue
-        slot = max(due)
-        if now - slot > (timedelta(seconds=WEEKLY_GRACE_SECONDS) if weekly else timedelta(hours=grace_hours)):
+        if now - slot > (timedelta(seconds=WEEKLY_GRACE_SECONDS) if t.monitor.weekday else timedelta(hours=grace_hours)):
             continue
         begun = (started or {}).get(t.name)
         if saved and t.name in saved and slot < saved[t.name] and (begun is None or begun < slot):

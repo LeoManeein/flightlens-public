@@ -374,7 +374,7 @@ def home():
     """Run the server's free searches from this computer (setup: README, "Home searches")."""
     from dotenv import dotenv_values
 
-    from flightlens.home import Helper, HomeError, connect
+    from flightlens.home import Helper, HomeError, KeepAwake, connect
     from flightlens.providers.fli_provider import FliProvider
     env = {**dotenv_values(_root() / ".env"), **os.environ}
     if not env.get("FLIGHTLENS_URL"):
@@ -383,7 +383,7 @@ def home():
         http = connect(env["FLIGHTLENS_URL"], env.get("HOME_ACCESS_CLIENT_ID"), env.get("HOME_ACCESS_CLIENT_SECRET"))
     except HomeError as e:
         raise typer.BadParameter(str(e)) from None
-    Helper(http, FliProvider()).run(lambda s: print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {s}", flush=True))
+    Helper(http, FliProvider(), keep_awake=KeepAwake()).run(lambda s: print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {s}", flush=True))
 
 
 def main():

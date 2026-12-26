@@ -38,7 +38,7 @@ From live testing in December 2026. The fixtures in `tests/fixtures/` follow the
 - The blank answer arrives where results go, so Fli took it for results and skipped its retry. `fli_provider.py` treats
   flight lists it can't read as no answer, so Fli retries. If that fails it stays a `SOURCE_ERROR`.
 - Fix: searches run on a home computer when one is connected (`home.py`). A hosted server never contacts Google itself: without the
-  home computer, scheduled searches use the SerpApi backup, within its limit.
+  home computer, scheduled searches wait for it for almost 6 hours, then use the SerpApi backup, within its limit.
 
 ### Several airports in one search
 

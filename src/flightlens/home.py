@@ -2,8 +2,8 @@
 while the same searches work from home (docs/providers.md).
 
 Server: `HomeFirst` hands each search to `QUEUE` while a helper is connected. The deployed server never contacts Google
-itself: without a helper its searches fail as "couldn't check", and automatic runs use the SerpApi backup. FlightLens run
-locally searches from the computer it is on.
+itself: without a helper its searches fail as "couldn't check". Automatic runs wait for the helper first (scheduler.py), then
+use the SerpApi backup. FlightLens run locally searches from the computer it is on.
 Home: `flightlens home` asks the server for work, runs it and sends the answer back. It only makes outgoing requests,
 and its Access token reaches nothing but the two /api/home routes it uses (web/api.py). The queue is in memory:
 searches belong to a running job, and a restart ends those anyway.
@@ -11,6 +11,8 @@ searches belong to a running job, and a restart ends those anyway.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -27,8 +29,10 @@ from flightlens.models import SearchOutcome, SellerConfidence
 from flightlens.providers.base import CashProvider
 
 ONLINE_FOR_S = 30.0       # connected if it asked for work this recently (it asks every few seconds)
+STEADY_FOR_S = 90.0       # a sleeping Mac wakes for up to a minute at a time, too short for a run
 ANSWER_TIMEOUT_S = 120.0  # Fli's own retries included
 RESEND_AFTER_S = (2, 5, 10)  # a finished answer is sent again after a blip, well within the time the server waits
+AWAKE_FOR_S = 300         # one search holds sleep off this long at most, so nothing is left behind if the helper stops
 
 
 class HomeOffline(Exception):
@@ -83,15 +87,26 @@ class HomeQueue:
         self._clock, self._cond = clock, threading.Condition()
         self._pending: dict[str, _Pending] = {}
         self._asked: float | None = None
+        self._since: float | None = None  # in touch without a break since then
         self.last_seen: datetime | None = None
 
+    def _online(self) -> bool:
+        busy = any(p.taken for p in self._pending.values())  # it doesn't ask while it searches
+        return busy or (self._asked is not None and self._clock() - self._asked <= ONLINE_FOR_S)
+
     def _seen(self) -> None:
+        if self._since is None or not self._online():
+            self._since = self._clock()
         self._asked, self.last_seen = self._clock(), datetime.now()
 
     def online(self) -> bool:
         with self._cond:
-            busy = any(p.taken for p in self._pending.values())  # it doesn't ask while it searches
-            return busy or (self._asked is not None and self._clock() - self._asked <= ONLINE_FOR_S)
+            return self._online()
+
+    def steady(self) -> bool:
+        """Connected long enough to start a run, not just woken for a moment."""
+        with self._cond:
+            return self._online() and self._since is not None and self._clock() - self._since >= STEADY_FOR_S
 
     def next(self) -> dict | None:
         with self._cond:
@@ -186,9 +201,27 @@ def connect(url: str, client_id: str | None, client_secret: str | None) -> httpx
     return httpx.Client(base_url=url, headers=headers, timeout=30)
 
 
+class KeepAwake:
+    """Holds off idle sleep on a Mac while it searches. Closing the lid still wins."""
+
+    def __init__(self, start: Callable[[list[str]], object] = subprocess.Popen, clock: Callable[[], float] = time.monotonic,
+                 platform: str = sys.platform):
+        self._start, self._clock, self._mac, self._last = start, clock, platform == "darwin", None
+
+    def __call__(self) -> None:
+        if not self._mac or (self._last is not None and self._clock() - self._last < AWAKE_FOR_S / 2):
+            return
+        try:
+            self._start(["/usr/bin/caffeinate", "-i", "-s", "-t", str(AWAKE_FOR_S)])
+        except OSError:
+            return  # the search matters more
+        self._last = self._clock()
+
+
 class Helper:
-    def __init__(self, http: httpx.Client, provider: CashProvider, sleep: Callable[[float], None] = time.sleep):
-        self._http, self._provider, self._sleep = http, provider, sleep
+    def __init__(self, http: httpx.Client, provider: CashProvider, sleep: Callable[[float], None] = time.sleep,
+                 keep_awake: Callable[[], None] = lambda: None):
+        self._http, self._provider, self._sleep, self._keep_awake = http, provider, sleep, keep_awake
 
     def _call(self, method: str, path: str, **kw) -> httpx.Response:
         try:
@@ -206,6 +239,7 @@ class Helper:
             raise HomeError(f"the server answered HTTP {r.status_code}")
         if not (work := r.json()):
             return False
+        self._keep_awake()
         out = run_search(self._provider, HomeSearch.model_validate(work["search"]))
         self._send(f"/api/home/searches/{work['id']}", out.model_dump_json())
         return True

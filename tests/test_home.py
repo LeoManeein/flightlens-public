@@ -1,4 +1,5 @@
 """Free searches run on the home computer: the server queues them, the home helper asks for work and answers."""
+import json
 import threading
 from datetime import date, datetime
 
@@ -309,3 +310,58 @@ def test_the_helper_refuses_to_send_its_token_unencrypted():
     with pytest.raises(home.HomeError, match="https"):
         home.connect("http://flights.example", "id", "secret")
     home.connect("http://127.0.0.1:8000", None, None)
+
+
+def test_a_steady_connection_is_not_a_short_wake_up_and_survives_a_long_search():
+    now = [0.0]
+    q = home.HomeQueue(clock=lambda: now[0])
+    assert not q.steady()
+    for now[0] in range(0, 60, 5):
+        q.next()
+    assert q.online() and not q.steady()
+    now[0] = 400.0  # asleep in between
+    q.next()
+    assert q.online() and not q.steady()
+    for now[0] in range(405, 500, 5):
+        q.next()
+    assert q.steady()
+    asked = threading.Thread(target=lambda: q.ask(home.HomeSearch(kind="one_way", origin="BOS", dest="DEN", day=DAY, max_stops=1), 5))
+    asked.start()
+    while not (work := q.next()):
+        pass
+    now[0] = 590.0  # one search took over a minute
+    assert q.steady()
+    q.answer(work["id"], Named().search_one_way("BOS", "DEN", DAY, max_stops=1))
+    asked.join()
+    q.next()
+    assert q.steady()
+
+
+def test_the_helper_keeps_the_mac_awake_only_while_it_searches():
+    kept, jobs = [], [{"id": "7", "search": {"kind": "one_way", "origin": "BOS", "dest": "DEN", "day": "2038-01-08", "max_stops": 1}}, None]
+
+    def server(request):
+        return httpx.Response(200, content=json.dumps(jobs.pop(0) if request.method == "GET" else {"ok": True}))
+    http = httpx.Client(base_url="https://app.test", transport=httpx.MockTransport(server))
+    h = home.Helper(http, Named(), sleep=lambda s: None, keep_awake=lambda: kept.append(1))
+    assert h.step() and kept == [1]
+    assert not h.step() and kept == [1]
+
+
+def test_keeping_awake_ends_by_itself_and_is_only_for_macs():
+    started, now = [], [0.0]
+    awake = home.KeepAwake(start=started.append, clock=lambda: now[0], platform="darwin")
+    awake()
+    awake()
+    assert started == [["/usr/bin/caffeinate", "-i", "-s", "-t", "300"]]  # it lets go even if the helper dies
+    now[0] = 200.0
+    awake()
+    assert len(started) == 2  # renewed before the first one ends
+    home.KeepAwake(start=started.append, platform="linux")()
+    assert len(started) == 2
+
+
+def test_failing_to_keep_the_mac_awake_never_stops_a_search():
+    def broken(cmd):
+        raise OSError("no such file")
+    home.KeepAwake(start=broken, platform="darwin")()

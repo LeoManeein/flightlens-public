@@ -7,7 +7,7 @@ import { ago, clock, dayAndTime, list, money, onMyClock, plural } from "@/lib/fo
 import { checksFailed, confirmedCount, failedAll, noTotal, notConfirmed, overLimit, searchCount, tooFew } from "@/lib/jobs";
 import { useMe } from "@/lib/me";
 
-type Upcoming = { id: string; trip: string; next_run: string | null; paid_limit: number; trip_limit: number };
+type Upcoming = { id: string; trip: string; next_run: string | null; waiting_until: string | null; paid_limit: number; trip_limit: number };
 type Data = { runs: RunSummary[]; alerted: RunSummary[]; upcoming: Upcoming[]; budget: Budget; home: { online: boolean | null; last_seen: string | null } };
 type Provider = { plan_name: string; searches_per_month: number; plan_searches_left: number; this_month_usage: number };
 
@@ -94,12 +94,17 @@ function Next({ upcoming, runs, home }: { upcoming: Upcoming[]; runs: RunSummary
   const soon = upcoming.filter((u) => u.next_run).sort((a, b) => a.next_run!.localeCompare(b.next_run!));
   const city = (trip: string) => runs.find((r) => r.trip === trip)?.city ?? trip;
   // The city, or the trip's own name when two of these trips go to the same one.
-  const name = (u: Upcoming) => (soon.some((x) => x !== u && city(x.trip) === city(u.trip)) ? u.trip : city(u.trip));
+  const name = (u: Upcoming) => (upcoming.some((x) => x.trip !== u.trip && city(x.trip) === city(u.trip)) ? u.trip : city(u.trip));
+  const waiting = upcoming.filter((u) => u.waiting_until).sort((a, b) => a.waiting_until!.localeCompare(b.waiting_until!));
   const first = soon.filter((u) => u.next_run === soon[0].next_run), later = soon.slice(first.length);
   const limit = (n: number) => (n ? `up to ${plural(n, "paid check")}` : "no paid checks"), sameLimit = first.every((u) => u.paid_limit === first[0].paid_limit);
   const paced = first.some((u) => u.paid_limit > 0 && u.paid_limit < u.trip_limit);
   return (
     <section aria-label="What runs next">
+      {waiting.length > 0 && <div className="mb-4.5 border-b border-line pb-3.5">
+        <p className="font-medium">Waiting for your home computer</p>
+        {waiting.map((u) => <p key={u.id} className="mt-1 break-words text-sm text-muted">{name(u)} starts about two minutes after it wakes up{u.paid_limit > 0 ? `, or at ${clock(onMyClock(u.waiting_until!))} with ${limit(u.paid_limit)}` : `. If it hasn’t by ${clock(onMyClock(u.waiting_until!))}, prices can’t be checked`}.</p>)}
+      </div>}
       <p className="text-sm text-muted">Next automatic search</p>
       <p className="mb-0.5 mt-1.5 text-2xl font-medium tracking-tight">{soon.length ? cap(dayAndTime(soon[0].next_run!)) : "None planned"}</p>
       {soon.length ? <>
@@ -109,7 +114,7 @@ function Next({ upcoming, runs, home }: { upcoming: Upcoming[]; runs: RunSummary
       <div className="mb-3.5 mt-4.5 border-t border-line" />
       {home.online !== null && <><p className={`home flex items-center gap-2.5 font-medium ${home.online ? "on" : ""}`}>{home.online ? "Your home computer is connected" : "Your home computer isn’t connected"}</p>
       <p className="mt-1 text-sm text-muted">{home.online ? "Free searches run there."
-        : `${home.last_seen ? `Last seen ${dayAndTime(home.last_seen)}. ` : ""}Free searches can’t run until it is. Automatic searches use paid checks instead, within each trip’s limit.`}</p></>}
+        : `${home.last_seen ? `Last seen ${dayAndTime(home.last_seen)}. ` : ""}Free searches can’t run until it is. Automatic searches wait for it for up to 6 hours, then use paid checks instead, within each trip’s limit.`}</p></>}
     </section>
   );
 }

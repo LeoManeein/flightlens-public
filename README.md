@@ -151,7 +151,7 @@ Then point a Cloudflare Tunnel at `http://localhost:8000`. If the team domain, a
 
 To invite a friend, add their email on the **Admin** page and to your Cloudflare Access policy. They sign in, add their own SerpApi key, and see only their own trips.
 
-**6. Search from home (optional, macOS).** Google often answers a hosted server with blank pages, but not a home connection. `flightlens home` runs on your Mac, picks up the server's free searches and sends the results back. In Cloudflare, create a service token and add a Service Auth policy for it to the app. Set `FLIGHTLENS_URL`, `HOME_ACCESS_CLIENT_ID` and `HOME_ACCESS_CLIENT_SECRET` in the Mac's `.env`, then run `scripts/home_search.sh install`. The token can only reach the home search routes. A server with `FLIGHTLENS_REQUIRE_ACCESS=1` never contacts Google itself. While the Mac is asleep, scheduled searches use the SerpApi backup, within its limit.
+**6. Search from home (optional, macOS).** Google often answers a hosted server with blank pages, but not a home connection. `flightlens home` runs on your Mac, picks up the server's free searches and sends the results back. In Cloudflare, create a service token and add a Service Auth policy for it to the app. Set `FLIGHTLENS_URL`, `HOME_ACCESS_CLIENT_ID` and `HOME_ACCESS_CLIENT_SECRET` in the Mac's `.env`, then run `scripts/home_search.sh install`. The token can only reach the home search routes. A server with `FLIGHTLENS_REQUIRE_ACCESS=1` never contacts Google itself. If the Mac is asleep when a scheduled search is due, the search waits until it has been connected for a minute and a half. After almost 6 hours it uses the SerpApi backup instead, within its limit.
 
 ## Tests
 
