@@ -205,8 +205,9 @@ def test_the_airline_price_and_its_link_come_with_the_pair_it_was_checked_for(ap
     run_id, _, offers = s.latest_run(TRIP)
     o = next(x for x in offers if x.price == 170)
     q = FareQuote(seller="Delta", airline_direct=True, price=175, carry_on=CarryOn.INCLUDED, book="TOKEN")
-    s.save_verification(TRIP, run_id, Verification(offer=o, status=VerifyStatus.VERIFIED, checked_at=datetime.now(), tickets=[
-        TicketCheck(flights=["DL81", "DL180"], found=True, quotes=[], chosen=q)]))
+    for chosen in (q.model_copy(update={"price": 160}), q):  # the newest one counts, in the history too
+        s.save_verification(TRIP, run_id, Verification(offer=o, status=VerifyStatus.VERIFIED, checked_at=datetime.now(), tickets=[
+            TicketCheck(flights=["DL81", "DL180"], found=True, quotes=[], chosen=chosen)]))
     p = pick(c, 8, 18)["picked"]
     assert p["offers"][0]["check"]["price"] == 175 and not p["offers"][0]["check"]["outdated"]
     assert p["offers"][0]["check"]["book"] == [{"seller": "Delta", "token": "TOKEN", "ticket": 0}] and p["history"][0]["airline"] == 175

@@ -92,8 +92,8 @@
   .row-item > summary b { flex: none; font-weight: 500; }
   .row-item > summary:hover b { text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 4px; }
   .row-item > summary span { margin-left: auto; min-width: 0; text-align: right; color: var(--muted); overflow-wrap: anywhere; }
-  .row-item > summary::after { content: ""; width: 7px; height: 7px; border: solid var(--muted); border-width: 0 1.6px 1.6px 0; transform: rotate(45deg); flex: none; margin: -3px 4px 0 0; transition: transform .2s; }
-  .row-item[open] > summary::after { transform: rotate(225deg); margin-top: 4px; }
+  .row-item > summary::after, .leg-more::after { content: ""; width: 7px; height: 7px; border: solid var(--muted); border-width: 0 1.6px 1.6px 0; transform: rotate(45deg); flex: none; margin: -3px 4px 0 0; transition: transform .2s; }
+  .row-item[open] > summary::after, .leg-more[aria-expanded="true"]::after { transform: rotate(225deg); margin-top: 4px; }
   .row-item > div { padding: 2px 0 20px; animation: rise .25s ease-out; }
   .tech > summary { font-size: 13px; color: var(--muted); }
   .tech code { display: block; padding-top: 6px; font: 12px/1.5 var(--font-mono); color: var(--muted); overflow-wrap: anywhere; }
@@ -251,12 +251,17 @@
   .plans { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
   .plans .cell { min-height: 74px; text-align: left; }
   .flights > .booked-leg { padding-block: 11px; }
-  .flights > .tour-leg { padding-block: 12px; }
+  .flights > .tour-leg { padding-block: 12px 16px; }
+  .leg-more { display: flex; gap: 10px; align-items: center; width: calc(100% + 36px); min-height: 44px; margin: 10px -18px -16px; padding: 8px 18px; border-top: 1px solid var(--line); text-align: left; }
+  .leg-more[aria-expanded="true"] { margin-bottom: 0; }
+  .leg-more:hover { background: var(--panel); }
+  .leg-more:focus-visible { outline-offset: -2px; }
+  .leg-more b { font-weight: 500; }
+  .leg-more span { margin-left: auto; font-size: 13px; color: var(--muted); }
   .flights > .stay-strip { padding-block: 7px; background: var(--panel); font-size: 13px; color: var(--muted); }
   .stay-strip b { font-size: 15px; font-weight: 500; color: var(--ink); }
-  .tour-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 16px; align-items: center; }
-  .tour-time { font-size: 18px; font-weight: 600; letter-spacing: -.02em; }
-  .tour-time small { font-size: 13px; font-weight: 400; color: var(--muted); }
+  .tour-row { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+  .tour-row h3 { flex: 1 1 auto; }
   .route-rule { grid-column: 1 / -1; margin-top: 16px; }
   .airport-pill { display: inline-flex; align-items: center; gap: 7px; min-height: 40px; }
   .airport-list { position: absolute; z-index: 5; top: 100%; left: 0; right: 0; min-width: min(300px, 80vw); margin-top: 4px; overflow: hidden; background: var(--card); border: 1px solid var(--muted); border-radius: 10px; box-shadow: 0 10px 30px -12px #0006; }

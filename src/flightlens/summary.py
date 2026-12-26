@@ -10,6 +10,7 @@ from flightlens.config import MonitorConfig
 from flightlens.dates import expand_date_pairs
 from flightlens.models import CashOffer
 from flightlens.search import NOT_SEARCHED
+from flightlens.tour import path
 
 RECENT_RUNS = 12
 ALERTS_NOTE = "alert sent: "
@@ -140,7 +141,8 @@ def tour_overview(prices) -> dict:
         "legs": [[f.it.origin, f.it.destination] for f in flown]}
     n = prices.counts()
     bad = n["failed"] + n["limited"]
-    return {"best": shown or None, "dates": {"total": n["total"] - n["missing"], "failed": bad},
+    return {"best": shown or None, "path": path(prices.trip, best and best.plan.order),
+            "dates": {"total": n["total"] - n["missing"], "failed": bad},
             "recent": [{k: r[k] for k in ("at", "price", "confirmed")} for r in runs[-RECENT_RUNS:]]}
 
 

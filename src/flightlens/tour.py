@@ -136,6 +136,13 @@ def orders(trip: TripConfig) -> list[tuple[int, ...]]:
             and not (t.home_by == "fly" and _near(trip.origin, t.places[o[-1]].place))]
 
 
+def path(trip: TripConfig, order: tuple[int, ...] | None = None) -> list[dict]:
+    """Every place from home and back, for the globe. `own`: the traveler gets there without a flight."""
+    order = order or tuple(range(len(trip.tour.places)))
+    stops = [trip.origin, *(trip.tour.places[i].place for i in order), trip.origin]
+    return [{**place(p), "own": own} for p, own in zip(stops, [False, *(leg is None for leg in _Way(trip, order).legs)], strict=True)]
+
+
 def _ways(trip: TripConfig) -> list[_Way]:
     """Every order, then those that go home through the first city, if that could save: home is far, the first city isn't."""
     t, base = trip.tour, orders(trip)
@@ -576,6 +583,49 @@ def shortlist(ranked: list[Chosen]) -> list[Chosen]:
     firsts = [c for c in priced if c.plan.order not in seen and not seen.add(c.plan.order)][:SHOWN]
     rest = [c for c in priced if c not in firsts][:SHOWN - len(firsts)]
     return sorted(firsts + rest, key=lambda c: c.price)
+
+
+def _covers(hop: Hop, o: CashOffer) -> bool:
+    """Whether that search would list these flights."""
+    out, home = o.itineraries[0], o.itineraries[-1]
+    frm, to, back = hop.frm.split(","), hop.to.split(","), home.depart.date() if o.itineraries[1:] else None
+    if (hop.day, hop.back) != (out.depart.date(), back) or out.origin not in frm or out.destination not in to:
+        return False
+    return not back or home.origin in to and home.destination in frm
+
+
+def price_histories(s: Store, trip: TripConfig, offers: list[CashOffer], recent: int = 60) -> dict[str, list[dict]]:
+    """What each of these cost in the latest searches, oldest first, as {offer key: prices}. No price is one of two things: the
+    search failed (`unknown`), or it didn't list the flight. Searches that didn't cover its day and airports are left out."""
+    from flightlens.flights import _raw_key, checked_prices
+    from flightlens.search import NOT_SEARCHED
+    wanted = {o.key: o for o in offers}
+    runs = {r["id"]: r["started_at"] for r in s.db.execute(
+        "SELECT id, started_at FROM runs WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
+        (json.dumps(sorted(s.runs_for(trip))[-recent:]),))}
+    ids, days = json.dumps(list(runs)), json.dumps(sorted({o.itineraries[0].depart.date().isoformat() for o in offers}))
+    within = "run_id IN (SELECT value FROM json_each(?))"
+    failed: dict[tuple[int, str], bool] = {}  # for each search that covered the flights
+    for r in s.db.execute(f"SELECT run_id, query, status, error FROM searches WHERE {within} "  # noqa: S608
+                          "AND json_extract(query, '$.date') IN (SELECT value FROM json_each(?))", (ids, days)):
+        if r["status"] == "source_error" and r["error"] == NOT_SEARCHED:
+            continue
+        q = json.loads(r["query"])
+        hop = Hop(date.fromisoformat(q["date"]), q["origin"], q["dest"], date.fromisoformat(q["ret"]) if q.get("ret") else None)
+        for key in (k for k, o in wanted.items() if _covers(hop, o)):
+            failed[r["run_id"], key] = r["status"] == "source_error"
+    prices = {(r["run_id"], r["key"]): r["price"] for r in s.db.execute(
+        f"SELECT run_id, key, MIN(price) AS price FROM leg_prices WHERE {within} "  # noqa: S608
+        "AND key IN (SELECT value FROM json_each(?)) GROUP BY run_id, key", (ids, json.dumps(list(wanted))))}
+    for day, back in {tuple(it.depart.date().isoformat() for it in o.itineraries) for o in offers if o.itineraries[1:]}:
+        for r in s.db.execute(f"SELECT run_id, price, offer FROM offers WHERE {within} AND depart = ? AND ret = ?",  # noqa: S608
+                              (ids, day, back)):
+            at = r["run_id"], _raw_key(json.loads(r["offer"]))
+            prices[at] = min(r["price"], prices.get(at, r["price"]))
+    airline = checked_prices(s, trip.name, list(wanted), oneway=True, carry_on=trip.prefs.carry_on_required)
+    return {key: [{"id": i, "started_at": at, "price": prices.get((i, key)), "airline": airline.get((i, key)),
+                   "unknown": failed[i, key] and (i, key) not in prices} for i, at in runs.items() if (i, key) in failed]
+            for key in wanted}
 
 
 def full(ranked: list[Chosen]) -> list[Chosen]:

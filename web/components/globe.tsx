@@ -3,8 +3,10 @@ import { useEffect, useRef } from "react";
 import { LAND } from "@/lib/land";
 import type { TripState } from "@/lib/trips";
 
-type End = { code: string; label?: string; lat: number; lon: number };
-export type Route = { key: string; from: End; to: End; state: TripState };
+type End = { code: string; label?: string; lat: number; lon: number; own?: boolean };
+/** `path`: home, then every stop in order, and home again for a trip with several. `own`: reached without a flight. */
+export type Route = { key: string; path: End[]; state: TripState };
+type Leg = { from: End; to: End; own: boolean };
 type Vec = [number, number, number];
 
 const RAD = Math.PI / 180;
@@ -29,6 +31,14 @@ export const LINES: Record<TripState, { color: string; width: number; dash: numb
   failed: { color: "--muted", width: 1.7, dash: [8, 6] }, none: { color: "--muted", width: 1.7, dash: [12, 5, 2, 5] }, new: { color: "--muted", width: 1.7, dash: [0.1, 7] },
   past: { color: "--muted", width: 1.7, dash: [2, 9] },
 };
+
+const pathOf = (x: Leg) => `${x.from.code}|${x.to.code}`;
+/** The lines of a route: one for each two places it joins, always in the same direction, however often they are flown. */
+const legsOf = (r: Route) => [...new Map(r.path.slice(1).map((b, i): [string, Leg] => {
+  const a = r.path[i], leg = a.code < b.code ? { from: a, to: b, own: !!b.own } : { from: b, to: a, own: !!b.own };
+  return [`${pathOf(leg)}|${leg.own}`, leg];
+})).values()];
+const stopsOf = (r: Route) => [...new Map(r.path.slice(1).filter((p) => p.code !== r.path[0].code).map((p) => [p.label ?? p.code, p])).values()];
 
 const radius = (w: number, h: number) => Math.min(w, h - 60) * 0.43;
 const tilt = (lat: number) => Math.max(-70, Math.min(70, lat));
@@ -58,13 +68,14 @@ export default function Globe({ routes, selected, onSelect }: { routes: Route[];
   }, [routes, selected]);
 
   // Turn to a route when it's picked, and leave the globe alone when only prices change.
-  const route = routes.find((r) => r.key === selected), ends = route && [route.from.lon, route.from.lat, route.to.lon, route.to.lat].join();
+  const route = routes.find((r) => r.key === selected), ends = route && [route.path[0], ...stopsOf(route)].flatMap((p) => [p.lon, p.lat]).join();
   useEffect(() => {
     const draw = () => paint.current();
     if (ends) {
-      const [fromLon, fromLat, toLon, toLat] = ends.split(",").map(Number);
-      const a = unit(fromLon, fromLat), b = unit(toLon, toLat);
-      const m = a.map((x, i) => x + b[i]), len = Math.hypot(...m) || 1;
+      // Halfway between home and the middle of the stops.
+      const at = ends.split(",").map(Number), [a, ...stops] = at.flatMap((lon, i) => i % 2 ? [] : [unit(lon, at[i + 1])]);
+      const mid = [0, 1, 2].map((i) => stops.reduce((sum, p) => sum + p[i], 0)), far = Math.hypot(...mid) || 1;
+      const m = a.map((x, i) => x + mid[i] / far), len = Math.hypot(...m) || 1;
       const to: [number, number] = [Math.atan2(m[0], m[2]) / RAD, Math.max(-15, Math.min(50, Math.asin(m[1] / len) / RAD - 8))];
       const from = cam.current;
       if (!from || matchMedia("(prefers-reduced-motion: reduce)").matches) { cam.current = to; draw(); } else {
@@ -157,15 +168,20 @@ function drawGlobe(cv: HTMLCanvasElement, cam: [number, number], routes: Route[]
   type Label = { text: string; at: Vec; trips: number; picked: boolean; home: boolean; key?: string };
   const labels = new Map<string, Label>();
   const nameOf = (p: End) => p.label ?? p.code;
-  const pathOf = (x: Route) => [x.from.code, x.to.code].sort().join();
   for (const route of [...routes].sort((a, b) => Number(a.key === selected) - Number(b.key === selected))) {
-    const P = unit(route.from.lon, route.from.lat), Q = unit(route.to.lon, route.to.lat), on = route.key === selected;
-    const angle = Math.acos(Math.max(-1, Math.min(1, P[0] * Q[0] + P[1] * Q[1] + P[2] * Q[2])));
-    if (angle > 0.001 && angle < Math.PI - 0.001) {
+    const on = route.key === selected, home = route.path[0];
+    for (const leg of legsOf(route)) {
+      const P = unit(leg.from.lon, leg.from.lat), Q = unit(leg.to.lon, leg.to.lat);
+      const angle = Math.acos(Math.max(-1, Math.min(1, P[0] * Q[0] + P[1] * Q[1] + P[2] * Q[2])));
+      if (angle <= 0.001 || angle >= Math.PI - 0.001) continue;
       // Trips on the same route fan out so each can be seen and picked.
-      const same = routes.filter((x) => pathOf(x) === pathOf(route));
-      const bow = (same.indexOf(route) - (same.length - 1) / 2) * (same.length > 1 ? 0.16 : 0);
+      const same = routes.filter((x) => legsOf(x).some((l) => pathOf(l) === pathOf(leg)));
       const side = [P[1] * Q[2] - P[2] * Q[1], P[2] * Q[0] - P[0] * Q[2], P[0] * Q[1] - P[1] * Q[0]].map((x) => x / Math.sin(angle));
+      // A line that would run over another stop of the trip bends around it, so it doesn't seem to call there.
+      const over = stopsOf(route).filter((s) => s.code !== leg.from.code && s.code !== leg.to.code).map((s) => unit(s.lon, s.lat))
+        .filter((s) => [P, Q].every((end) => s[0] * end[0] + s[1] * end[1] + s[2] * end[2] > Math.cos(angle)))
+        .map((s) => s[0] * side[0] + s[1] * side[1] + s[2] * side[2]).find((d) => Math.abs(d) < 0.05);
+      const bow = over != null ? (over > 0 ? -0.2 : 0.2) : (same.indexOf(route) - (same.length - 1) / 2) * (same.length > 1 ? 0.16 : 0);
       let pen = false;
       cx.beginPath();
       for (let k = 0; k <= 70; k++) {
@@ -176,14 +192,16 @@ function drawGlobe(cv: HTMLCanvasElement, cam: [number, number], routes: Route[]
         pen = seen;
       }
       const line = LINES[route.state];
-      cx.strokeStyle = css(line.color); cx.lineWidth = line.width + (on ? 1.4 : 0); cx.lineCap = route.state === "new" ? "round" : "butt";
-      cx.setLineDash(line.dash); cx.stroke(); cx.setLineDash([]);
+      cx.strokeStyle = css(leg.own ? "--muted" : line.color); cx.lineWidth = leg.own ? 1 : line.width + (on ? 1.4 : 0); cx.lineCap = route.state === "new" ? "round" : "butt";
+      cx.setLineDash(leg.own ? [] : line.dash); cx.stroke(); cx.setLineDash([]);
     }
-    const end = labels.get(nameOf(route.to)) ?? { text: nameOf(route.to), at: turn(Q), trips: 0, picked: false, home: false, key: route.key };
-    end.trips++;
-    if (on) { end.picked = true; end.key = route.key; }
-    labels.set(nameOf(route.to), end);
-    if (!labels.has(nameOf(route.from))) labels.set(nameOf(route.from), { text: nameOf(route.from), at: turn(P), trips: 0, picked: false, home: true });
+    for (const stop of stopsOf(route)) {
+      const end = labels.get(nameOf(stop)) ?? { text: nameOf(stop), at: turn(unit(stop.lon, stop.lat)), trips: 0, picked: false, home: false, key: route.key };
+      end.trips++;
+      if (on) { end.picked = true; end.key = route.key; }
+      labels.set(nameOf(stop), end);
+    }
+    if (!labels.has(nameOf(home))) labels.set(nameOf(home), { text: nameOf(home), at: turn(unit(home.lon, home.lat)), trips: 0, picked: false, home: true });
   }
 
   // Place each label where it covers no other label and as little of the routes as possible. One that can't fit is left to the list.

@@ -38,7 +38,8 @@ class Fares:
         query = {"origin": origin, "dest": dest, "date": day.isoformat()}
         if (origin, dest) in HOPS:
             return SearchOutcome.success(self.name, "one_way", query, [
-                offer(itin(seg(code, origin, dest, f"{day}T{dep}", f"{day}T{arr}")), price=price - (40 if day == CHEAP_HOP else 0))
+                offer(itin(seg(code, origin, dest, f"{day}T{dep}", f"{day}T{arr}")),
+                      price=price + self.extra - (40 if day == CHEAP_HOP else 0))
                 for code, dep, arr, price in HOPS[origin, dest]])
         if self.fail or day == FAILED:
             return SearchOutcome.failure(self.name, "one_way", query, "HTTP 429")
@@ -87,6 +88,7 @@ def seed(home: Path) -> None:
         "leave": "2038-03-06", "back": "2038-03-16",
         "places": [{"place": p, "nights": 3} for p in ("DEN", "SEA", "LAX")]}}
     store.save_trip(west := TripConfig.model_validate(stops))
+    search(west, Fares(20), 7)
     search(west, Fares(), 0)
     south = trip("sunshine", "MIA", date(2038, 1, 8)).model_dump(by_alias=True) | {"target_price": None, "tour": {
         "leave": "2038-04-03", "back": "2038-04-09", "places": [{"place": p, "nights": 3} for p in ("MIA", "PHX")]}}

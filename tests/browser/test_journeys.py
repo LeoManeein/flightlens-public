@@ -199,6 +199,17 @@ def test_every_page_loads(page, size):
         fits(page)
 
 
+@WIDTHS
+def test_the_globe_names_every_stop_of_a_trip(page, size):
+    page.add_init_script("""window.drawn = []; const write = CanvasRenderingContext2D.prototype.fillText;
+        CanvasRenderingContext2D.prototype.fillText = function (text, ...at) {
+            window.drawn.push(text); return write.call(this, text, ...at); }""")
+    page.set_viewport_size(size)
+    page.goto("/")
+    page.get_by_role("button", name="Denver, Seattle and Los Angeles").click()
+    page.wait_for_function("['SEA', 'LAX'].every((stop) => window.drawn.includes(stop))")
+
+
 def test_picking_another_departure_updates_the_trip(page):
     page.goto("/trip?name=denver-weekend")
     page.get_by_role("button", name="View flights").click()
@@ -281,13 +292,31 @@ def test_the_cheapest_days_and_another_flight(page, size):
     flights = page.get_by_role("region", name="Your flights")
     expect(flights).to_contain_text("4 nights in Denver, Sat, Mar 6 to Wed, Mar 10")
     fits(page)
-    flights.get_by_role("button", name="Change Denver to Seattle").click()
+    expect(flights).to_contain_text("AS301")
+    flights.get_by_role("button", name="Change flight, Denver to Seattle. 1 other flight, price history").click()
+    expect(flights.get_by_role("img", name=re.compile(r"^Price of this flight by search, from \$70 .* to \$50"))).to_be_visible()
+    fits(page)
     flights.get_by_role("button", name="3 PM to 5 PM").click()
+    expect(flights.get_by_role("img", name=re.compile(r"^Price of this flight by search, from \$90 .* to \$70"))).to_be_visible()
     expect(page.get_by_text("You changed a flight.")).to_be_visible()
     expect(page.locator(".price")).to_contain_text("$520")
     fits(page)
     plans.get_by_role("button", name="Denver 3, Seattle 4, Los Angeles 3").click()
     expect(page.locator(".price")).to_contain_text("$540")
+
+
+def test_a_flight_sold_in_several_round_trips_counts_once(page):
+    def with_round_trips(route):
+        answer = route.fetch()
+        data = answer.json()
+        first, last = data["chosen"]["flights"][0], data["chosen"]["flights"][-1]
+        there = first["options"][-1]
+        first["options"] += [there | {"key": f"round-{n}", "itineraries": [there["itineraries"][0], home | {"flights": [f"AS{n}"]}]}
+                             for n, home in enumerate([last["options"][0]["itineraries"][0]] * 5)]
+        route.fulfill(response=answer, json=data)
+    page.route("**/api/trips/west-coast/tour?*", with_round_trips)
+    page.goto("/trip?name=west-coast")
+    expect(page.get_by_role("button", name="Change flight, Boston to Denver. 1 other flight, price history")).to_be_visible()
 
 
 @WIDTHS

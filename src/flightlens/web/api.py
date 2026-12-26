@@ -754,6 +754,7 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         legs, both = prices.legs(chosen.plan)
         rounds = known.get(both, []) if both else []
         at = [place(t.origin), *(place(t.tour.places[i].place) for i in chosen.plan.order), place(t.origin)]
+        cost = tour.price_histories(s, t, [f.offer for f in chosen.flights if f])
         flights = []
         for n, ((day, hop, later), f, (a, b)) in enumerate(zip(legs, chosen.flights, pairwise(at), strict=True)):
             every = known.get(hop, []) if hop else []
@@ -762,7 +763,8 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
             shown = [x for x in every if x.fits] + [x for x in every if not x.fits][:5]
             flights.append({"day": day.isoformat(), "from": a, "to": b, "lands": (day + timedelta(days=later)).isoformat(),
                             "state": "own" if not hop else now.state(hop, every) if now else "new", "side": int(n == len(legs) - 1),
-                            "picked": f and f.offer.key, "price": f and f.price, "options": [option(x) for x in shown]})
+                            "picked": f and f.offer.key, "price": f and f.price, "options": [option(x) for x in shown],
+                            "history": cost[f.offer.key] if f else []})
         priced = [c.price for c in tour.full(ranked)]
         ahead = ranked[0].plan.leave >= date.today()
         return {"run": now and {"id": now.id, "started_at": now.at},

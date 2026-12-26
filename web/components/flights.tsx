@@ -38,7 +38,7 @@ const Time = ({ iso, note }: { iso: string; note?: string }) => {
 };
 
 /** One direction: local times at each end, the length of the trip on the arc, stops below it. */
-function Leg({ it, names }: { it: Itinerary; names: Record<string, string> }) {
+export function FlightArc({ it, names = {} }: { it: Itinerary; names?: Record<string, string> }) {
   const operators = operatorsOf(it.carriers);
   const airport = (code: string) => <p className="text-sm text-muted"><span className="text-ink">{code}</span> {names[code] ?? ""}</p>;
   return (
@@ -53,7 +53,7 @@ function Leg({ it, names }: { it: Itinerary; names: Record<string, string> }) {
           <path d="M0 30Q50 -6 100 30" fill="none" stroke="var(--ink)" strokeWidth="1.8" vectorEffect="non-scaling-stroke" />
         </svg>
         <span className="length">{longDur(it.duration_min)}</span>
-        <span className="stops">{it.stops ? `${plural(it.stops, "stop")}${it.via.length ? `, ${it.via.join(", ")}` : ""}` : "Nonstop"}</span>
+        <span>{it.stops ? `${plural(it.stops, "stop")}${it.via.length ? `, ${it.via.join(", ")}` : ""}` : "Nonstop"}</span>
       </div>
       <div><Time iso={it.arrive} note={landing(it)} />{airport(it.destination)}</div>
     </div>
@@ -301,7 +301,7 @@ export function FlightsPanel({ pair, leave, trip, res, rank, watching, onWatch, 
             <h3>{first ? rank === 1 ? "Your best match" : "Best match for these dates" : "The flights you picked"}{there > 0 && <span className="font-normal">, {plural(there, "hour")} {res.to.city ? `in ${res.to.city}` : "there"}</span>}</h3>
             {nowPrice != null ? <span className="num text-[26px]">{money(nowPrice)}</span> : <span className="text-muted">No price now</span>}
           </div>
-          {p.flights.map((it, i) => <Leg key={i} it={it} names={several ? res.airport_names : {}} />)}
+          {p.flights.map((it, i) => <FlightArc key={i} it={it} names={several ? res.airport_names : {}} />)}
           <OtherAirport offer={watchable} names={res.airport_names} same={pair.same_home_price} />
         </div>
       )}
@@ -340,7 +340,7 @@ export function FlightsPanel({ pair, leave, trip, res, rank, watching, onWatch, 
             </div>
             <div>
               <h3 className="mb-1">Price of these two flights</h3>
-              <PriceHistory flights target={trip.target_price} runs={p.history.map((h) => ({ id: h.id, started_at: h.started_at, best_price: h.price, best_verified: h.airline, failed: h.unknown, dates_failed: 0 }))} />
+              <PriceHistory flights="these flights" target={trip.target_price} runs={p.history.map((h) => ({ id: h.id, started_at: h.started_at, best_price: h.price, best_verified: h.airline, failed: h.unknown, dates_failed: 0 }))} />
               <WhyChanged history={p.history} />
             </div>
           </div>

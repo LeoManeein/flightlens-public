@@ -4,8 +4,8 @@ import { day, money, monthDay, onMyClock, plural, when } from "@/lib/format";
 
 const SHOWN = 60;
 
-/** Best price per search, or with `flights` the price of the same two flights in each. Thick: confirmed by an airline. Thin: search price. "?": that search got no answer. */
-export function PriceHistory({ runs: all, target, flights = false }: { runs: History["runs"]; target: number | null; flights?: boolean }) {
+/** Best price per search, or with `flights` the price of the same flights in each. Thick: confirmed by an airline. Thin: search price. "?": that search got no answer. */
+export function PriceHistory({ runs: all, target, flights }: { runs: History["runs"]; target: number | null; flights?: "these flights" | "this flight" }) {
   const runs = all.slice(-SHOWN).map((r) => ({ ...r, started_at: onMyClock(r.started_at) }));
   const priced = runs.filter((r) => r.best_price != null || r.best_verified != null);
   if (!priced.length) return <p className="text-muted">{runs.length ? "No price found yet." : "Prices show up here as searches run."}</p>;
@@ -40,7 +40,7 @@ export function PriceHistory({ runs: all, target, flights = false }: { runs: His
         : a === b ? <>The {what} is back at {money(b)}, the same as on {monthDay(first.started_at)}.</>
           : <>The {what} {isToday ? "" : "had "}{b < a ? isToday ? "fell" : "fallen" : isToday ? "rose" : "risen"} from {money(a)} to <b className={target != null && b <= target ? "text-hot" : ""}>{money(b)}</b> between {monthDay(first.started_at)} and {isToday ? "today" : monthDay(last.started_at)}.</>}</p>
       <svg viewBox={`0 0 ${W} ${H}`} className="mt-2.5 h-auto w-full text-[11px]" role="img"
-        aria-label={`${flights ? "Price of these flights" : "Best price"} by search, from ${money(a)} on ${monthDay(first.started_at)} to ${money(b)} on ${monthDay(last.started_at)}.${near ? ` Target ${money(target)}.` : ""}`}>
+        aria-label={`${flights ? `Price of ${flights}` : "Best price"} by search, from ${money(a)} on ${monthDay(first.started_at)} to ${money(b)} on ${monthDay(last.started_at)}.${near ? ` Target ${money(target)}.` : ""}`}>
         {near && <path d={`M${L} ${y(target)}H${W - R}`} stroke="var(--muted)" strokeDasharray="4 4" />}
         <path d={path("best_price")} fill="none" stroke="var(--muted)" strokeWidth="1.5" />
         <path d={path("best_verified")} fill="none" stroke="var(--ink)" strokeWidth="2.4" strokeLinejoin="round" />
@@ -51,7 +51,7 @@ export function PriceHistory({ runs: all, target, flights = false }: { runs: His
         <circle cx={x(end)} cy={y(last[key]!)} r="5" fill="var(--accent)" />
         {runs.map((r, i) => (
           <rect key={r.id} x={x(i) - 6} y="0" width="12" height={H - 20} fill="transparent">
-            <title>{`${when(r.started_at)}: ${r.failed ? "couldn’t check" : `${r.best_verified != null ? `airline ${money(r.best_verified)}, ` : ""}${r.best_price != null ? `search ${money(r.best_price)}` : r.dates_failed ? "no price found" : flights ? "no price for these flights" : "nothing fit your rules"}${r.dates_failed ? `, couldn’t check ${plural(r.dates_failed, "date choice")}` : ""}`}`}</title>
+            <title>{`${when(r.started_at)}: ${r.failed ? "couldn’t check" : `${r.best_verified != null ? `airline ${money(r.best_verified)}, ` : ""}${r.best_price != null ? `search ${money(r.best_price)}` : r.dates_failed ? "no price found" : flights ? `no price for ${flights}` : "nothing fit your rules"}${r.dates_failed ? `, couldn’t check ${plural(r.dates_failed, "date choice")}` : ""}`}`}</title>
           </rect>
         ))}
         <text x="0" y={y(high) + 4} fill="var(--muted)">{money(high)}</text>

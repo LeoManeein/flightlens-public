@@ -14,7 +14,7 @@ from flightlens.carry_on import CarryOnRules
 from flightlens.combine import combine_one_ways
 from flightlens.config import TripConfig
 from flightlens.filters import Evaluation, evaluate_offer
-from flightlens.models import CashOffer, Itinerary, Ticketing, lands_in_time
+from flightlens.models import CarryOn, CashOffer, Itinerary, Ticketing, lands_in_time
 from flightlens.storage import Store
 from flightlens.workdays import WorkCalendar
 
@@ -151,13 +151,12 @@ class Flights:
 
     def history(self, out: str, back: str) -> list[dict]:
         """What this pair cost in each search. No price is one of two things: the search failed, or it didn't list the pair."""
-        checks = {r["run_id"]: r["price"] for r in self.s.db.execute(
-            "SELECT run_id, MIN(verified_price) AS price FROM verifications WHERE trip = ? AND offer_key = ? "
-            "AND verified_price IS NOT NULL GROUP BY run_id", (self.trip.name, f"{out} || {back}"))}
+        key = f"{out} || {back}"
+        checks = checked_prices(self.s, self.trip.name, [key])
         rows = []
         for r in self.runs:
             price = self._price(r, out, back)
-            rows.append({"id": r.id, "started_at": r.at, "price": price, "airline": checks.get(r.id),
+            rows.append({"id": r.id, "started_at": r.at, "price": price, "airline": checks.get((r.id, key)),
                          "unknown": price is None and (r.errors or r.status == "source_error"),
                          "out": r.legs.get(out), "back": r.legs.get(back)})
         return rows
@@ -245,6 +244,23 @@ def latest_checks(s: Store, trip: TripConfig, run_id: int, since: str, key: str)
     rows = s.db.execute("SELECT * FROM verifications WHERE trip = ? AND offer_key = ? AND (checked_at >= ? OR run_id = ?) ORDER BY id",
                         (trip.name, key, since, run_id))
     return {json.loads(r["detail"])["offer"]["ticketing"]: _check(r) for r in rows}
+
+
+def checked_prices(s: Store, trip: str, keys: list[str], oneway: bool = False, carry_on: bool = False) -> dict[tuple[int, str], float]:
+    """The airline's price in each search, as {(run, flights): price}: the newest answer for each way to buy them, and the lowest
+    of those. `carry_on`: a fare without one doesn't count."""
+    table = "oneway_verifications" if oneway else "verifications"
+    newest: dict[tuple[int, str, str], float | None] = {}
+    for r in s.db.execute("SELECT run_id, offer_key, verified_price, carry_on, json_extract(detail, '$.offer.ticketing') AS ticketing "
+                          f"FROM {table} WHERE trip = ? AND status != 'source_error' "  # noqa: S608
+                          "AND offer_key IN (SELECT value FROM json_each(?)) ORDER BY id", (trip, json.dumps(keys))):
+        fits = not (carry_on and r["carry_on"] == CarryOn.EXCLUDED)
+        newest[r["run_id"], r["offer_key"], r["ticketing"]] = r["verified_price"] if fits else None
+    out: dict[tuple[int, str], float] = {}
+    for (run, key, _), price in newest.items():
+        if price is not None:
+            out[run, key] = min(price, out.get((run, key), price))
+    return out
 
 
 def oneway_checks(s: Store, trip: str, since: str) -> dict[str, dict]:

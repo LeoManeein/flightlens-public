@@ -301,6 +301,83 @@ def test_the_overview_shows_the_cheapest_total(app):
     assert t["tour"] == ["Denver", "Seattle", "Miami"] and t["dates_left"] and [r["price"] for r in t["recent"]] == [400]
 
 
+def prices_of(c, n: int, **query) -> list[tuple]:
+    f = c.get(URL, params=query).json()["chosen"]["flights"][n]
+    return [(h["price"], h["airline"], h["unknown"]) for h in f["history"]]
+
+
+def test_each_flight_shows_what_it_cost_in_every_search(app):
+    c, search = app
+    hop = ("DEN", "SEA", "2038-02-10")
+    search(Fares(cheap={hop: 130}), body(*FIXED))
+    search(Fares(fail=[hop]))
+    search(Fares(cheap={hop: 90}))
+    assert prices_of(c, 1) == [(130, None, False), (None, None, True), (90, None, False)]
+    evening = c.get(URL).json()["chosen"]["flights"][1]["options"][1]["key"]
+    assert prices_of(c, 1, pick=evening) == [(140, None, False), (None, None, True), (140, None, False)]
+
+
+def test_a_flight_has_no_history_from_searches_that_did_not_cover_its_day(app):
+    c, search = app
+    search(Fares(), body(*FIXED))
+    search(Fares(), body(("DEN", 3), ("SEA", 6), ("MIA", 3)))
+    assert [len(prices_of(c, n)) for n in range(4)] == [2, 1, 2, 2]
+
+
+def test_a_round_trip_has_one_history_for_both_of_its_flights(app):
+    c, search = app
+    for both in (170, 150):
+        search(Fares(both=both), body(*LOOP))
+    flights = c.get(URL).json()["chosen"]["flights"]
+    assert flights[0]["picked"] == flights[-1]["picked"] and " || " in flights[0]["picked"]
+    assert prices_of(c, 0) == prices_of(c, len(flights) - 1) == [(170, None, False), (150, None, False)]
+
+
+class LastAirport(Fares):
+    """Answers a search of several airports with flights at the last one listed."""
+    def search_one_way(self, origin, dest, day, *, max_stops):
+        out = super().search_one_way(origin.split(",")[-1], dest.split(",")[-1], day, max_stops=max_stops)
+        return out.model_copy(update={"query": {"origin": origin, "dest": dest, "date": day.isoformat()}})
+
+
+def test_a_flight_keeps_its_history_when_a_stop_gets_another_airport(app):
+    c, search = app
+    hop = ("DEN", "SEA", "2038-02-10")
+    search(Fares(cheap={hop: 130}), body(*FIXED))
+    search(Fares(fail=[hop]))
+    search(LastAirport(), body(("COS,DEN", 4), ("SEA", 5), ("MIA", 3)))
+    assert prices_of(c, 1) == [(130, None, False), (None, None, True), (100, None, False)]
+
+
+def test_a_flight_from_an_added_airport_has_no_history_before_it(app):
+    c, search = app
+    search(Fares(), body(("COS", 4), ("SEA", 5), ("MIA", 3)))
+    search(LastAirport(), body(("COS,DEN", 4), ("SEA", 5), ("MIA", 3)))
+    assert prices_of(c, 1) == [(100, None, False)]
+
+
+def on_globe(c) -> list[tuple[str, bool]]:
+    t = next(t for t in c.get("/api/trips").json() if t["trip"]["name"] == NAME)
+    assert all(p["lat"] is not None and p["lon"] is not None for p in t["path"])
+    return [(p["code"], p["own"]) for p in t["path"]]
+
+
+def test_the_globe_gets_every_stop_in_the_order_of_the_cheapest_plan(app):
+    c, search = app
+    trip = body(("DEN", 3), ("SEA", 3), ("MIA", 3), any_order=True)
+    c.put(f"/api/trips/{NAME}", json=trip)
+    assert [p for p, _ in on_globe(c)] == ["BOS", "DEN", "SEA", "MIA", "BOS"]  # not searched yet: as entered
+    days = [f"2038-02-{d:02}" for d in range(6, 19)]
+    search(Fares(cheap={(a, b, d): 10 for a, b in (("BOS", "SEA"), ("SEA", "MIA"), ("MIA", "DEN")) for d in days}), trip)
+    assert on_globe(c) == [(p, False) for p in ("BOS", "SEA", "MIA", "DEN", "BOS")]
+
+
+def test_the_globe_knows_which_parts_are_not_flown(app):
+    c, _ = app
+    c.put(f"/api/trips/{NAME}", json=body(("DEN", 4), ("SEA", 3, {"by": "own"}), ("MIA", 3), home_by="own"))
+    assert on_globe(c) == [("BOS", False), ("DEN", False), ("SEA", True), ("MIA", False), ("BOS", True)]
+
+
 def test_an_unsearched_trip_is_new_not_failed(app):
     c, _ = app
     c.put(f"/api/trips/{NAME}", json=body(*LOOP))
@@ -472,6 +549,7 @@ def test_confirming_asks_about_every_flight_of_the_cheapest_plan(app, seller):
     assert r["price"] == 480 and all(f["options"][0]["check"]["price"] == 120 for f in r["flights"])
     t = next(t for t in c.get("/api/trips").json() if t["trip"]["name"] == NAME)
     assert t["best"]["price"] == 480 and t["best"]["confirmed"]
+    assert prices_of(c, 0) == [(100, 120, False)]
 
 
 def test_a_confirmed_flight_is_not_swapped_for_a_cheaper_unconfirmed_one(app, seller):
@@ -491,6 +569,16 @@ def test_a_round_trip_is_confirmed_once_and_not_alerted_on(app, seller):
     r = c.get(URL).json()["chosen"]
     assert r["price"] == 410 and r["flights"][0]["price"] == 170  # each of the three tickets costs $20 more
     assert next(t for t in c.get("/api/trips").json() if t["trip"]["name"] == NAME)["best"]["confirmed"]
+
+
+def test_the_history_shows_the_newest_airline_price_of_a_search(app, seller, monkeypatch):
+    c, search = app
+    search(Fares(), body(*FIXED), kind="track")
+    from test_api import _checked
+    monkeypatch.setattr(services, "verify_offer", lambda o, *_, **__: _checked(o, o.price + 40, "Main").model_copy(
+        update={"checked_at": datetime.now()}))
+    search(Fares(), kind="verify")
+    assert c.get(URL).json()["chosen"]["flights"][0]["price"] == 140 and prices_of(c, 0) == [(100, 140, False)]
 
 
 class NoBag(Fares):
@@ -537,8 +625,9 @@ def test_a_fare_confirmed_without_a_carry_on_does_not_count_once_one_is_needed(a
         return v.model_copy(update={"tickets": [v.tickets[0].model_copy(update={"quotes": [bare], "chosen": bare})]})
     monkeypatch.setattr(services, "verify_offer", verify)
     search(NoBag(), body(*FIXED), kind="track")
-    assert c.get(URL).json()["chosen"]["price"] == 480
+    assert c.get(URL).json()["chosen"]["price"] == 480 and prices_of(c, 0) == [(100, 120, False)]
     c.put(f"/api/trips/{NAME}", json=body(*FIXED) | {"prefs": {"carry_on_required": True}})
+    assert prices_of(c, 0) == [(100, None, False)]
     r = c.get(URL).json()["chosen"]
     assert r["price"] is None and r["flights"][1]["price"] != 120
     assert r["flights"][0]["price"] == 100 and not r["flights"][0]["options"][0]["check"]  # what that airline asks with one is unknown

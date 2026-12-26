@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { Route } from "@/components/globe";
 import { Button, FlipPrice } from "@/components/kit";
-import { api, Budget, TripSummary } from "@/lib/api";
+import { api, Budget, Place, TripSummary } from "@/lib/api";
 import { ago, day, dayAndTime, list, money, plural } from "@/lib/format";
 import { runText, searchCount, useTripJob, withCost } from "@/lib/jobs";
 import { useMe } from "@/lib/me";
@@ -13,6 +13,7 @@ import { airlinesOf, byBestFind, STATE_NAMES, stateText, stopsRule, tripPrice, T
 const Globe = dynamic(() => import("@/components/globe"), { ssr: false });
 
 const href = (t: TripSummary) => `/trip?name=${encodeURIComponent(t.trip.name)}`;
+const placesOf = (t: TripSummary): (Place & { own?: boolean })[] => t.path ?? [t.from, t.to];
 const cityOf = (p: { city: string | null; code: string }) => p.city ?? p.code;
 
 export default function Overview() {
@@ -44,9 +45,8 @@ export default function Overview() {
   }, [ready]);
 
   const routes = useMemo(() => (trips ?? []).flatMap((t): Route[] => {
-    const { from, to } = t;
-    return from.lat == null || from.lon == null || to.lat == null || to.lon == null ? []
-      : [{ key: t.trip.name, from: { code: from.code, label: from.label, lat: from.lat, lon: from.lon }, to: { code: to.code, label: to.label, lat: to.lat, lon: to.lon }, state: tripState(t) }];
+    const path = placesOf(t).flatMap(({ lat, lon, ...p }) => lat == null || lon == null ? [] : [{ ...p, lat, lon }]);
+    return path.length < placesOf(t).length ? [] : [{ key: t.trip.name, path, state: tripState(t) }];
   }), [trips]);
 
   if (!trips) return <div className="page">{failed
@@ -77,7 +77,7 @@ export default function Overview() {
         <div className="key">
           {(Object.keys(STATE_NAMES) as TripState[]).filter((s) => states.has(s) && !(both && s === "priced"))
             .map((s) => <span key={s}><LineSample state={s} />{both && s === "over" ? "Above target, or no target set" : STATE_NAMES[s]}</span>)}
-          {missing.length > 0 && <span>Not on the globe, location unknown: {[...new Set(missing.flatMap((t) => [t.from, t.to]).filter((p) => p.lat == null).map((p) => p.code))].join(", ")}</span>}
+          {missing.length > 0 && <span>Not on the globe, location unknown: {[...new Set(missing.flatMap(placesOf).filter((p) => p.lat == null).map((p) => p.code))].join(", ")}</span>}
         </div>
       </div>
       <Lead key={current.trip.name} t={current} first={current === trips[0]} reload={load} />

@@ -94,6 +94,7 @@ export type SearchCost = { search: RunCost; track: RunCost; scheduled: RunCost }
 
 export type TripSummary = {
   tour?: string[];  // the cities of a trip with several stops
+  path?: (Place & { own: boolean })[];  // and every place from home and back, in the cheapest order. `own`: reached without a flight
   from: Place; to: Place; best: (Pick & { depart: string; ret: string }) | null; dates: { total: number; failed: number }; dates_left: boolean;
   one_way: { total: number; failed: number; price: number | null };
   recent: { at: string; price: number | null; confirmed: number | null }[];
@@ -159,6 +160,7 @@ export type TourStay = { place: Place; nights: number; asked: number; through: b
 export type TourOption = Offer & { search_price: number; fits: boolean };
 export type TourFlight = {
   day: string; lands: string; from: Place; to: Place; picked: string | null; price: number | null;
+  history: Omit<PairPrice, "out" | "back">[];  // what the picked flight, or its round trip, cost in each search of that day
   options: TourOption[]; side: 0 | 1;  // a round trip among them is one ticket for the first and last flight: `side` is which of its two this is
   state: "ok" | "none" | "failed" | "limited" | "new" | "own";  // own: the traveler gets there without a searched flight
 };

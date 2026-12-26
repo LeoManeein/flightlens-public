@@ -10,7 +10,7 @@ Flight search that ranks trips by what they really cost: the fare, the vacation 
 
 - **Searches every date pair** of a flexible trip, as round trips and as two separate one-ways.
 - **Searches by city.** Pick New York and it covers JFK, LaGuardia and Newark in one search. Leave out airports you don't want, or add another city. A trip may fly home to a different airport if that's better, unless you say no.
-- **Plans trips with several stops.** Say where you want to stay and the fewest nights in each place. It searches every flight from home and back, then finds the cheapest days, and the cheapest order if you allow any. Each flight is its own ticket, except that the first and last can be a round trip.
+- **Plans trips with several stops.** Say where you want to stay and the fewest nights in each place. It searches every flight from home and back, then finds the cheapest days, and the cheapest order if you allow any. Each flight is its own ticket, except that the first and last can be a round trip. Open any flight to see that day's other choices and what it cost in each search.
 - **Applies your rules:** departure and arrival windows, stops, duration, carry-on, and minimum time at the destination. Rejected options stay visible with the reason.
 - **Ranks by value**, not only price:
 

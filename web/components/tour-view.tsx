@@ -1,7 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { AirlineLink, BookLinks, checkText, usualBag } from "@/components/flights";
+import { AirlineLink, BookLinks, checkText, FlightArc, usualBag } from "@/components/flights";
 import { Airlines, Button, FlipPrice } from "@/components/kit";
 import { PriceHistory } from "@/components/price-history";
 import { api, History, Itinerary, Results, TourFlight, TourOption, TourStay, TourView, Trip } from "@/lib/api";
@@ -60,7 +60,7 @@ export function TourPage({ trip, res, hist, searchBox, warning }: {
     if (both(o) || (i === 0 || i === end) && Object.values(picks).some((k) => k === picks[end] && k === picks[0])) { delete next[0]; delete next[end]; }
     if (both(o)) next[0] = next[end] = o.key;
     else next[i] = o.key;
-    setPicks(next); setOpen(null);
+    setPicks(next);
   };
   // The rule covers two separate flights, so neither of them can say it is the one that breaks it.
   const from = flights[0] && pickedOf(flights[0])?.itineraries[0].origin, home = flights[flights.length - 1].options.filter((o) => o.fits);
@@ -167,25 +167,23 @@ function Leg({ f, none, open, onToggle, onPick, children }: { f: TourFlight; non
   const mixed = f.options.some(both) && !f.options.every(both);
   // The price of a round trip doesn't compare with that of one flight, so the kind that is picked comes first.
   const rows = mixed ? [...f.options].sort((a, b) => Number(both(b) === !!(o && both(o))) - Number(both(a) === !!(o && both(o)))) : f.options, shown = all || rows.length <= FEW + 1 ? rows : rows.filter((r, i) => i < FEW || r.key === f.picked);
+  // One flight can be sold in several round trips. It is still one flight.
+  const others = new Set(rows.map((r) => flightOf(r, f)).map((x) => `${x.flights.join()} ${x.depart}`)).size - (o ? 1 : 0), change = o ? "Change flight" : "See flights";
+  const more = !o ? plural(others, "flight") : `${others ? `${plural(others, "other flight")}, price` : rows.length > 1 ? "Other tickets, price" : "Price"} history`;
   return (
     <>
       <div className="tour-leg">
         <div className="tour-row">
-          <div className="min-w-0">
-            <p className="text-sm text-muted">{day(f.day)}, {route}</p>
-            {it ? <>
-              <p className="tour-time">{at(it.depart)} to {at(it.arrive)}{landing(it) && <small> {landing(it)}</small>}</p>
-              <p className="text-sm text-muted"><Airlines codes={it.carriers} />, {it.origin} to {it.destination}, {it.stops ? stopsText(it) : "nonstop"}, {longDur(it.duration_min)}</p>
-              {cheaper && <p className="text-sm">Also found: {money(cheaper.price)} at {at(flightOf(cheaper, f).depart)}, seller not confirmed</p>}
-            </> : <p className="font-medium">{f.state === "ok" ? none : WHY[f.state]}.</p>}
-          </div>
-          <div className="text-right">
-            {o && (both(o) && f.side ? <p className="text-sm text-muted">In the round trip</p> : <p className="num text-[22px]">{money(o.price)}{both(o) && <small className="block text-[13px] font-normal text-muted">round trip</small>}</p>)}
-            {rows.length > 0 && <button type="button" className="link text-sm" aria-expanded={open} onClick={onToggle}>{open ? "Close" : o ? "Change" : "See flights"}<span className="sr-only"> {route}</span></button>}
-          </div>
+          <h3>{route}</h3>
+          {o && (both(o) && f.side ? <p className="text-sm text-muted">In the round trip</p> : <p className="num text-[22px]">{money(o.price)}{both(o) && <small className="text-[13px] font-normal text-muted"> round trip</small>}</p>)}
         </div>
+        {it ? <FlightArc it={it} /> : <p>{day(f.day)}. <span className="font-medium">{f.state === "ok" ? none : WHY[f.state]}.</span></p>}
+        {cheaper && <p className="text-sm">Also found: {money(cheaper.price)} at {at(flightOf(cheaper, f).depart)}, seller not confirmed</p>}
+        {rows.length > 0 && <button type="button" className="leg-more" aria-expanded={open} aria-label={`${change}, ${route}. ${more}`} onClick={onToggle}><b>{change}</b><span>{more}</span></button>}
         {open && (
-          <>
+          <div className="mt-2 grid gap-x-10 gap-y-6 md:grid-cols-2">
+          <div>
+            <h3>{o ? "Pick another flight" : "Flights that day"}</h3>
             <ul className="pick-list">
               {shown.map((r) => {
                 const x = flightOf(r, f), other = both(r) ? r.itineraries[1 - f.side] : null;
@@ -206,7 +204,12 @@ function Leg({ f, none, open, onToggle, onPick, children }: { f: TourFlight; non
               })}
             </ul>
             {rows.length > FEW + 1 && <button type="button" className="link mt-2 text-sm" aria-expanded={all} onClick={() => setAll(!all)}>{all ? "Show only the cheapest" : `Show all ${rows.length}`}</button>}
-          </>
+          </div>
+          {o && <div>
+            <h3 className="mb-1">{both(o) ? "Price of this round trip" : "Price of this flight"}</h3>
+            <PriceHistory flights={both(o) ? "these flights" : "this flight"} target={null} runs={f.history.map((h) => ({ id: h.id, started_at: h.started_at, best_price: h.price, best_verified: h.airline, failed: h.unknown, dates_failed: 0 }))} />
+          </div>}
+          </div>
         )}
       </div>
       {children}
