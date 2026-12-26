@@ -156,7 +156,7 @@ def test_a_corrected_retry_is_used(llm):
     replies += [{"reply": "Denver it is", "changes": [change("destination", "Denver")]},
                 {"reply": "Set to DEN", "changes": [change("destination", "DEN")]}]
     r = say(client, blank(client)).json()
-    assert r == {"reply": "Set to DEN", "changes": {"destination": "DEN"}, "rejected": [], "suggestions": []}
+    assert r == {"reply": "Set to DEN", "changes": {"destination": "DEN"}, "rejected": [], "suggestions": [], "left_percent": None}
     assert [m["role"] for m in sent[1]["input"]] == ["user", "assistant", "user"]
 
 
@@ -249,6 +249,12 @@ def test_a_search_window_can_be_chosen(llm):
     client, _, replies = llm
     replies.append({"reply": "ok", "changes": [change("monitor.times", ["early morning"])]})
     assert say(client, blank(client)).json()["changes"] == {"monitor.times": ["early morning"]}
+
+
+def test_a_weekly_search_can_be_chosen(llm):
+    client, _, replies = llm
+    replies.append({"reply": "ok", "changes": [change("monitor.enabled", True), change("monitor.weekday", "Thursday")]})
+    assert say(client, blank(client)).json()["changes"] == {"monitor.enabled": True, "monitor.weekday": "thu"}
 
 
 def test_a_city_can_fill_in_several_airports():

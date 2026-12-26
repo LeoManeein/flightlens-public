@@ -7,7 +7,6 @@ import { City, cityOf, codesOf, findAirports, Match, titleOf } from "@/lib/airpo
 let loaded: Promise<City[]> | null = null;
 const loadCities = () => (loaded ??= api<City[]>("/api/airports").catch((e) => { loaded = null; throw e; }));
 
-/** One side of a trip: type a city or an airport, then leave out any airports you don't want. `value` is "JFK,LGA,EWR". */
 /** Every city with its airports. Empty until it has loaded. */
 export function useCities(): City[] {
   const [cities, setCities] = useState<City[]>([]);
@@ -15,7 +14,9 @@ export function useCities(): City[] {
   return cities;
 }
 
-export function AirportPicker({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
+/** One side of a trip: type a city or an airport, then leave out any airports you don't want. `value` is "JFK,LGA,EWR".
+ *  `small`: one stop in a list of them, where the airports show only if the city has several. */
+export function AirportPicker({ label, value, small = false, onChange }: { label: string; value: string; small?: boolean; onChange: (value: string) => void }) {
   const cities = useCities();
   const [typed, setTyped] = useState<string | null>(null);  // null: not searching
   const [adding, setAdding] = useState(false);
@@ -40,10 +41,10 @@ export function AirportPicker({ label, value, onChange }: { label: string; value
     if (!cancelled.current && found[0]?.exact) take(found[0]); else close();
     cancelled.current = false;
   };
-  const title = titleOf(cities, on);
+  const title = small && on.length === 1 ? cityOf(cities, on[0])?.name ?? on[0] : titleOf(cities, on);
   return (
-    <div className="picker-side">
-      <label className="label" htmlFor={id}>{adding ? `${label}: add a city or airport` : label}</label>
+    <div className={`picker-side ${small ? "small" : ""}`}>
+      <label className={small ? "sr-only" : "label"} htmlFor={id}>{adding ? `${label}: add a city or airport` : label}</label>
       <div className="relative" onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) leave(); }}>
         <input ref={input} id={id} role="combobox" aria-expanded={open} aria-controls={`${id}-list`} aria-autocomplete="list"
           aria-activedescendant={open && found[at] ? `${id}-${at}` : undefined}
@@ -69,7 +70,7 @@ export function AirportPicker({ label, value, onChange }: { label: string; value
           </div>
         )}
       </div>
-      {pills.length > 0 && (
+      {pills.length > (small ? 1 : 0) && (
         <div role="group" aria-label={`Airports, ${label.toLowerCase()}`} className="mt-2.5 flex flex-wrap gap-2">
           {pills.map((a) => {
             const ticked = on.includes(a.code);
@@ -80,9 +81,9 @@ export function AirportPicker({ label, value, onChange }: { label: string; value
               </Pill>
             );
           })}
-          <button type="button" className="pill airport-pill text-muted" aria-label={`Add another city or airport, ${label.toLowerCase()}`} onClick={() => { setAdding(true); setTyped(""); input.current?.focus(); }}>
+          {!small && <button type="button" className="pill airport-pill text-muted" aria-label={`Add another city or airport, ${label.toLowerCase()}`} onClick={() => { setAdding(true); setTyped(""); input.current?.focus(); }}>
             <svg aria-hidden viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M8 3v10M3 8h10" /></svg>Add
-          </button>
+          </button>}
         </div>
       )}
       {pills.length > 0 && !on.length && <p role="alert" className="mt-2 text-sm font-medium">Keep at least one airport.</p>}

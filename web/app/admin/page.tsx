@@ -52,13 +52,15 @@ export default function AdminPage() {
               ? <span className="flex gap-2"><Button disabled={busy} onClick={() => setRemoving(null)}>Keep</Button><Button kind="ink" disabled={busy} onClick={() => send({ method: "DELETE" }, `/${p.id}`)}>Remove</Button></span>
               : <Button aria-label={`Remove ${p.email}`} onClick={() => setRemoving(p.id)}>Remove…</Button>}
           </div>
-          {removing === p.id && <p role="status" className="mt-1 text-sm">They’ll lose access and their daily searches stop. Their SerpApi key is deleted (encrypted backups keep a copy for up to 60 days). Their trips are kept in case you add them again. Take their email out of the rule in Cloudflare too.</p>}
+          {removing === p.id && <p role="status" className="mt-1 text-sm">They’ll lose access and their automatic searches stop. Their SerpApi key is deleted (encrypted backups keep a copy for up to 60 days). Their trips are kept in case you add them again. Take their email out of the rule in Cloudflare too.</p>}
           {!p.signed_in_at && removing !== p.id && <CloudflareStep email={p.email} />}
           <p className={`mt-1 ${failing(p) ? "font-medium" : "text-muted"}`}>{p.status ? HEALTH[p.status] : "No searches yet"}{p.last_run && `, ${ago(p.last_run)}`}</p>
           <p className="mt-1 text-sm text-muted">{!p.has_key && "No SerpApi key yet. "}{p.paid_used != null && `${p.paid_used} of ${p.paid_cap} paid checks used this month. `}Added {monthDay(p.invited_at)}.</p>
+          <AiLimit key={p.assistant_limit} person={p} busy={busy} onSave={(limit) => send({ method: "PUT", body: JSON.stringify({ limit }) }, `/${p.id}/assistant`)} />
           <Technical className="mt-1.5" lines={p.errors} />
         </li>
       ))}</ul>
+      {people.length > 0 && <p className="hint">If everyone used all their AI help, it would cost you {money(people.reduce((sum, p) => sum + p.assistant_limit, 0))} a month. You see what they use, never what they write.</p>}
       <h2 className="mt-7">Add a friend</h2>
       <form onSubmit={add} className="mt-3 flex flex-wrap items-end gap-2">
         <Field label="Friend’s email"><input type="email" required className="input" value={email} onChange={(e) => setEmail(e.target.value)} /></Field>
@@ -69,6 +71,25 @@ export default function AdminPage() {
       <h2 className="mt-7">Backups</h2>
       {backup && <BackupStatus backup={backup} />}
     </div>
+  );
+}
+
+const money = (n: number) => `$${n.toFixed(2)}`;
+
+/** The trip assistant uses the owner's OpenAI key, so each friend has a monthly limit. */
+function AiLimit({ person: p, busy, onSave }: { person: Person; busy: boolean; onSave: (limit: number) => void }) {
+  const [text, setText] = useState<string | null>(null);  // null: not being changed
+  const used = p.assistant_used > 0 && p.assistant_used < 0.01 ? "Less than $0.01" : money(p.assistant_used);
+  if (text === null) return (
+    <p className="mt-1 text-sm text-muted">{p.assistant_limit ? `${used} of ${money(p.assistant_limit)} of AI help used this month.` : "AI help is off."}{" "}
+      <button type="button" className="link" aria-label={`Change the AI limit for ${p.email}`} onClick={() => setText(String(p.assistant_limit))}>Change limit</button></p>
+  );
+  return (
+    <form className="mt-2 flex flex-wrap items-end gap-2" onSubmit={(e) => { e.preventDefault(); if (Number(text) === p.assistant_limit) setText(null); else onSave(Number(text)); }}>
+      <Field label="AI help a month, in dollars (0 turns it off)"><input type="number" required min={0} max={10} step={0.01} autoFocus className="input" value={text} onChange={(e) => setText(e.target.value)} /></Field>
+      <Button type="submit" kind="ink" disabled={busy}>Save</Button>
+      <Button onClick={() => setText(null)}>Cancel</Button>
+    </form>
   );
 }
 

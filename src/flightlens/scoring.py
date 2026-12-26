@@ -5,13 +5,13 @@ from __future__ import annotations
 from pydantic import BaseModel
 
 from flightlens.config import TripPrefs
-from flightlens.models import CashOffer, Itinerary
+from flightlens.models import CashOffer, Itinerary, hours_there
 from flightlens.workdays import WorkCalendar
 
 
 class TripValue(BaseModel):
     pto_days: int
-    stay_hours: float | None      # landing at the destination → departing it (local times there)
+    stay_hours: float | None      # landing at the destination → departing it
     days_there: int | None        # calendar days at the destination, landing day and leaving day included
     effective_cost: float         # price + PTO cost − value of time there; lower is better
 
@@ -25,7 +25,8 @@ def value_of(itineraries: list[Itinerary], price: float, cal: WorkCalendar, pref
     # A one-way alone doesn't say whether it starts or ends the trip, so its travel day always counts.
     round_trip = len(itineraries) >= 2
     pto = cal.trip_pto_days(out.depart, last.arrive) if round_trip else cal.pto_days(out.depart.date(), last.arrive.date())
-    stay = (last.depart - out.arrive).total_seconds() / 3600 if round_trip else None
-    days = (last.depart.date() - out.arrive.date()).days + 1 if round_trip else None
+    stay = hours_there(out, last) if round_trip else None
+    # Flying home from another time zone can leave on an earlier date than it landed.
+    days = max((last.depart.date() - out.arrive.date()).days + 1, 1) if round_trip else None
     effective = price + pto * prefs.pto_day_cost - (prefs.extra_day_value * stay / 24 if stay else 0)
     return TripValue(pto_days=pto, stay_hours=stay, days_there=days, effective_cost=round(effective, 2))

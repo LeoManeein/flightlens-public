@@ -200,12 +200,12 @@ def friend_paths(paths, email=ANA) -> Paths:
     return accounts.find(paths, email)
 
 
-def test_a_friend_never_gets_the_owners_keys(paths, monkeypatch):
+def test_a_friend_never_gets_the_owners_keys(paths, monkeypatch):  # except OpenAI, within a limit: test_assistant_allowance.py
     paths.env.write_text("SERPAPI_API_KEY=file\nOPENAI_API_KEY=file\nDISCORD_WEBHOOK_URL=file\n")
     for name in ("SERPAPI_API_KEY", "OPENAI_API_KEY", "DISCORD_WEBHOOK_URL"):
         monkeypatch.setenv(name, "env")
     ana = friend_paths(paths)
-    for read in (services.serpapi_key, services.openai_key, services.discord_url):
+    for read in (services.serpapi_key, services.discord_url):
         assert read(paths) == "env" and read(ana) == ""
 
 

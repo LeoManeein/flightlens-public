@@ -17,7 +17,7 @@ class Defaults(BaseModel):
 
     home_airport: str | None = None   # or several: "JFK,LGA,EWR"
     quote_seller: str | None = None   # e.g. your card's travel portal
-    prefs: TripPrefs = Field(default_factory=lambda: TripPrefs(min_hours_at_destination=48))
+    prefs: TripPrefs = Field(default_factory=TripPrefs)
     monitor: MonitorConfig = Field(default_factory=MonitorConfig)
 
     @classmethod

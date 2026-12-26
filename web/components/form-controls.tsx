@@ -1,9 +1,8 @@
 "use client";
 import { useContext, useId, useState } from "react";
 import { ChangesContext } from "@/components/changed";
-import { Button, Choices, Pill } from "@/components/kit";
+import { Button } from "@/components/kit";
 import { AIRLINE_NAMES, airlineCode, airlineName } from "@/lib/airlines";
-import { Window } from "@/lib/api";
 import { clock, day } from "@/lib/format";
 
 export function Check({ checked, onChange, hint, children }: { checked: boolean; onChange: (on: boolean) => void; hint?: string; children: React.ReactNode }) {
@@ -45,48 +44,8 @@ export function Dollars({ value, placeholder, onChange }: { value: number | null
   );
 }
 
-export type Preset = { label: string; start: string | null; end: string | null };
-const t5 = (s: string | null | undefined) => s?.slice(0, 5) ?? null;
 /** As the server stores it, so equal times compare equal. */
 export const fullTime = (s: string | null) => (s?.length === 5 ? `${s}:00` : s || null);
-
-/** Time buttons, with exact times behind "Custom". */
-export function TimeChips({ label, value, presets, onChange }: { label: string; value: Window; presets: Preset[]; onChange: (w: Window) => void }) {
-  const [custom, setCustom] = useState(false);
-  const match = presets.find((p) => p.start === t5(value?.start) && p.end === t5(value?.end));
-  const exact = custom || !match;
-  return (
-    <div>
-      <Choices label={label}>
-        {presets.map((p) => (
-          <Pill key={p.label} on={!exact && p === match} onClick={() => { setCustom(false); onChange(p.start || p.end ? { start: fullTime(p.start), end: fullTime(p.end) } : null); }}>{p.label}</Pill>
-        ))}
-        <Pill on={exact} onClick={() => setCustom(true)}>Custom</Pill>
-      </Choices>
-      {exact && <div className="mt-2.5"><TimeRange label={label} value={value} onChange={(w) => { setCustom(true); onChange(w); }} /></div>}
-    </div>
-  );
-}
-
-export function TimeRange({ label, value, onChange }: { label: string; value: Window; onChange: (w: Window) => void }) {
-  const update = (k: "start" | "end", v: string) => {
-    const next = { start: value?.start ?? null, end: value?.end ?? null, [k]: fullTime(v) };
-    onChange(next.start || next.end ? next : null);
-  };
-  const start = t5(value?.start), end = t5(value?.end);
-  return (
-    <div>
-      <div className="flex items-center gap-2">
-        <input type="time" aria-label={`${label}: from`} className="input min-w-0" value={start ?? ""} onChange={(e) => update("start", e.target.value)} />
-        <span className="text-muted">to</span>
-        <input type="time" aria-label={`${label}: until`} className="input min-w-0" value={end ?? ""} onChange={(e) => update("end", e.target.value)} />
-      </div>
-      {start && end && end < start
-        ? <p className="mt-1.5 text-sm font-medium">{clock(end)} is before {clock(start)}, so no flight can match.</p>
-        : <p className="hint">Local airport time. Leave a side blank for no limit.</p>}
-    </div>
-  );
-}
 
 /** The year too when the date is far off, so a mistyped year shows. */
 const chipDate = (iso: string) => day(iso) + (Math.abs(Date.parse(iso) - Date.now()) > 300 * 864e5 ? `, ${iso.slice(0, 4)}` : "");
@@ -141,7 +100,7 @@ export function SkipAirlines({ label, codes, onChange }: { label: string; codes:
         {codes.map((c) => (
           <span key={c} className="chip">{airlineName(c)}<Remove label={`Stop skipping ${airlineName(c)}`} onClick={() => onChange(codes.filter((x) => x !== c))} /></span>
         ))}
-        <input id={id} list={`${id}-names`} className="input !w-auto min-w-32 flex-1" placeholder="e.g. Spirit, Frontier" value={text}
+        <input id={id} list={`${id}-names`} className="input !w-auto min-w-32 flex-1" placeholder="e.g. Frontier, Allegiant" value={text}
           onChange={(e) => { setUnknown(null); if (AIRLINE_NAMES.includes(e.target.value)) add(e.target.value); else setText(e.target.value); }}
           onKeyDown={(e) => { if (e.key === "Enter" || e.key === ",") { e.preventDefault(); add(text); } }}
           onBlur={() => text && add(text)} />

@@ -27,11 +27,15 @@ export type Trip = {
   target_price: number | null;
   reference_observations: { price: number; description: string; observed: string | null }[];
   monitor: {
-    enabled: boolean; times: string[]; verify_top: number; max_calls_per_run: number;
+    enabled: boolean; weekday: string | null; times: string[]; verify_top: number; max_calls_per_run: number;
     recheck_after_days: number; recheck_price_move: number; alerts: boolean; alert_min_drop: number;
   };
   watch: Watch[];
+  tour?: Tour | null;  // several stops, instead of the dates above
 };
+export type TourPlace = { place: string; nights: number; by: "fly" | "own"; overnight: boolean };
+/** The days the flights from and to home leave, which can move by `flex_days`. Nights are the least wanted. */
+export type Tour = { leave: string; back: string; flex_days: number; places: TourPlace[]; any_order: boolean; home_by: "fly" | "own" };
 
 export type Watch = { label: string; out_date: string; out_flights: string[]; ret_date: string | null; ret_flights: string[] };
 export type Beat = {
@@ -54,6 +58,8 @@ export type RunSummary = Job & {
   city: string | null; dates_total: number; dates_failed: number; one_way_total: number; one_way_failed: number; backup_searches: number;
   price: number | null; previous_price: number | null; checked: number; reused: number; checks_failed: number; confirmed_price: number | null; one_way_confirmed: number | null; previous_confirmed: number | null;
   alerts: string[];
+  tour?: boolean; over_limit?: number;  // several stops: each flight and day is one search
+  edited?: boolean; tickets_confirmed?: number;  // `edited`: the trip has changed since, so what this run found can't be worked out
 };
 
 /** `needs_key`: a friend who hasn't saved a working SerpApi key, so can't add trips or search. */
@@ -62,7 +68,11 @@ export type Me = { email: string | null; role: "owner" | "friend"; needs_key: bo
 export type Person = {
   id: string; email: string; invited_at: string; signed_in_at: string | null; last_run: string | null; status: "ok" | "partial" | "failed" | null; errors: string[];
   paid_used: number | null; paid_cap: number | null; has_key: boolean;
+  assistant_used: number; assistant_limit: number;  // dollars this month
 };
+
+/** Whether the trip assistant can be used, and how much of a friend's month is left. The owner has no limit: null. */
+export type AssistantStatus = { available: boolean; left_percent: number | null };
 
 /** The nightly encrypted backup. `last_ok`: the last one that included everything. `overdue`: that was more than a night ago. */
 export type Backup = { on: boolean; last_ok: string | null; overdue: boolean; problem: string | null; stored_bytes: number | null };
@@ -83,6 +93,7 @@ export type RunCost = { limit: number; uses: number; needs: number; dates: numbe
 export type SearchCost = { search: RunCost; track: RunCost; scheduled: RunCost };
 
 export type TripSummary = {
+  tour?: string[];  // the cities of a trip with several stops
   from: Place; to: Place; best: (Pick & { depart: string; ret: string }) | null; dates: { total: number; failed: number }; dates_left: boolean;
   one_way: { total: number; failed: number; price: number | null };
   recent: { at: string; price: number | null; confirmed: number | null }[];
@@ -102,7 +113,7 @@ export type Offer = {
   pto_days?: number | null; stay_hours?: number | null; days_there?: number | null; effective_cost?: number | null;
   check?: OfferCheck | null; fit_price?: number | null;
 };
-export type OfferCheck = { status: string; price: number | null; fares: string | null; checked_at: string; outdated: boolean; carry_on?: string };
+export type OfferCheck = { status: string; price: number | null; fares: string | null; checked_at: string; outdated: boolean; carry_on?: string; book?: { seller: string; token: string; ticket: number }[] };
 export type Pair = {
   depart: string; ret: string; status: string; errors: string[]; options: Offer[]; needs_fare: Offer[]; rejected: Offer[];
   depart_holiday: string | null; ret_holiday: string | null; pick: Pick | null;
@@ -113,6 +124,22 @@ export type Pair = {
   older_check: { price: number; fares: string | null; checked_at: string; why: string; flights: string; in_search: boolean; carry_on: string; offer: Offer; links: { label: string; url: string }[] } | null;
   same_home_price: number | null;
   n_passing: number; n_needs_fare: number; n_rejected: number;
+  /** Set when nothing fits: how many options each rule hides, and the one change that lets in the most (ruled_out.py).
+   *  No `rules`: in every saved option the flight home leaves before the flight there lands. */
+  ruled_out: { total: number; rules: { field: string; n: number }[]; fix: { field: string; value: unknown; fits: number; offer: Offer; needs_fare: boolean; stay_hours: number } | null } | null;
+};
+/** One departing or return flight. `price` is for the round trip, in the latest search. `was`: an earlier search's price, when the latest has none. */
+export type FlightRow = {
+  key: string; flight: Itinerary; price: number | null; group: "fits" | "fare" | "breaks"; reasons: string[]; was: { at: string; price: number } | null;
+  needs_fare: boolean;  // this flight's own lowest fare has no carry-on. `group` is about the round trip
+};
+/** What two flights cost in one search. `out` and `back`: each as its own ticket. `unknown`: that search failed. */
+export type PairPrice = { id: number; started_at: string; price: number | null; airline: number | null; unknown: boolean; out: number | null; back: number | null };
+/** The flights to pick from on one choice of dates (flights.py). */
+export type Flights = {
+  run: number | null; out: FlightRow[]; back: FlightRow[]; all_priced: boolean;
+  picked: { out: string; back: string; flights: Itinerary[]; stay_hours: number; offers: Offer[]; history: PairPrice[] } | null;
+  earlier: { at: string; price: number | null; out: string; back: string; depart: string; ret: string }[];  // `depart` and `ret` are local flight times
 };
 export type FareQuote = {
   seller: string; airline_direct: boolean; price: number; fare_name: string | null; carry_on: string;
@@ -124,6 +151,23 @@ export type Verification = {
   sellers: string | null; fares: string | null; carry_on: string; error: string | null; offer: Offer;
   pto_days: number; stay_hours: number | null; days_there: number | null; effective_cost: number | null; rule_reasons: string[]; watched: boolean;
   tickets: { flights: string[]; found: boolean; chosen: FareQuote | null; quotes: FareQuote[] }[];
+};
+/** What the form's stops would search (POST /api/tour-plan). `problem`: why they can't be. */
+export type TourPlan = { searches: number | null; paid: number | null; plans: number | null; nights: number; spare: number; problem: string | null };
+/** `through`: only on the way home, to use a round trip from the first city. */
+export type TourStay = { place: Place; nights: number; asked: number; through: boolean };
+export type TourOption = Offer & { search_price: number; fits: boolean };
+export type TourFlight = {
+  day: string; lands: string; from: Place; to: Place; picked: string | null; price: number | null;
+  options: TourOption[]; side: 0 | 1;  // a round trip among them is one ticket for the first and last flight: `side` is which of its two this is
+  state: "ok" | "none" | "failed" | "limited" | "new" | "own";  // own: the traveler gets there without a searched flight
+};
+/** A trip with several stops: its cheapest plans, and the flights of one of them. A price is null when any flight in it is unknown. */
+export type TourView = {
+  run: { id: number; started_at: string } | null; confirmable: boolean; n_plans: number; n_priced: number; highest: number | null;
+  searches: { total: number; failed: number; limited: number; missing: number };
+  plans: { id: string; price: number; leave: string; back: string; stops: TourStay[] }[];
+  chosen: { id: string; price: number | null; leave: string; back: string; conflict: boolean; saves_through: number | null; stays: TourStay[]; flights: TourFlight[] };
 };
 export type Results = {
   run: { id: number; started_at: string; finished_at: string } | null;

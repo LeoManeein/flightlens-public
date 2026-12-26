@@ -192,6 +192,20 @@ def test_backup_stops_at_ten_even_when_the_trip_allows_more(job):
     assert services.BACKUP_MAX_SEARCHES == 10 and 10 <= c.calls <= 13  # 10 backup + at most one seller check
 
 
+@pytest.mark.parametrize("kind, paid", [("track", True), ("search", False)])
+def test_with_home_offline_the_deployed_server_uses_only_the_backup(job, monkeypatch, kind, paid):
+    from fli.search.client import Client
+
+    from flightlens import home
+    monkeypatch.setenv("FLIGHTLENS_REQUIRE_ACCESS", "1")
+    monkeypatch.setattr(home, "QUEUE", home.HomeQueue())
+    monkeypatch.setattr(Client, "_session", lambda self: pytest.fail("Google was contacted"))
+    j, c = job(kind=kind, provider=services.default_provider())
+    assert (c.calls > 0) == paid and ("SerpApi backup" in j["detail"]) == paid
+    if not paid:  # unknown, never "no flights"
+        assert j["status"] == "partial" and "prices couldn't be checked" in j["detail"] and "home computer isn't connected" in j["problem"]
+
+
 def test_scheduled_backup_never_touches_the_manual_reserve(job):
     _, c = job(trigger="schedule", monitor=MonitorConfig(enabled=True), budget={"monthly_cap": 40, "reserve": 40})
     assert c.calls == 0

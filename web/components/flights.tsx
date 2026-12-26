@@ -1,16 +1,18 @@
 "use client";
-import { Fragment, useEffect, useState } from "react";
-import { Airlines, Button, Tails, Technical } from "@/components/kit";
-import { api, Itinerary, Offer, OfferCheck, Pair, Results, Trip, Verification } from "@/lib/api";
-import { ago, clock, day, longDur, money, monthDay, nights, plural } from "@/lib/format";
-import { airlinesOf, daysOff, fareText, landing, pairKey, plainReason, range, sourceText, stopsText, timeZoneText, watchText } from "@/lib/trips";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { Airlines, Button, Pill, Technical } from "@/components/kit";
+import { PriceHistory } from "@/components/price-history";
+import { operatorsOf } from "@/lib/airlines";
+import { api, FlightRow, Flights, Itinerary, Offer, OfferCheck, Pair, PairPrice, Results, Trip, Verification } from "@/lib/api";
+import { ago, clock, day, longDur, money, monthDay, nights, onMyClock, plural } from "@/lib/format";
+import { airlinesOf, daysOff, fareText, landing, plainReason, range, sourceText, stopsText, timeZoneText, watchText } from "@/lib/trips";
 
 const optionKey = (o: Offer) => o.key + o.ticketing;
 export const ticketText = (o: Offer) => (o.itineraries.length < 2 ? "One-way ticket" : o.ticketing === "single_ticket" ? "One ticket" : "Two separate tickets");
 const BAG: Record<string, string> = { included: "Carry-on included", excluded: "No carry-on at this price", unknown: "Carry-on not confirmed" };
 export const bagText = (value?: string) => BAG[value ?? "unknown"] ?? BAG.unknown;
 /** A search doesn't say what a fare includes. This is what the airline's lowest fare usually comes with. */
-const usualBag = (value?: string) => ({ included: "Carry-on usually included, not confirmed", excluded: "Usually no carry-on at this price" })[value ?? ""] ?? BAG.unknown;
+export const usualBag = (value?: string) => ({ included: "Carry-on usually included, not confirmed", excluded: "Usually no carry-on at this price" })[value ?? ""] ?? BAG.unknown;
 
 /** Google Flights' page for these exact flights: every seller, airline and agencies. */
 export function BookLinks({ offer, button = false }: { offer: Offer; button?: boolean }) {
@@ -21,8 +23,8 @@ export function BookLinks({ offer, button = false }: { offer: Offer; button?: bo
         const it = offer.itineraries[i];
         return (
           <a key={l.url} href={l.url} target="_blank" rel="noopener noreferrer" title={`Open ${l.label} on Google Flights`} className={button ? "btn" : "link text-sm"}>
-            {offer.links.length > 1 && it ? <>{button && <Tails codes={it.carriers} />}{airlinesOf(it.carriers)}, {monthDay(it.depart)}</> : "See sellers"}
-            <span aria-hidden> ↗</span><span className="sr-only"> on Google Flights, opens a new tab</span>
+            {button ? `Google Flights${offer.links.length > 1 && it ? `, ${monthDay(it.depart)}` : ""}` : offer.links.length > 1 && it ? `${airlinesOf(it.carriers)}, ${monthDay(it.depart)}` : "See sellers"}
+            <span aria-hidden> ↗</span><span className="sr-only">{!button && " on Google Flights"}, opens a new tab</span>
           </a>
         );
       })}
@@ -37,12 +39,13 @@ const Time = ({ iso, note }: { iso: string; note?: string }) => {
 
 /** One direction: local times at each end, the length of the trip on the arc, stops below it. */
 function Leg({ it, names }: { it: Itinerary; names: Record<string, string> }) {
+  const operators = operatorsOf(it.carriers);
   const airport = (code: string) => <p className="text-sm text-muted"><span className="text-ink">{code}</span> {names[code] ?? ""}</p>;
   return (
     <div className="leg">
       <div>
         <p className="font-medium">{day(it.depart)}</p>
-        <p className="text-sm text-muted"><Airlines codes={it.carriers} /><br /><span>{it.flights.join(", ")}</span></p>
+        <p className="text-sm text-muted"><Airlines codes={it.carriers} /><br /> <span>{it.flights.join(", ")}</span>{operators.length > 0 && <>, operated by {operators.join(", ")}</>}</p>
       </div>
       <div><Time iso={it.depart} />{airport(it.origin)}</div>
       <div className="path">
@@ -102,7 +105,7 @@ export function Sellers({ v }: { v: Verification }) {
   );
 }
 
-function checkText(c: OfferCheck): string {
+export function checkText(c: OfferCheck): string {
   if (c.status === "verified" && c.price != null) return c.outdated
     ? `Airline price was ${money(c.price)}, ${ago(c.checked_at)}. Probably out of date, because the lowest fare is higher now`
     : `Airline price ${money(c.price)}${c.fares ? ` (${fareText(c.fares)})` : ""}, confirmed ${ago(c.checked_at)}${c.carry_on ? `. ${bagText(c.carry_on)}` : ""}`;
@@ -121,7 +124,8 @@ export function OfferRow({ offer, price = offer.price, children }: { offer: Offe
         <p><Airlines codes={offer.carriers} /></p>
         {offer.itineraries.map((it, i) => (
           <p key={i} className="text-sm text-muted">
-            {day(it.depart)}, {it.origin} to {it.destination}, {clock(it.depart.slice(0, 16))} to {clock(it.arrive.slice(0, 16))}{landing(it) && `, ${landing(it)}`}. {stopsText(it)}, {longDur(it.duration_min)}. {it.flights.join(", ")}
+            <b className="text-base font-medium text-ink">{clock(it.depart.slice(0, 16))} to {clock(it.arrive.slice(0, 16))}{landing(it) && `, ${landing(it)}`}</b><br />
+            {day(it.depart)}, {it.origin} to {it.destination}. {stopsText(it)}, {longDur(it.duration_min)}. {it.flights.join(", ")}
           </p>
         ))}
         {children ?? (
@@ -138,121 +142,228 @@ export function OfferRow({ offer, price = offer.price, children }: { offer: Offe
   );
 }
 
-/** `of`: how many there are, when only the best few are listed. */
-function OfferGroup({ title, note, offers, of = offers.length, onAll }: { title: string; note?: string; offers: Offer[]; of?: number; onAll: () => void }) {
-  if (!offers.length) return null;
+/** Opens the fare on the airline's own site, through the redirect Google gives for it. It only works as a form. */
+export function AirlineLink({ seller, token, date }: { seller: string; token: string; date: string | null }) {
   return (
-    <div className="mt-4 first:mt-0">
-      <h3>{title}</h3>
-      {note && <p className="text-sm text-muted">{note}</p>}
-      {offers.map((o) => <OfferRow key={optionKey(o)} offer={o} />)}
-      {of > offers.length && <p className="mt-2 text-sm text-muted">Showing {offers.length} of {of}. <button type="button" className="link" onClick={onAll}>Show all</button></p>}
+    <form method="post" action="https://www.google.com/travel/clk/f" target="_blank" rel="noopener">
+      <input type="hidden" name="u" value={token} />
+      <Button type="submit" kind="go">Open on {seller}’s site{date && `, ${monthDay(date)}`}<span aria-hidden> ↗</span><span className="sr-only">, opens a new tab</span></Button>
+    </form>
+  );
+}
+
+const FEW = 5;
+
+/** One direction's flights in the order they leave. Beyond a few, the cheapest are listed first. */
+function FlightList({ step, title, note, rows, picked, places, onPick }: {
+  step: number; title: string; note: string; rows: FlightRow[]; picked: string; places: boolean; onPick: (key: string) => void;
+}) {
+  const [all, setAll] = useState(false);
+  const now = rows.filter((r) => r.price != null && r.group !== "breaks"), broken = rows.filter((r) => r.price != null && r.group === "breaks");
+  const old = rows.filter((r) => r.price == null);
+  const cheap = [...now].sort((a, b) => a.price! - b.price!), few = new Set(cheap.slice(0, FEW).map((r) => r.key));
+  const shown = all || now.length <= FEW + 1 ? now : now.filter((r) => few.has(r.key) || r.key === picked);
+  const plain = cheap.filter((r) => !r.needs_fare), low = plain.length > 1 && plain[0].price! < plain[plain.length - 1].price! ? plain[0].price : null;
+  const list = (some: FlightRow[], long = false) => (
+    <ul className={`pick-list ${long ? "long" : ""}`}>
+      {some.map((r) => (
+        <li key={r.key}>
+          <button type="button" className="pick-row" aria-pressed={r.key === picked} onClick={() => onPick(r.key)}>
+            <span className="min-w-0">
+              <span className="pick-time">{clock(r.flight.depart.slice(0, 16))} to {clock(r.flight.arrive.slice(0, 16))}{landing(r.flight) && <small> {landing(r.flight)}</small>}</span>
+              <span className="pick-air"><Airlines codes={r.flight.carriers} />{places && `, ${r.flight.origin} to ${r.flight.destination}`}, {r.flight.stops ? stopsText(r.flight) : "nonstop"}, {longDur(r.flight.duration_min)}</span>
+              {r.needs_fare && <span className="pick-air">Needs a pricier fare for a carry-on</span>}
+              {r.reasons.filter((x) => r.group === "breaks" && !/carry-on/.test(x)).map((x) => <span key={x} className="pick-air text-ink">{plainReason(x)}</span>)}
+            </span>
+            <span className="text-right">
+              {r.price != null ? <span className="num">{money(r.price)}</span> : <span className="text-muted">was {money(r.was?.price)}</span>}
+              {r.price != null && r.price === low && !r.needs_fare && r.group !== "breaks" && <span className="pick-air">Lowest</span>}
+              {r.price == null && r.was && <span className="pick-air">{monthDay(onMyClock(r.was.at))}</span>}
+            </span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+  const more = (label: string, some: FlightRow[]) => some.length > 0 && (
+    <details className="tech mt-2" open={!now.length || some.some((r) => r.key === picked) || undefined}><summary>{label}</summary>{list(some)}</details>
+  );
+  return (
+    <section aria-label={title}>
+      <h3><span className="text-muted">{step}</span> {title}</h3>
+      <p className="text-sm text-muted">{note}</p>
+      {list(shown, all)}
+      {now.length > FEW + 1 && <button type="button" className="link mt-2 text-sm" aria-expanded={all} onClick={() => setAll(!all)}>{all ? "Show only the cheapest" : `Show all ${now.length}`}</button>}
+      {more(`${plural(old.length, "flight")} from earlier searches, no price now`, old)}
+      {more(`${plural(broken.length, "flight")} that ${broken.length === 1 ? "breaks" : "break"} a rule`, broken)}
+    </section>
+  );
+}
+
+/** One way to buy the picked flights: the price, how sure it is, and where to buy. */
+function Ticket({ offer, all }: { offer: Offer; all?: Verification }) {
+  const c = offer.check, airline = c?.price != null && !c.outdated ? c.price : null;
+  return (
+    <div className="ticket">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4">
+        <p className="font-medium">{ticketText(offer)}</p>
+        <p><span className="num text-[26px]">{money(airline ?? offer.price)}</span></p>
+      </div>
+      <p className="text-sm">{c && c.price != null && !c.outdated
+        ? `Airline price${c.fares ? ` (${fareText(c.fares)})` : ""}, confirmed ${ago(c.checked_at)}. ${bagText(c.carry_on)}.`
+        : `Seller not confirmed. ${sourceText(offer.provider, offer.observed_at)}. ${usualBag(offer.carry_on)}.`}</p>
+      {airline != null && Math.round(airline) !== Math.round(offer.price) && <p className="text-sm text-muted">The search shows {money(offer.price)}, seller not confirmed.{offer.carry_on === "excluded" && " That fare usually has no carry-on."}</p>}
+      {c && airline == null && <p className="text-sm">{checkText(c)}.</p>}
+      {offer.ticketing === "separate_tickets" && <p className="text-sm text-muted">You buy each flight on its own, so a delay on one doesn’t protect the other.</p>}
+      {offer.reasons?.filter((r) => airline == null || !/carry-on/.test(r)).map((r) => <p key={r} className="text-sm">{plainReason(r)}.</p>)}
+      <div className="mt-2 flex flex-wrap gap-2">
+        {airline != null && c?.book?.map((b) => <AirlineLink key={b.token} seller={b.seller} token={b.token} date={offer.ticketing === "separate_tickets" ? offer.itineraries[b.ticket]?.depart ?? null : null} />)}
+        <BookLinks offer={offer} button />
+      </div>
+      {all && <details className="tech mt-2"><summary>All sellers found</summary><Sellers v={all} /></details>}
     </div>
   );
 }
 
-/** Everything about one choice of dates: the best flights, who sells them, why they rank here, and the other options. */
-export function FlightsPanel({ pair, leave, trip, res, rank, watching, onWatch, onClose, onOutdated }: {
-  pair: Pair; leave: string | null; trip: Trip; res: Results; rank: number | null; watching: (o: Offer) => boolean; onWatch: (o: Offer) => void; onClose: () => void; onOutdated: () => void;
+/** Which of the two flights moved the price, from what each cost as its own ticket. */
+function WhyChanged({ history }: { history: PairPrice[] }) {
+  const last = history[history.length - 1], sum = (h: PairPrice) => h.out! + h.back!;
+  if (last?.out == null || last.back == null) return null;
+  const was = [...history].reverse().find((h) => h.out != null && h.back != null && Math.round(sum(h)) !== Math.round(sum(last)));
+  if (!was) return null;
+  const move = (name: string, a: number, b: number) => (Math.round(a) === Math.round(b) ? `the ${name} stayed at ${money(b)}` : `the ${name} went ${b > a ? "up" : "down"} from ${money(a)} to ${money(b)}`);
+  return <p className="mt-2 text-sm">Bought one by one, since {monthDay(onMyClock(was.started_at))} {move("departing flight", was.out!, last.out)} and {move("return", was.back!, last.back)}.</p>;
+}
+
+/** Pick a departing and a return flight for one choice of dates: what the two cost now, where to buy them and their price history. */
+export function FlightsPanel({ pair, leave, trip, res, rank, watching, onWatch, onOutdated }: {
+  pair: Pair; leave: string | null; trip: Trip; res: Results; rank: number | null; watching: (o: Offer) => boolean; onWatch: (o: Offer) => void; onOutdated: () => void;
 }) {
   const { pick, verified, older_check: older } = pair;
-  // Counts the clicks on "Show all", so a click after a failure tries again. The full list is loaded again whenever `res` is.
-  const [asked, setAsked] = useState(0), [every, setEvery] = useState<Pair | null>(null), [lost, setLost] = useState(false);
-  const listed = every ?? pair, dates = pairKey(pair), showAll = () => { setLost(false); setAsked((n) => n + 1); };
+  const main: Offer | undefined = verified?.offer ?? pair.options[0];
+  const [want, setWant] = useState<string[]>(main ? main.key.split(" || ") : []);  // departing, returning
+  const [data, setData] = useState<Flights | null>(null), [lost, setLost] = useState(false), [tries, setTries] = useState(0);
+  const run = res.run?.id;
+  const outdated = useRef(onOutdated), details = useRef<HTMLDivElement>(null);
+  const [side, setSide] = useState<"out" | "back">("out");  // a phone shows one direction at a time
+  const [past, setPast] = useState(false);  // the picked flights are scrolled away, so the bar repeats them
+  const pickedBox = useCallback((el: HTMLDivElement | null) => {
+    if (!el) return;
+    const seen = new IntersectionObserver(([e]) => setPast(!e.isIntersecting && e.boundingClientRect.top < 0));
+    seen.observe(el);
+    return () => seen.disconnect();
+  }, []);
+  useEffect(() => { outdated.current = onOutdated; });
   useEffect(() => {
-    if (!asked) return;
     let live = true;
-    api<Results>(`/api/trips/${encodeURIComponent(trip.name)}/results?full=${encodeURIComponent(dates)}${leave ? `&leave=${leave}` : ""}`).then((r) => {
+    const q = new URLSearchParams({ depart: pair.depart, ret: pair.ret, ...(leave && { leave }), ...(want[0] && { out: want[0] }), ...(want[1] && { back: want[1] }) });
+    api<Flights>(`/api/trips/${encodeURIComponent(trip.name)}/flights?${q}`).then((f) => {
       if (!live) return;
-      if (r.run?.id !== res.run?.id) return onOutdated();  // a newer search finished: the page has to catch up first
-      setEvery(r.pairs.find((p) => pairKey(p) === dates) ?? null);
+      if (f.run !== run) return outdated.current();  // a newer search finished: the page has to catch up first
+      setData(f);
       setLost(false);
-    }).catch(() => { if (live) { setEvery(null); setLost(true); } });
+    }).catch(() => { if (live) setLost(true); });
     return () => { live = false; };
-    // `res` changes with each load, and the rest only with it.
-  }, [asked, res]);
-  const main: Offer | undefined = verified ? { ...verified.offer, price: verified.price, carry_on: verified.carry_on } : pair.options[0];
-  const check = verified && res.verifications.find((v) => optionKey(v.offer) === optionKey(verified.offer));
-  const notMain = (o: Offer) => !main || optionKey(o) !== optionKey(main);
-  const others = listed.options.filter(notMain), pricier = listed.needs_fare.filter(notMain);
-  // The airline can confirm flights whose lowest fare has no carry-on, so the main flight isn't always one that fit in the search.
-  const mainPricier = !!verified && trip.prefs.carry_on_required && verified.search_carry_on === "excluded";
-  const fit = pair.n_passing - (main && !mainPricier ? 1 : 0), needFare = pair.n_needs_fare - (mainPricier ? 1 : 0);
-  const two = main?.ticketing === "separate_tickets";
+    // `res` changes with each load, and prices, rules and checks only with it.
+  }, [want, res, tries, run, pair.depart, pair.ret, leave, trip.name]);
+
+  const p = data?.picked, both = p && `${p.out} || ${p.back}`, first = !!main && both === main.key;
+  const several = trip.origin.includes(",") || trip.destination.includes(",");
   // A side with airports in several cities is named by the airport this flight uses.
-  const name = (p: Results["from"], used: string) => (p.label && p.label !== p.city ? used : p.city ?? p.code);
-  const counts = [fit > 0 && `${fit} ${main ? "more fit" : "fit"} your rules`,
-    needFare > 0 && `${needFare} need a pricier fare for a carry-on`, pair.n_rejected > 0 && `${pair.n_rejected} break a rule`].filter(Boolean).join(", ");
+  const name = (x: Results["from"], used: string) => (x.label && x.label !== x.city ? used : x.city ?? x.code);
+  const before = data?.earlier.find((e) => `${e.out} || ${e.back}` !== main?.key);
   const holiday = pair.ret_holiday ?? pair.depart_holiday;
+  // The same price the ticket shows: the airline's when it is current, else the search's.
+  const nowPrice = p?.offers.length ? Math.min(...p.offers.map((o) => (o.check?.price != null && !o.check.outdated ? o.check.price : o.price))) : null;
+  const there = p ? Math.round(p.stay_hours) : 0;
+  const seen = p && [...p.history].reverse().find((h) => h.price != null), last = p?.history[p.history.length - 1];
+  const watchable = p && ({ itineraries: p.flights, carriers: p.flights.flatMap((f) => f.carriers) } as Offer);
   return (
     <section className="flights rise" aria-label={`Flights for ${range(pair)}`}>
       <div>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2>Flights for {range(pair)}</h2>
-          <button type="button" className="link text-sm" onClick={onClose}>Hide flights</button>
-        </div>
-        {main ? (
-          <>
-            <p className="mt-1 mb-1.5 text-sm text-muted">{timeZoneText(main, name(res.from, main.itineraries[0].origin), name(res.to, main.itineraries[0].destination))}</p>
-            {main.itineraries.map((it, i) => <Leg key={i} it={it} names={trip.origin.includes(",") || trip.destination.includes(",") ? res.airport_names : {}} />)}
-            <OtherAirport offer={main} names={res.airport_names} same={pair.same_home_price} />
-          </>
-        ) : <p className="mt-1 text-muted">{pair.n_needs_fare ? "Every flight that fits your other rules needs a pricier fare for a carry-on." : pair.status === "no_results" ? `The search listed no flights${leave ? ` from ${leave}` : ""} on these dates.` : "None of the flights found on these dates meet every rule."}</p>}
+        <h2>Flights for {range(pair)}</h2>
+        {!data && !lost && <p className="mt-1 text-muted" role="status">Loading flights…</p>}
+        {lost && <p role="alert" className="mt-1">Couldn’t load the flights. <button type="button" className="link" onClick={() => setTries(tries + 1)}>Try again</button></p>}
+        {data && !p && <p className="mt-1 text-muted">{pair.status === "no_results" ? `The search listed no flights${leave ? ` from ${leave}` : ""} on these dates.` : "There are no flights to show for these dates."}</p>}
+        {p && <p className="mt-1 text-sm text-muted">{timeZoneText({ itineraries: p.flights }, name(res.from, p.flights[0].origin), name(res.to, p.flights[0].destination))}</p>}
+        {data && p && before && (
+          <p className="mt-2">The best match on {monthDay(onMyClock(before.at))} was the {clock(before.depart.slice(0, 16))} flight out and the {clock(before.ret.slice(0, 16))} back{before.price != null && `, then ${money(before.price)}`}.{" "}
+            {both === `${before.out} || ${before.back}`
+              ? main && <button type="button" className="link" onClick={() => setWant(main.key.split(" || "))}>Back to today’s best match</button>
+              : <button type="button" className="link" onClick={() => setWant([before.out, before.back])}>See those flights</button>}</p>
+        )}
         {pair.errors.length > 0 && <p className="mt-2 text-sm">One of the searches for these dates failed, so there may be {pick ? "cheaper" : "other"} flights.</p>}
         <Technical lines={pair.errors} className="mt-2" />
       </div>
-      {main && pick && (
-        <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
-          <div>
-            <h3>
-              <Tails codes={main.carriers} />
-              {verified ? `${airlinesOf(main.carriers)} ${new Set(main.carriers).size > 1 ? "sell" : "sells"} this for ${money(verified.price)}` : `${money(main.price)}, seller not confirmed`}
-            </h3>
-            <p className="mt-1 text-sm text-muted">
-              {verified ? `Confirmed with the airline ${ago(verified.checked_at)}${verified.fares ? `: ${fareText(verified.fares)}` : ""}. ${bagText(verified.carry_on)}.`
-                : `${sourceText(main.provider, main.observed_at)}. Nobody has confirmed who sells it or whether a carry-on is included.`}
-              {two ? " Two separate tickets, so a delay on one doesn’t protect the other." : " One ticket."}
-            </p>
-            {verified && verified.search_price !== verified.price && (
-              <p className="mt-1 text-sm text-muted">{verified.search_carry_on === "excluded" ? `The lowest fare is ${money(verified.search_price)}, usually without a carry-on.` : `The search showed ${money(verified.search_price)}.`}</p>
-            )}
-            {!verified && main.check && <p className="mt-1 text-sm">{checkText(main.check)}.</p>}
-            <div className="mt-3 flex flex-wrap gap-2">
-              <BookLinks offer={main} button />
-              <Button aria-pressed={watching(main)} onClick={() => onWatch(main)}>{watching(main) ? "Stop watching" : "Watch these flights"}</Button>
-            </div>
-            <p className="mt-2 text-sm text-muted">{watchText(trip)}</p>
-            <p className="mt-2 text-sm text-muted">Links open Google Flights. Check the price there before you book.</p>
-            {check && <details className="tech mt-3"><summary>All sellers found</summary><Sellers v={check} /></details>}
+      {p && watchable && (
+        <div ref={pickedBox} aria-live="polite">
+          <div className="flex items-baseline justify-between gap-4">
+            <h3>{first ? rank === 1 ? "Your best match" : "Best match for these dates" : "The flights you picked"}{there > 0 && <span className="font-normal">, {plural(there, "hour")} {res.to.city ? `in ${res.to.city}` : "there"}</span>}</h3>
+            {nowPrice != null ? <span className="num text-[26px]">{money(nowPrice)}</span> : <span className="text-muted">No price now</span>}
           </div>
+          {p.flights.map((it, i) => <Leg key={i} it={it} names={several ? res.airport_names : {}} />)}
+          <OtherAirport offer={watchable} names={res.airport_names} same={pair.same_home_price} />
+        </div>
+      )}
+      {data && p && (
+        <div>
+          <div className="pick-bar">
+            <h3>Change flights</h3>
+            <p className="text-sm">{past ? <>{p.flights.map((it) => clock(it.depart.slice(0, 16))).join(" out, ")} back{nowPrice != null ? <>, <b className="font-medium">{money(nowPrice)}</b></> : ", no price now"}.</> : "Pick another departure or return."}{" "}
+              <button type="button" className="link" onClick={() => details.current?.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" })}>Tickets and price history</button></p>
+          </div>
+          <div className="pick-sides" role="group" aria-label="Which flight to change">
+            <Pill on={side === "out"} onClick={() => setSide("out")}>Departing, {clock(p.flights[0].depart.slice(0, 16))}</Pill>
+            <Pill on={side === "back"} onClick={() => setSide("back")}>Return, {clock(p.flights[1].depart.slice(0, 16))}</Pill>
+          </div>
+          <div className="picks" data-side={side}>
+          <FlightList step={1} title={`Departing, ${day(pair.depart)}`} note="Round-trip price with the cheapest return for each" rows={data.out} picked={p.out} places={several} onPick={(k) => setWant([k, p.back])} />
           <div>
-            <h3>{rank ? `Why it’s number ${rank} overall` : "How it’s ranked"}</h3>
-            <Formula pick={pick} trip={trip} />
-            {(pick.rank_price !== pick.price || pick.rank_cost !== (verified ?? pair.options[0]).effective_cost) && <p className="text-sm text-muted">The order uses the best-scoring flights on these dates, at {money(pick.rank_price)}, seller not confirmed. They can be other flights than the ones shown.</p>}
-            {holiday && <p className="text-sm text-muted">{holiday === "Day off" ? "A day you already have off" : holiday} falls on these dates, so it doesn’t cost a day off.</p>}
+            <FlightList step={2} title={`Return, ${day(pair.ret)}`} note={`Round-trip price with the ${clock(p.flights[0].depart.slice(0, 16))} departure`} rows={data.back} picked={p.back} places={several} onPick={(k) => setWant([p.out, k])} />
+            {!data.all_priced && <p className="mt-2 text-sm text-muted">Returns without a known price for this departure aren’t listed. The next search adds them.</p>}
+          </div>
           </div>
         </div>
       )}
-      {(others.length > 0 || pricier.length > 0 || pair.rejected.length > 0 || older) && (
-        <div>
-          <details className="tech" open={!main || undefined}>
-            <summary>Other flights on these dates{counts && `: ${counts}`}</summary>
-            <div className="pt-3">
-              {older && (
-                <div className="mb-4">
-                  <h3>An older airline price, probably out of date</h3>
-                  <OfferRow offer={{ ...older.offer, check: null }} price={older.price}>
-                    <p className="text-sm">Confirmed {ago(older.checked_at)}{older.fares && ` (${fareText(older.fares)})`}. {older.in_search ? "The lowest fare for these flights is higher now." : "The latest search doesn’t list these flights."}</p>
-                  </OfferRow>
-                </div>
+      {p && watchable && (
+        <div ref={details} className="scroll-mt-2">
+          <div className="grid gap-x-10 gap-y-6 md:grid-cols-2">
+            <div>
+              {p.offers.map((o) => <Ticket key={o.ticketing} offer={o} all={res.verifications.find((v) => optionKey(v.offer) === optionKey(o))} />)}
+              {!p.offers.length && (
+                <p>{last?.unknown ? "The latest search couldn’t check these flights, so the price now is unknown." : "The latest search has no price for these two flights together."}
+                  {seen && <span className="text-muted"> The last price was {money(seen.price)} on {monthDay(onMyClock(seen.started_at))}. It isn’t current.</span>}</p>
               )}
-              <OfferGroup title="Fit your rules" offers={others} of={fit} onAll={showAll} />
-              <OfferGroup title="Need a pricier fare for a carry-on" offers={pricier} of={needFare} onAll={showAll}
-                note="The price is the lowest fare, which usually has no full-size carry-on. Confirming with the airline finds the price with one." />
-              <OfferGroup title="Cheapest that break a rule" offers={listed.rejected} of={pair.n_rejected} onAll={showAll} />
-              {lost && <p role="alert" className="mt-2 text-sm">Couldn’t load the other flights. Try again.</p>}
+              <Button className="mt-3" aria-pressed={watching(watchable)} onClick={() => onWatch(watchable)}>{watching(watchable) ? "Stop watching" : "Watch these flights"}</Button>
+              <p className="mt-2 text-sm text-muted">Every flight’s search price is saved each time, watched or not. {watchText(trip)}</p>
+              <p className="mt-2 text-sm text-muted">Check the price on the seller’s site before you book.</p>
             </div>
-          </details>
+            <div>
+              <h3 className="mb-1">Price of these two flights</h3>
+              <PriceHistory flights target={trip.target_price} runs={p.history.map((h) => ({ id: h.id, started_at: h.started_at, best_price: h.price, best_verified: h.airline, failed: h.unknown, dates_failed: 0 }))} />
+              <WhyChanged history={p.history} />
+            </div>
+          </div>
+        </div>
+      )}
+      {((pick && main) || older) && (
+        <div>
+          {pick && main && (
+            <details className="tech">
+              <summary>{rank ? `Why these dates are number ${rank} overall` : "How these dates are ranked"}</summary>
+              <Formula pick={pick} trip={trip} />
+              {(pick.rank_price !== pick.price || pick.rank_cost !== (verified ?? pair.options[0]).effective_cost) && <p className="text-sm text-muted">The order uses the best-scoring flights on these dates, at {money(pick.rank_price)}, seller not confirmed. They can be other flights than the best match.</p>}
+              {holiday && <p className="text-sm text-muted">{holiday === "Day off" ? "A day you already have off" : holiday} falls on these dates, so it doesn’t cost a day off.</p>}
+            </details>
+          )}
+          {older && (
+            <details className="tech mt-1">
+              <summary>An older airline price, {money(older.price)}, probably out of date</summary>
+              <OfferRow offer={{ ...older.offer, check: null }} price={older.price}>
+                <p className="text-sm">Confirmed {ago(older.checked_at)}{older.fares && ` (${fareText(older.fares)})`}. {older.in_search ? "The lowest fare for these flights is higher now." : "The latest search doesn’t list these flights."}</p>
+              </OfferRow>
+            </details>
+          )}
         </div>
       )}
     </section>

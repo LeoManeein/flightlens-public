@@ -21,6 +21,10 @@ from flightlens.workdays import WorkCalendar
 
 MODEL = "gpt-6-luna"  # as good as GPT-6.1 Terra at filling this form, for a tenth of the price (docs/providers.md)
 MAX_DATES_SHOWN = 40
+# Dollars per token (developers.openai.com/api/docs/pricing, 2026-12-25). Change them together with MODEL.
+INPUT_PRICE, CACHED_PRICE, OUTPUT_PRICE = 0.10 / 1e6, 0.01 / 1e6, 0.50 / 1e6
+MAX_OUTPUT_TOKENS = 16_000
+MAX_INPUT_BYTES = 60_000  # the form and the chat together; older messages are left out to fit
 
 # Every field the form shows, with what it means. This is both the allow-list and the model's guide.
 FIELDS = {
@@ -54,12 +58,14 @@ FIELDS = {
     "prefs.other_city_home": "true/false: may land in one destination city and fly home from another, e.g. into Lisbon and "
                              "home from Porto. Getting between them isn't in the price. Off keeps both in the same city. "
                              "Turn it on only if the user asks for it",
-    "prefs.exclude_carriers": "list of 2-character airline codes to leave out, e.g. [\"NK\", \"F9\"]",
+    "prefs.exclude_carriers": "list of 2-character airline codes to leave out, e.g. [\"F9\", \"G4\"]",
     "prefs.carry_on_required": "true/false: the fare must include a full-size carry-on",
     "prefs.pto_day_cost": "ranking only: dollars one day of PTO is worth",
     "prefs.extra_day_value": "ranking only: dollars an extra day at the destination is worth",
-    "monitor.enabled": "true/false: search this trip automatically every day. Its seller checks use a paid monthly budget",
-    "monitor.times": "when the daily search runs: one part of the day, [\"overnight\"] (3-6:30 AM), [\"early morning\"] "
+    "monitor.enabled": "true/false: search this trip automatically, every day or once a week. Its seller checks use a paid monthly budget",
+    "monitor.weekday": "null = automatic searches run every day; or one day, e.g. \"tue\", to run once a week on that day. "
+                       "Price drops between weekly searches can be missed",
+    "monitor.times": "when automatic searches run on their day: one part of the day, [\"overnight\"] (3-6:30 AM), [\"early morning\"] "
                      "(6:30-8:30 AM), [\"midday\"] (11 AM-1 PM) or [\"evening\"] (6-8 PM), or exact local times, e.g. [\"07:00\"]",
     "monitor.verify_top": "how many of the cheapest options get a paid seller check per run, 0-10; 0 = free searches only",
     "monitor.max_calls_per_run": "most paid SerpApi calls per run",
@@ -77,7 +83,7 @@ Each of the user's messages comes with the current form. It is the truth: if it 
 chat, the user changed it by hand, so keep their value unless they now ask for something else.
 
 Return `changes` for the fields the user's latest message settles, and `reply` for what to say to them.
-- `value` is the field's new value encoded as JSON: "\\"DEN\\"", "0", "true", "null", "[\\"NK\\"]". A list replaces the whole list.
+- `value` is the field's new value encoded as JSON: "\\"DEN\\"", "0", "true", "null", "[\\"F9\\"]". A list replaces the whole list.
 - Change only what the user stated or clearly implied. Leave other fields alone; they hold the user's defaults.
 - Work out relative dates ("the first two weekends of March", "MLK weekend") from today's date, and say which dates you used.
 - Pick a short name yourself if it is empty and the destination is known.
@@ -86,9 +92,11 @@ questions at a time, needed fields first. Don't ask about optional fields that h
 if their description hints at it.
 - For a city with several airports, use all of its own main ones and say which, unless they named one or left one \
 out. Don't add airports of other cities nearby; you may suggest them.
-- A trip is one stay: out, then back. Visiting several cities in a row, with flights between them, isn't possible yet; say so \
-instead of filling in something else.
-- Turn on daily tracking only if they ask for it.
+- A trip here is one stay: out, then back. For several cities in a row, with flights between them, tell the user to press \
+"Add a stop" on the form and fill in the stops there. You can't fill those in, so don't fill in something else instead.
+- For each flight, limit when it leaves or when it lands, not both. When you set one, set the other to null, unless the user \
+asks for both.
+- Turn on automatic searches only if they ask for them.
 - If they ask about the form, answer from the field guide below. Often there is nothing to change; then return no changes.
 - They may ask anything else about the trip, such as when to go or which airport is closer. Answer briefly from general \
 knowledge, say when you aren't sure, and change fields only if they ask you to.
@@ -106,7 +114,25 @@ Form fields:
 
 
 class AssistantError(Exception):
-    """The assistant could not answer. The message is safe to show."""
+    """The assistant could not answer. The message is safe to show the owner; `for_friend` leaves out their OpenAI account."""
+
+    def __init__(self, message: str, for_friend: str | None = None):
+        super().__init__(message)
+        self.for_friend = for_friend or message
+
+
+class TooLong(AssistantError):
+    pass
+
+
+class Bill:
+    """What one message has cost, in dollars."""
+
+    def __init__(self):
+        self.spent = 0.0
+
+
+UNAVAILABLE = "The assistant isn't available right now."
 
 
 class ChatMessage(BaseModel):
@@ -132,7 +158,8 @@ class Answer(BaseModel):
 
 
 def make_client(key: str) -> openai.OpenAI | None:
-    return openai.OpenAI(api_key=key, timeout=60, max_retries=1) if key else None
+    # No retries by the library: a call that timed out may have been charged, and `_ask` would count only one of the two.
+    return openai.OpenAI(api_key=key, timeout=60, max_retries=0) if key else None
 
 
 def _put(tree: dict, path: str, value: Any) -> None:
@@ -313,22 +340,53 @@ def _context(form: dict[str, Any], taken: set[str], cal: WorkCalendar, today: da
             f"Names already used by other trips: {', '.join(sorted(taken)) or 'none'}")
 
 
-def _ask(client: openai.OpenAI, messages: list[dict]) -> Answer:
+def _size(messages: list[dict]) -> int:
+    return len(json.dumps(messages, ensure_ascii=False).encode())
+
+
+def _most(size: int) -> float:
+    """The most one call can cost. A token is at least one byte, so bytes are a safe upper bound for tokens."""
+    return (len(SYSTEM.encode()) + 4000 + size) * INPUT_PRICE + MAX_OUTPUT_TOKENS * OUTPUT_PRICE  # 4000: the answer's schema
+
+
+def worst_cost(messages: list[dict]) -> float:
+    """The most an answer can cost, with the second call that corrects refused values and rereads the first answer."""
+    size = _size(messages)
+    return _most(size) + _most(size + 4000) + MAX_OUTPUT_TOKENS * INPUT_PRICE
+
+
+LEAST_HELD = worst_cost([])  # with less than this left, no message fits
+
+
+def _cost(usage) -> float:
+    cached = usage.input_tokens_details.cached_tokens if usage.input_tokens_details else 0
+    return (usage.input_tokens - cached) * INPUT_PRICE + cached * CACHED_PRICE + usage.output_tokens * OUTPUT_PRICE
+
+
+def _ask(client: openai.OpenAI, messages: list[dict], bill: Bill) -> Answer:
+    before = bill.spent
+    bill.spent += _most(_size(messages))  # stands unless OpenAI says what it charged, or that it refused
     try:
         r = client.responses.parse(model=MODEL, instructions=SYSTEM, input=messages, text_format=Answer,
-                                   reasoning={"effort": "medium"}, max_output_tokens=16000, store=False)
+                                   reasoning={"effort": "medium"}, max_output_tokens=MAX_OUTPUT_TOKENS, store=False)
     except openai.AuthenticationError:
-        raise AssistantError("OpenAI rejected the key. Check OPENAI_API_KEY.") from None
+        bill.spent = before
+        raise AssistantError("OpenAI rejected the key. Check OPENAI_API_KEY.", UNAVAILABLE) from None
     except openai.RateLimitError as e:
+        bill.spent = before
         if e.code == "insufficient_quota":
-            raise AssistantError("The OpenAI API account has no credit left. Add some under Billing on platform.openai.com.") from None
+            raise AssistantError("The OpenAI API account has no credit left. Add some under Billing on platform.openai.com.",
+                                 UNAVAILABLE) from None
         raise AssistantError("OpenAI is rate limiting requests right now. Try again in a minute.") from None
     except openai.APIStatusError as e:
+        bill.spent = before
         raise AssistantError(f"The OpenAI API returned an error ({e.status_code}).") from None
     except openai.APIConnectionError:
         raise AssistantError("Couldn't reach the OpenAI API.") from None
     except (openai.OpenAIError, ValidationError):
         raise AssistantError("The assistant's answer was cut off or malformed.") from None
+    if r.usage:
+        bill.spent = before + _cost(r.usage)
     if r.status != "completed" or r.output_parsed is None:  # incomplete, failed, or a refusal
         raise AssistantError("The assistant gave no usable answer.")
     return r.output_parsed
@@ -340,21 +398,31 @@ def _suggestions(answer: Answer) -> list[str]:
     return [s for s in texts if 0 < len(s) <= 60][:4]
 
 
-def respond(client: openai.OpenAI, req: ChatRequest, trip_names: set[str], cal: WorkCalendar,
-            today: date | None = None) -> dict[str, Any]:
+def prepare(req: ChatRequest, trip_names: set[str], cal: WorkCalendar, today: date | None = None) -> list[dict]:
+    """What will be sent to the model. A long chat loses its oldest messages; a form too big for any trip is refused."""
+    latest = {"role": "user", "content": [
+        {"type": "input_text", "text": _context(req.form, trip_names - {req.editing}, cal, today or date.today())},
+        {"type": "input_text", "text": f"User's message: {req.messages[-1].content}"}]}
+    if _size([latest]) > MAX_INPUT_BYTES:
+        raise TooLong("There is too much in the form for the assistant to read.")
+    history = [m.model_dump() for m in req.messages[:-1]]
+    while history and _size([*history, latest]) > MAX_INPUT_BYTES:
+        del history[:2]  # a question and its answer
+    return [*history, latest]
+
+
+def respond(client: openai.OpenAI, req: ChatRequest, trip_names: set[str], cal: WorkCalendar, messages: list[dict],
+            bill: Bill, today: date | None = None) -> dict[str, Any]:
+    """`messages` comes from `prepare`. `bill` is kept up to date even when this fails."""
     today = today or date.today()
     taken = trip_names - {req.editing}
-    messages: list[dict] = [m.model_dump() for m in req.messages[:-1]]
-    messages.append({"role": "user", "content": [
-        {"type": "input_text", "text": _context(req.form, taken, cal, today)},
-        {"type": "input_text", "text": f"User's message: {req.messages[-1].content}"}]})
-    answer = _ask(client, messages)
+    answer = _ask(client, messages, bill)
     changes, rejected = _review(answer, taken, req.form, cal, today)
     if rejected:  # one chance to correct itself, so the reply matches what actually lands in the form
         problems = "; ".join(f"{r['field']}: {r['reason']}" for r in rejected)
-        messages += [{"role": "assistant", "content": answer.model_dump_json()},
+        messages = messages + [{"role": "assistant", "content": answer.model_dump_json()},
                      {"role": "user", "content": f"The app refused some values ({problems}) and applied nothing. Send the complete "
                                                  "answer again with those fixed, or ask the user instead. Don't mention this message."}]
-        answer = _ask(client, messages)
+        answer = _ask(client, messages, bill)
         changes, rejected = _review(answer, taken, req.form, cal, today)
     return {"reply": answer.reply, "changes": changes, "rejected": rejected, "suggestions": _suggestions(answer)}

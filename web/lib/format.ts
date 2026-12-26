@@ -42,6 +42,12 @@ export function clock(time: string): string {
   return `${h % 12 || 12}${m ? `:${String(m).padStart(2, "0")}` : ""} ${h < 12 ? "AM" : "PM"}`;
 }
 
+/** "6 PM or later", "by 9 PM", "between 6 AM and 12 PM", or "any time" */
+export function windowText(w: { start: string | null; end: string | null } | null): string {
+  if (!w || !(w.start || w.end)) return "any time";
+  return w.start && w.end ? `between ${clock(w.start)} and ${clock(w.end)}` : w.start ? `${clock(w.start)} or later` : `by ${clock(w.end!)}`;
+}
+
 /** A saved moment as an ISO date and time on the viewer's own clock, for clock() and monthDay(). Never for flight times: those are airport-local. */
 export function onMyClock(iso: string): string {
   const t = new Date(iso);

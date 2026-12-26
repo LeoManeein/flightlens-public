@@ -404,7 +404,7 @@ class Planned:
 
 @pytest.mark.parametrize("key, monitor, budget, expected", [
     ("test-only", {"max_calls_per_run": 12}, {"monthly_cap": 5000, "reserve": 0}, 12),    # the trip's own limit
-    ("test-only", {"max_calls_per_run": 5000}, {"monthly_cap": 250, "reserve": 40}, 10),  # 210 left over the 21 runs after this one
+    ("test-only", {"max_calls_per_run": 5000}, {"monthly_cap": 250, "reserve": 40}, 9),   # 210 left over this run and the 21 after it
     ("test-only", {"max_calls_per_run": 12}, {"monthly_cap": 40, "reserve": 40}, 0),      # all kept for searches you start
     ("test-only", {"verify_top": 0}, {"monthly_cap": 5000, "reserve": 0}, 0),             # set to confirm nothing
     ("", {"max_calls_per_run": 12}, {"monthly_cap": 5000, "reserve": 0}, 0),              # paid checks aren't set up

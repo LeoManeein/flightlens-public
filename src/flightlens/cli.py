@@ -38,6 +38,14 @@ def _trip(name: str) -> TripConfig:
     return trips[name]
 
 
+def _one_stop(name: str) -> TripConfig:
+    """These commands work with pairs of dates, which a trip with several stops doesn't have."""
+    t = _trip(name)
+    if t.tour:
+        raise typer.BadParameter("trips with several stops are searched in the dashboard: flightlens serve")
+    return t
+
+
 def _store():
     from flightlens.storage import Store
     return Store(_root() / "data" / "flightlens.db")
@@ -70,7 +78,7 @@ def search(
     max_calls: int = typer.Option(12, help="SerpApi search budget for --verify."),
 ):
     """Search every date pair of a trip and rank options that meet its rules."""
-    t = _trip(trip)
+    t = _one_stop(trip)
     rules = CarryOnRules.load(_root() / "config" / "carry_on.yaml")
     from flightlens.providers.fli_provider import FliProvider
 
@@ -96,7 +104,7 @@ def verify(
     max_calls: int = typer.Option(12, help="SerpApi search budget for this command (free plan: 250/month)."),
 ):
     """Seller-check the cheapest options from the last saved search: airline-direct price, fare, carry-on."""
-    t = _trip(trip)
+    t = _one_stop(trip)
     latest = _store().latest_run(trip)
     if not latest:
         raise typer.BadParameter(f"no saved search for {trip}; run `flightlens search {trip}` first")

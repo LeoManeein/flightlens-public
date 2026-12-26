@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from flightlens.airports import same_city
 from flightlens.carry_on import CarryOnRules
 from flightlens.config import LegPrefs, TripPrefs
-from flightlens.models import CarryOn, CashOffer, Itinerary
+from flightlens.models import CarryOn, CashOffer, Itinerary, hours_there
 from flightlens.scoring import TripValue, trip_value
 from flightlens.workdays import WorkCalendar
 
@@ -48,9 +48,12 @@ def evaluate_offer(offer: CashOffer, legs: list[LegPrefs], prefs: TripPrefs, rul
     reasons: list[str] = []
     for it, leg in zip(offer.itineraries, legs, strict=True):
         reasons += evaluate_itinerary(it, leg, prefs)
-    if prefs.min_hours_at_destination and len(offer.itineraries) >= 2:
+    if not offer.flyable:  # not a rule of the trip, so nothing can loosen it (ruled_out.py)
+        landed, leaves = offer.itineraries[0].destination, offer.itineraries[-1].origin
+        reasons.append(f"flies home from {leaves} before landing {'there' if landed == leaves else f'in {landed}'}")
+    elif prefs.min_hours_at_destination and len(offer.itineraries) >= 2:
         out, back = offer.itineraries[0], offer.itineraries[-1]
-        hours = (back.depart - out.arrive).total_seconds() / 3600
+        hours = hours_there(out, back)
         if hours < prefs.min_hours_at_destination:
             reasons.append(f"only {hours:.0f}h in {out.destination} (min {prefs.min_hours_at_destination:g}h)")
     if prefs.same_home_airport and len(offer.itineraries) >= 2 and offer.itineraries[0].origin != offer.itineraries[-1].destination:
@@ -67,5 +70,5 @@ def evaluate_offer(offer: CashOffer, legs: list[LegPrefs], prefs: TripPrefs, rul
     if blocked:
         bad = [c for c, bag in rules.by_carrier(offer).items() if bag == CarryOn.EXCLUDED]
         reasons.append(f"lowest fare on {', '.join(bad)} excludes a full carry-on (basic economy) — higher fare needed")
-    value = trip_value(offer, cal, prefs) if cal else None
+    value = trip_value(offer, cal, prefs) if cal and offer.flyable else None
     return Evaluation(offer=offer, reasons=reasons, carry_on=carry_on, carry_on_blocked=blocked, value=value)

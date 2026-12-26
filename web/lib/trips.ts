@@ -1,7 +1,7 @@
 // Plain words for what is known about a trip. A failed search always means "couldn't check, price unknown".
 import { Itinerary, Offer, Pair, Trip, TripSummary, Watch } from "@/lib/api";
-import { airlineName } from "@/lib/airlines";
-import { ago, clock, day, list, money, plural } from "@/lib/format";
+import { airlineName, sellersOf } from "@/lib/airlines";
+import { ago, clock, day, list, money, plural, windowText } from "@/lib/format";
 
 /** good: at or under target. over: above it. priced: no target. failed: couldn't check. none: checked, nothing fits. new: these dates were never searched. past: no dates left. */
 export type TripState = "good" | "over" | "priced" | "failed" | "none" | "new" | "past";
@@ -44,8 +44,7 @@ export const stopsRule = (max: number) => (max === 0 ? "Nonstop" : `Up to ${plur
 
 export function rulesText(t: Trip): string {
   const p = t.prefs;
-  const window = (verb: string, w: Trip["outbound"]["depart_between"]) => w && (w.start || w.end)
-    ? `${verb} ${w.start && w.end ? `${clock(w.start)} to ${clock(w.end)}` : w.start ? `after ${clock(w.start)}` : `before ${clock(w.end!)}`}` : null;
+  const window = (verb: string, w: Trip["outbound"]["depart_between"]) => w && (w.start || w.end) ? `${verb} ${windowText(w)}` : null;
   const leg = (name: string, l: Trip["outbound"]) => {
     const parts = [window("leave", l.depart_between), window("land", l.arrive_between), l.arrive_same_day ? "same day" : null].filter(Boolean);
     return parts.length ? `${name}: ${parts.join(", ")}` : null;
@@ -56,7 +55,7 @@ export function rulesText(t: Trip): string {
 }
 
 export const daysOff = (n: number) => (n ? plural(n, "day") + " off" : "No days off");
-export const airlinesOf = (codes: string[]) => list([...new Set(codes)].map(airlineName));
+export const airlinesOf = (codes: string[]) => list(sellersOf(codes).map(airlineName));
 export const pairKey = (p: { depart: string; ret: string }) => `${p.depart}|${p.ret}`;
 export const range = (p: { depart: string; ret: string }) => `${day(p.depart)} to ${day(p.ret)}`;
 
@@ -92,7 +91,7 @@ export const fareText = (fares: string) => fares.split(" + ").map((f) => f.repla
 export function watchText({ monitor: m }: Trip): string {
   if (m.verify_top < 1 || m.max_calls_per_run < 2) return "This trip is set to confirm no prices, so watched flights aren’t confirmed. You can change that in Edit trip.";
   if (!m.enabled) return "Automatic searches are off for this trip, so watched flights are confirmed only when you ask. They go first.";
-  return `Automatic searches confirm watched flights first, using paid checks. They confirm them again after ${plural(m.recheck_after_days, "day")}, or sooner if the search price moves by ${money(m.recheck_price_move)}. ${
+  return `Automatic searches confirm watched flights first, using paid checks. ${m.weekday && m.recheck_after_days < 7 ? "They confirm them again each week." : `They confirm them again after ${plural(m.recheck_after_days, "day")}, or sooner if the search price moves by ${money(m.recheck_price_move)}.`} ${
     m.alerts ? `You get an alert when the airline’s price drops by ${money(m.alert_min_drop)} or more.` : "Alerts are off for this trip."}`;
 }
 
@@ -110,7 +109,7 @@ export function clockShift(it: Itinerary): number | null {
   return shift % 15 === 0 && Math.abs(shift) <= 1560 ? shift : null; // anything else means the times don't add up, so say nothing
 }
 
-export function timeZoneText(offer: Offer, home: string, away: string): string {
+export function timeZoneText(offer: Pick<Offer, "itineraries">, home: string, away: string): string {
   const [out, back] = offer.itineraries;
   const there = clockShift(out), later = back ? clockShift(back) : null;
   if (there == null) return "Times are local.";
@@ -139,6 +138,7 @@ export function plainReason(reason: string): string {
     [/^lowest fare on (.+) excludes a full carry-on.*$/, (_, codes) => `The lowest fare on ${list(codes.split(", ").map(airlineName))} has no carry-on`],
     [/^leaves from (\w+) but lands back at (\w+)$/, (_, a, b) => `Leaves from ${a} and lands back at ${b}, you want the same airport`],
     [/^lands at (\w+) but flies home from (\w+), another city$/, (_, a, b) => `Lands at ${a} and flies home from ${b}, you want the same city`],
+    [/^flies home from (\w+) before landing (there|in \w+)$/, (_, a, where) => `Flies home from ${a} before landing ${where}`],
     [/^excluded carrier (\w+)$/, (_, c) => `You skip ${airlineName(c)}`],
   ];
   for (const [pattern, say] of swap) if (pattern.test(reason)) return reason.replace(pattern, say as (...m: string[]) => string);

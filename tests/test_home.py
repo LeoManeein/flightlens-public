@@ -70,7 +70,70 @@ def test_round_trip_rules_reach_the_home_search(queue):
     assert out.offers[0].price == 290 and seen["out_leg"] == leg and seen["top_n"] == 3
 
 
-def test_the_server_searches_itself_when_home_is_offline(queue):
+@pytest.fixture
+def deployed(monkeypatch):
+    """The deployed server, where any connection Fli opens is recorded."""
+    from fli.search import client
+    opened = []
+
+    def session(self):
+        opened.append(1)
+        raise RuntimeError("Google was contacted")
+    monkeypatch.setenv("FLIGHTLENS_REQUIRE_ACCESS", "1")
+    monkeypatch.setattr(client.Client, "_session", session)
+    return opened
+
+
+def test_the_server_never_contacts_google_when_home_is_offline(queue, deployed):
+    p = services.default_provider()
+    for out in (p.search_one_way("BOS", "DEN", DAY, max_stops=1),
+                p.search_round_trip("BOS", "DEN", DAY, date(2038, 1, 10), max_stops=1)):
+        assert out.status == SearchStatus.SOURCE_ERROR and "home computer isn't connected" in out.error  # unknown, not "no flights"
+    assert deployed == []
+
+
+def test_the_server_never_contacts_google_after_the_helper_vanishes(queue, deployed):
+    from flightlens.providers.fli_provider import FliProvider
+    queue.next()  # connected, then gone
+    out = home.HomeFirst(FliProvider(), queue, timeout=0.02).search_one_way("BOS", "DEN", DAY, max_stops=1)
+    assert out.status == SearchStatus.SOURCE_ERROR and deployed == []
+
+
+@pytest.mark.parametrize("method", ["get", "post"])
+def test_fli_itself_cannot_send_a_request_on_the_server(deployed, method):
+    """The last stop: even code that skips FliProvider's searches is refused there."""
+    from flightlens.providers.fli_provider import FliProvider
+    with pytest.raises(home.HomeOffline):
+        getattr(FliProvider().client.client, method)("https://www.google.com/travel/flights")
+    assert deployed == []
+
+
+def test_the_page_says_home_is_offline_only_where_that_stops_searches(queue, tmp_path, monkeypatch):
+    c = TestClient(create_app(services.Paths(tmp_path)))
+    assert c.get("/api/home").json()["online"] is None  # run locally, this computer searches
+    monkeypatch.setenv("FLIGHTLENS_REQUIRE_ACCESS", "1")
+    assert c.get("/api/home").json()["online"] is False
+    queue.next()
+    assert c.get("/api/home").json()["online"] is True
+
+
+def test_the_free_search_button_is_refused_at_once_while_home_is_offline(queue, tmp_path, monkeypatch):
+    from test_search import trip
+    paths, started = services.Paths(tmp_path), []
+    services.open_store(paths).save_trip(trip())
+    c = TestClient(create_app(paths, submit=lambda *a, **kw: started.append(a[2])))
+    start = lambda kind: c.post("/api/trips/test/jobs", json={"kind": kind})  # noqa: E731
+    monkeypatch.setenv("FLIGHTLENS_REQUIRE_ACCESS", "1")
+    r = start("search")
+    assert r.status_code == 409 and "home computer" in r.json()["detail"] and started == []
+    assert services.open_store(paths).job_runs(limit=5) == []  # nothing is recorded as a failed search
+    assert start("track").status_code == 200  # may use paid checks instead
+    queue.next()
+    assert start("search").status_code == 200
+    assert started == ["track", "search"]
+
+
+def test_a_local_run_searches_itself_when_home_is_offline(queue):
     on_server = Named()
     assert home.HomeFirst(on_server, queue).search_one_way("BOS", "DEN", DAY, max_stops=1).status == SearchStatus.OK
     assert on_server.calls

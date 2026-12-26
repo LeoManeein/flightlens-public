@@ -1,13 +1,16 @@
 """Run the free Fli searches on a home computer. Since 2026-12-16 Google answers the server's address with blank pages,
 while the same searches work from home (docs/providers.md).
 
-Server: `HomeFirst` hands each search to `QUEUE` while a helper is connected, and searches itself otherwise.
+Server: `HomeFirst` hands each search to `QUEUE` while a helper is connected. The deployed server never contacts Google
+itself: without a helper its searches fail as "couldn't check", and automatic runs use the SerpApi backup. FlightLens run
+locally searches from the computer it is on.
 Home: `flightlens home` asks the server for work, runs it and sends the answer back. It only makes outgoing requests,
 and its Access token reaches nothing but the two /api/home routes it uses (web/api.py). The queue is in memory:
 searches belong to a running job, and a restart ends those anyway.
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 import uuid
@@ -26,6 +29,24 @@ from flightlens.providers.base import CashProvider
 ONLINE_FOR_S = 30.0       # connected if it asked for work this recently (it asks every few seconds)
 ANSWER_TIMEOUT_S = 120.0  # Fli's own retries included
 RESEND_AFTER_S = (2, 5, 10)  # a finished answer is sent again after a blip, well within the time the server waits
+
+
+class HomeOffline(Exception):
+    """The deployed server was about to contact Google itself."""
+
+    def __init__(self):
+        super().__init__("the home computer isn't connected, and the server never searches Google itself")
+
+
+def on_server() -> bool:
+    """The deployed server, which can't be opened without Cloudflare Access (deploy/compose.server.yml)."""
+    return os.environ.get("FLIGHTLENS_REQUIRE_ACCESS") == "1"
+
+
+def never_on_server() -> None:
+    """Google blocks the server's address after a few searches (docs/providers.md). There is no setting to turn this off."""
+    if on_server():
+        raise HomeOffline
 
 
 class HomeSearch(BaseModel):
@@ -122,10 +143,10 @@ def run_search(provider: CashProvider, s: HomeSearch) -> SearchOutcome:
 
 
 class HomeFirst:
-    """The home computer's answer when it is connected, otherwise the server's own search."""
+    """The home computer's answer when it is connected, otherwise a search from here, which the deployed server refuses."""
 
-    def __init__(self, server: CashProvider, queue: HomeQueue | None = None, timeout: float = ANSWER_TIMEOUT_S):
-        self.name, self._server, self._queue, self._timeout = server.name, server, queue or QUEUE, timeout
+    def __init__(self, local: CashProvider, queue: HomeQueue | None = None, timeout: float = ANSWER_TIMEOUT_S):
+        self.name, self._local, self._queue, self._timeout = local.name, local, queue or QUEUE, timeout
         self.from_home, self._gave_up = 0, False
 
     def _run(self, s: HomeSearch) -> SearchOutcome:
@@ -134,7 +155,7 @@ class HomeFirst:
                 self.from_home += 1
                 return out
             self._gave_up = True  # for this run: a helper that takes work but never delivers would stall every search
-        return run_search(self._server, s)
+        return run_search(self._local, s)
 
     def search_one_way(self, origin: str, dest: str, day: date, *, max_stops: int) -> SearchOutcome:
         return self._run(HomeSearch(kind="one_way", origin=origin, dest=dest, day=day, max_stops=max_stops))

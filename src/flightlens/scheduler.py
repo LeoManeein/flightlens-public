@@ -10,8 +10,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from functools import partial
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -19,31 +18,11 @@ from apscheduler.triggers.cron import CronTrigger
 
 from flightlens import accounts, offsite, services
 from flightlens.config import TripConfig
+from flightlens.due import GRACE_SECONDS, WEEKLY_GRACE_SECONDS, missed_runs
 from flightlens.storage import Store
 
 log = logging.getLogger(__name__)
-GRACE_SECONDS = 6 * 3600
 BACKUP = "/backup"  # no trip's job id starts with a slash
-
-
-def missed_runs(trips, last_scheduled: dict[str, datetime], now: datetime, grace_hours: float,
-                start: Callable[[str, str], time] = lambda trip, hhmm: time.fromisoformat(hhmm)) -> list[str]:
-    """Trips whose most recent slot today has passed (within the grace) without a scheduled run since."""
-    out = []
-    for t in trips:
-        if not t.monitor.enabled:
-            continue
-        slots = [datetime.combine(now.date(), start(t.name, h)) for h in t.monitor.times]
-        due = [s for s in slots if s <= now]
-        if not due:
-            continue
-        slot = max(due)
-        if now - slot > timedelta(hours=grace_hours):
-            continue
-        last = last_scheduled.get(t.name)
-        if last is None or last < slot:
-            out.append(t.name)
-    return out
 
 
 def _job_id(paths: services.Paths, trip: str) -> str:
@@ -84,11 +63,9 @@ class Scheduler:
                                args=[self.paths], id=f"{BACKUP}@catch-up")
         missed = []
         for paths, store, trips in self._everyones_trips():
-            last: dict[str, datetime] = {}
-            for r in store.db.execute("SELECT trip, MAX(started_at) FROM job_runs WHERE trigger = 'schedule' GROUP BY trip"):
-                last[r[0]] = datetime.fromisoformat(r[1])
-            missed += [(paths, name) for name in missed_runs(trips, last, datetime.now(), GRACE_SECONDS / 3600,
-                                                                    partial(services.start_time, paths))]
+            missed += [(paths, name) for name in missed_runs(trips, store.last_scheduled(), datetime.now(), GRACE_SECONDS / 3600,
+                                                             partial(services.start_time, paths), store.trips_saved(),
+                                                             store.last_started())]
         for i, (paths, name) in enumerate(missed):
             self.sched.add_job(services.run_job, "date", run_date=datetime.now() + timedelta(seconds=15 + 30 * i),
                                args=[paths, "track", name, "schedule"], id=f"{_job_id(paths, name)}@catch-up")
@@ -106,9 +83,11 @@ class Scheduler:
                 for trip in trips:
                     if not trip.monitor.enabled:
                         continue
+                    day = trip.monitor.weekday
                     for hhmm in trip.monitor.times:
                         t = services.start_time(paths, trip.name, hhmm)
-                        self.sched.add_job(services.run_job, CronTrigger(hour=t.hour, minute=t.minute),
+                        self.sched.add_job(services.run_job, CronTrigger(day_of_week=day, hour=t.hour, minute=t.minute),
+                                           misfire_grace_time=WEEKLY_GRACE_SECONDS if day else GRACE_SECONDS,
                                            args=[paths, "track", trip.name, "schedule"], id=f"{_job_id(paths, trip.name)}@{hhmm}")
 
     def upcoming(self, paths: services.Paths) -> list[dict]:

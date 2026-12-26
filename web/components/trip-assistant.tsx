@@ -6,7 +6,7 @@ import { api, ApiError } from "@/lib/api";
 import { plural } from "@/lib/format";
 import { Change, FormState, getField, inForm, label, putField, same, show } from "@/lib/trip-fields";
 
-type Answer = { reply: string; changes: Record<string, unknown>; rejected: { field: string; reason: string }[]; suggestions: string[] };
+type Answer = { left_percent: number | null; reply: string; changes: Record<string, unknown>; rejected: { field: string; reason: string }[]; suggestions: string[] };
 type Message = { role: "user" | "assistant"; content: string; filled?: Change[]; kept?: string[]; rejected?: string[]; suggestions?: string[] };
 
 // Tab (or the first card) puts the example in the box to edit; the questions are sent as they are.
@@ -14,14 +14,16 @@ const EXAMPLE = {
   new: "Long weekend in Denver in March, leaving Friday after work and back Sunday or Monday, nonstop, under $300",
   edit: "Make it nonstop only, and leave after 5 PM on the way out",
 };
-const QUESTIONS = ["What’s still missing?", "Which dates will this search?", "How are flights ranked?", "What does the daily search do?"];
+const QUESTIONS = ["What’s still missing?", "Which dates will this search?", "How are flights ranked?", "What does an automatic search do?"];
 const dateFields = ["date_mode", "dates.start", "dates.end", "dates.patterns", "dates.pairs"];
 
 /** Chat beside the trip form. The form owns the state: it is read fresh for every message, answers are
  *  merged into what is on screen when they arrive, and a field edited in the meantime keeps the edit. */
-export function TripAssistant({ open, onClose, form, live, editing, ready, onAnswer, onUndo }: {
+export function TripAssistant({ open, onClose, form, live, editing, ready, left, onLeft, onAnswer, onUndo }: {
   open: boolean; onClose: () => void; form: FormState; live: RefObject<FormState | null>; editing: string | null;
   ready: boolean;  // nothing required is missing, so offer the way to the Save button
+  left: number | null;  // percent of a friend's month still unused; null for the owner, who has no limit
+  onLeft: (left: number | null) => void;
   onAnswer: (f: FormState, changes: Change[]) => void; onUndo: (f: FormState) => void;
 }) {
   const [messages, setMessages] = useState<Message[]>([]);
@@ -51,6 +53,7 @@ export function TripAssistant({ open, onClose, form, live, editing, ready, onAns
     box.style.height = `${box.scrollHeight + box.offsetHeight - box.clientHeight}px`;
   }, [text, open, messages.length]);
 
+  const out = left === 0;
   const example = messages.length ? null : EXAMPLE[editing ? "edit" : "new"];
   const fillExample = () => { if (example) { setText(example); input.current?.focus(); } };
   const goTo = (field: string) => {
@@ -61,7 +64,7 @@ export function TripAssistant({ open, onClose, form, live, editing, ready, onAns
   const send = async (message = text) => {
     const content = message.trim();
     const sent = live.current;
-    if (!content || busy || !sent) return;
+    if (!content || busy || out || !sent) return;
     const history: Message[] = [...messages, { role: "user", content }];
     setMessages(history); if (message === text) setText(""); setUnsent(null); setBusy(true);
     const abort = request.current = new AbortController();
@@ -71,6 +74,7 @@ export function TripAssistant({ open, onClose, form, live, editing, ready, onAns
         method: "POST", signal: abort.signal,
         body: JSON.stringify({ form: sent, editing, messages: recent.map((m) => ({ role: m.role, content: (m.content || "OK").slice(0, 4000) })) }),
       });
+      onLeft(a.left_percent);
       const now = live.current ?? sent;
       const wouldSwitchMode = a.changes.date_mode !== undefined && a.changes.date_mode !== now.date_mode;
       const keepDates = now.date_mode !== sent.date_mode || (wouldSwitchMode && !same(now.dates, sent.dates));
@@ -92,6 +96,7 @@ export function TripAssistant({ open, onClose, form, live, editing, ready, onAns
     } catch (e) {
       const detail = e instanceof ApiError ? (e.body as { detail?: unknown })?.detail : null;
       const why = abort.signal.aborted ? null : typeof detail === "string" ? detail : "The assistant didn't answer. The form still works without it.";
+      if (e instanceof ApiError && e.status === 429) onLeft(0);
       const typing = !!input.current?.value.trim();
       setMessages(messages);
       if (!typing) setText(content);  // back in the box to edit, unless something else is being typed there
@@ -111,7 +116,7 @@ export function TripAssistant({ open, onClose, form, live, editing, ready, onAns
       <div className="flex items-center justify-between gap-2.5 border-b border-line px-4 py-3.5">
         <div className="min-w-0">
           <h2>Trip assistant</h2>
-          <p className="text-sm text-muted">{busy ? "Thinking…" : "Sees your form as you edit it"}</p>
+          <p className="text-sm text-muted">{busy ? "Thinking…" : left === null ? "Sees your form as you edit it" : `${left}% of this month’s AI help left`}</p>
         </div>
         <Button className="!px-3 !py-1.5 text-sm" onClick={onClose}>Close</Button>
       </div>
@@ -121,8 +126,9 @@ export function TripAssistant({ open, onClose, form, live, editing, ready, onAns
           <>
             <h2 className="mt-2">{editing ? "What should change?" : "Where to next?"}</h2>
             <p className="text-muted">Describe the trip and I’ll fill in the form. Nothing is saved until you press Save trip.</p>
+            {left !== null && <p className="text-sm text-muted">Your messages and this form are sent to OpenAI. FlightLens’s owner sees how much you use, not what you write.</p>}
             <button type="button" className="starter" onClick={fillExample}><span className="block font-medium">Start from an example</span><span className="block text-sm text-muted">{example}</span></button>
-            {QUESTIONS.map((q) => <button key={q} type="button" className="starter" onClick={() => send(q)}>{q}</button>)}
+            {QUESTIONS.map((q) => <button key={q} type="button" className="starter" disabled={out} onClick={() => send(q)}>{q}</button>)}
           </>
         )}
         {messages.map((m, i) => m.role === "user" ? <p key={i} className="said rise">{m.content}</p> : (
@@ -135,16 +141,17 @@ export function TripAssistant({ open, onClose, form, live, editing, ready, onAns
         ))}
         {!busy && last?.role === "assistant" && (!!last.suggestions?.length || ready) && (
           <div className="rise flex flex-wrap gap-2">
-            {last.suggestions?.map((s) => <Pill key={s} on={false} aria-pressed={undefined} onClick={() => send(s)}>{s}</Pill>)}
+            {last.suggestions?.map((s) => <Pill key={s} on={false} aria-pressed={undefined} disabled={out} onClick={() => send(s)}>{s}</Pill>)}
             {ready && <Pill on={false} aria-pressed={undefined} onClick={() => goTo("save")}>Go to Save trip</Pill>}
           </div>
         )}
         {busy && <Thinking />}
+        {out && !busy && !unsent && <p role="status" className="warn rise">You’ve used this month’s AI help. It starts again on the 1st. The form still works without it.</p>}
         {unsent && !busy && (
           <div role="alert" className="warn rise">
             <p className="font-medium">{unsent.why ?? "Stopped."}</p>
             <p className="mt-1 line-clamp-3 break-words text-sm text-muted">Not sent: “{unsent.message}”</p>
-            <button type="button" onClick={() => send(unsent.message)} className="link mt-1.5">{unsent.why ? "Try again" : "Send it again"}</button>
+            {!out && <button type="button" onClick={() => send(unsent.message)} className="link mt-1.5">{unsent.why ? "Try again" : "Send it again"}</button>}
           </div>
         )}
       </div>
@@ -152,7 +159,7 @@ export function TripAssistant({ open, onClose, form, live, editing, ready, onAns
       <form className="border-t border-line px-4 py-3" onSubmit={(e) => { e.preventDefault(); send(); }}>
         {messages.length > 0 && (
           <div className="mb-2 flex gap-1.5 overflow-x-auto p-0.5 [scrollbar-width:none]">
-            {QUESTIONS.map((q) => <Pill key={q} on={false} aria-pressed={undefined} className="shrink-0 !px-2.5 !py-1 text-xs" onClick={() => send(q)} disabled={busy}>{q}</Pill>)}
+            {QUESTIONS.map((q) => <Pill key={q} on={false} aria-pressed={undefined} className="shrink-0 !px-2.5 !py-1 text-xs" onClick={() => send(q)} disabled={busy || out}>{q}</Pill>)}
           </div>
         )}
         <textarea ref={input} rows={2} maxLength={4000} aria-label="Message" value={text} className="input block max-h-[40vh] resize-none"
@@ -166,7 +173,7 @@ export function TripAssistant({ open, onClose, form, live, editing, ready, onAns
         <div className="mt-2 flex items-center justify-between gap-2">
           <span className="text-sm text-muted">Shift+Enter for a new line</span>
           {busy ? <Button key="stop" onClick={() => request.current?.abort()}>Stop</Button>
-            : <Button key="send" kind="ink" type="submit" disabled={!text.trim()}>Send</Button>}
+            : <Button key="send" kind="ink" type="submit" disabled={out || !text.trim()}>Send</Button>}
         </div>
       </form>
       </div>

@@ -1,5 +1,5 @@
 "use client";
-import { airlineName } from "@/lib/airlines";
+import { airlineName, isAirlineCode, sellersOf } from "@/lib/airlines";
 import { money } from "@/lib/format";
 import { TAILS } from "@/lib/tails";
 
@@ -65,10 +65,11 @@ export function FlipPrice({ value, failed = true, className = "" }: { value: num
 
 /** Tail logos for airline codes, or the code itself when there is no logo. Always shown beside the airline's name. */
 export function Tails({ codes }: { codes: string[] }) {
-  if (!codes.length) return null;
+  const known = sellersOf(codes).filter(isAirlineCode);
+  if (!known.length) return null;
   return (
     <span className="tails" aria-hidden>
-      {[...new Set(codes)].map((c) => TAILS.has(c)
+      {known.map((c) => TAILS.has(c)
         ? <img key={c} className="tail" src={`/airlines/${c}.svg`} alt="" width={26} height={20} />
         : <span key={c} className="tail-code">{c}</span>)}
     </span>
@@ -76,6 +77,5 @@ export function Tails({ codes }: { codes: string[] }) {
 }
 
 export function Airlines({ codes }: { codes: string[] }) {
-  const all = [...new Set(codes)];
-  return <><Tails codes={all} />{all.map(airlineName).join(", ")}</>;
+  return <><Tails codes={codes} />{sellersOf(codes).map(airlineName).join(", ")}</>;
 }

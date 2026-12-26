@@ -5,11 +5,13 @@ how fresh the price is). Times are airport-local, as every provider reports them
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
+
+from flightlens.airports import same_city
 
 
 class Freshness(StrEnum):
@@ -110,6 +112,36 @@ class Itinerary(BaseModel):
                 f"{self.destination} {self.arrive:%H:%M}{next_day}  {stops}, {self.duration_min // 60}h{self.duration_min % 60:02d}")
 
 
+def _duration_fits(it: Itinerary) -> bool:
+    """The duration agrees with the local times: clocks differ by whole quarter hours, and by at most 26 hours."""
+    clocks = (it.arrive - it.depart) - timedelta(minutes=it.duration_min)
+    return it.duration_min > 0 and abs(clocks) <= timedelta(hours=26) and not clocks % timedelta(minutes=15)
+
+
+def _time_there(out: Itinerary, back: Itinerary) -> timedelta | None:
+    """From landing there to flying home, negative if it leaves first. None: can't be known.
+    Airports of one city share a clock. Otherwise the durations put both moments on the clock at home, if the trip ends in the
+    city it started from. That clock may change during the trip, which makes this an hour off. It can only turn the order
+    around for stays under an hour, too short to get from one city to another."""
+    if same_city(out.destination, back.origin):
+        return back.depart - out.arrive
+    if not same_city(out.origin, back.destination) or not (_duration_fits(out) and _duration_fits(back)):
+        return None
+    return (back.arrive - timedelta(minutes=back.duration_min)) - (out.depart + timedelta(minutes=out.duration_min))
+
+
+def lands_in_time(out: Itinerary, back: Itinerary) -> bool:
+    """The flight home leaves after the flight there has landed, or the order can't be known."""
+    there = _time_there(out, back)
+    return there is None or there > timedelta(0)
+
+
+def hours_there(out: Itinerary, back: Itinerary) -> float:
+    """Hours from landing there to flying home. If they can't be known, what the local times say, but never below zero."""
+    there = _time_there(out, back)
+    return (max(back.depart - out.arrive, timedelta(0)) if there is None else there).total_seconds() / 3600
+
+
 class CashOffer(BaseModel):
     """A price for a whole journey (one itinerary per direction)."""
 
@@ -127,6 +159,11 @@ class CashOffer(BaseModel):
     @property
     def key(self) -> str:
         return " || ".join(i.key for i in self.itineraries)
+
+    @property
+    def flyable(self) -> bool:
+        """False for a round trip whose flight home leaves before the flight there has landed."""
+        return len(self.itineraries) < 2 or lands_in_time(self.itineraries[0], self.itineraries[-1])
 
     @property
     def carriers(self) -> list[str]:

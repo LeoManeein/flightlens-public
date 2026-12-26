@@ -7,12 +7,17 @@ import { FlightsPanel, formulaParts, score } from "@/components/flights";
 import { Button, FlipPrice, Pill, Tails, Technical } from "@/components/kit";
 import { PriceHistory } from "@/components/price-history";
 import { SearchBox } from "@/components/search-box";
+import { TourPage } from "@/components/tour-view";
 import { ChecksRow, OneWayRow, QuotesRow, WatchedRow } from "@/components/trip-extras";
+import { sellersOf } from "@/lib/airlines";
 import { either } from "@/lib/airports";
 import { api, ApiError, Budget, History, Offer, Pair, Results, RunSummary, SearchCost, Trip } from "@/lib/api";
 import { ago, list, money, monthDay, nights, onMyClock, plural } from "@/lib/format";
-import { notSearched, useTripJob, withCost } from "@/lib/jobs";
-import { whenDaily } from "@/lib/search-times";
+import { NoFlights } from "@/components/no-flights";
+import { Change, getField, put, Tree } from "@/lib/trip-fields";
+import { ruleText } from "@/lib/rules";
+import { JobKind, notSearched, useTripJob, withCost } from "@/lib/jobs";
+import { whenRuns } from "@/lib/search-times";
 import { airlinesOf, daysOff, pairKey, pairState, range, routeText, rulesText, sourceText, targetText, watches, watchText } from "@/lib/trips";
 
 type Sort = "best" | "low" | "off";
@@ -23,14 +28,15 @@ const SORTS: Record<Sort, { name: string; top: string; order: (a: Priced, b: Pri
   low: { name: "Lowest price", top: "Lowest price", order: (a, b) => a.pick.price - b.pick.price || a.pick.rank_cost - b.pick.rank_cost },
   off: { name: "Fewest days off", top: "Fewest days off", order: (a, b) => a.pick.pto_days - b.pick.pto_days || a.pick.price - b.pick.price },
 };
-const TOP = 10;
+const TOP = 5;
+const FEW = 4;  // up to this many dates, the board above already shows all a ranking would
 
 /** A trip that was never searched has no results, so its dates come from the same date code the search uses. */
 async function unsearchedPairs(trip: Trip): Promise<Pair[]> {
   if (!trip.dates.pairs.length && !(trip.dates.start && trip.dates.end)) return [];
   const { trips } = await api<{ trips: { depart: string; ret: string }[] }>("/api/trip-dates", { method: "POST", body: JSON.stringify(trip.dates) });
   return trips.map((t) => ({ ...t, status: "new", errors: [], options: [], needs_fare: [], rejected: [], depart_holiday: null, ret_holiday: null,
-    pick: null, verified: null, older_check: null, same_home_price: null, n_passing: 0, n_needs_fare: 0, n_rejected: 0 }));
+    ruled_out: null, pick: null, verified: null, older_check: null, same_home_price: null, n_passing: 0, n_needs_fare: 0, n_rejected: 0 }));
 }
 
 export default function TripView() {
@@ -49,16 +55,24 @@ function TripPage({ name }: { name: string }) {
   const [open, setOpen] = useState(false);
   const [leave, setLeave] = useState<string | null>(null);  // only flights from this one of the trip's airports
   const [note, setNote] = useState<string | null>(null);
+  const [loosened, setLoosened] = useState<Change | null>(null);  // the rule just changed from this page, to undo
   const readout = useRef<HTMLDivElement>(null);
   const saves = useRef(Promise.resolve());
   const q = encodeURIComponent(name);
+
+  const checkHome = useCallback(() => { api<{ online: boolean | null }>("/api/home").then((h) => setHome(h.online)).catch(() => {}); }, []);
+  useEffect(() => {  // while it's away, notice when it comes back
+    if (home !== false) return;
+    const t = setInterval(checkHome, 10_000);
+    return () => clearInterval(t);
+  }, [home, checkHome]);
 
   const latest = useRef(0);
   const load = useCallback(() => {
     const mine = ++latest.current;  // an answer that arrives after a newer one is old news
     api<Budget>("/api/budget").then(setBudget).catch(() => {});
     api<SearchCost | null>(`/api/trips/${q}/search-cost`).then(setCost).catch(() => setCost(undefined));
-    api<{ online: boolean | null }>("/api/home").then((h) => setHome(h.online)).catch(() => {});
+    checkHome();
     Promise.all([api<Trip>(`/api/trips/${q}`), api<Results>(`/api/trips/${q}/results${leave ? `?leave=${leave}` : ""}`), api<History>(`/api/trips/${q}/history`)])
       .then(async ([trip, res, hist]) => {
         // A saved search can be older than some of its dates. Without any still ahead, show the dates the next search would cover.
@@ -69,7 +83,7 @@ function TripPage({ name }: { name: string }) {
         setProblem(null);
       })
       .catch((e) => mine === latest.current && setProblem(e instanceof ApiError && e.status === 404 ? "missing" : "down"));
-  }, [q, leave]);
+  }, [q, leave, checkHome]);
   const { job, done, error, run, follow, busy } = useTripJob(load);
   useEffect(() => {
     load();
@@ -95,27 +109,38 @@ function TripPage({ name }: { name: string }) {
   const one = pairs.length === 1;
   const failed = pairs.filter((p) => pairState(p) === "failed" && !never);
   const limited = notSearched(failed.flatMap((p) => p.errors));
+  const blank = current && !never ? whyBlank(current) : null;
   const best = [...ranked].sort(SORTS.best.order);
   const today = new Date().toLocaleDateString("en-CA");
   const choices = pairs.length + [...trip.outbound_dates, ...trip.inbound_dates].filter((d) => d >= today).length;
 
   // One save at a time, each on top of what is stored by then, so a second click never undoes the first.
-  const changeWatch = (change: (watch: Trip["watch"]) => Trip["watch"]) => {
-    saves.current = saves.current.then(async () => {
+  const saveTrip = (change: (stored: Trip) => Trip, failed: string) => {
+    const saved = saves.current.then(async () => {
       try {
         const stored = await api<Trip>(`/api/trips/${q}`);
-        await api(`/api/trips/${q}`, { method: "PUT", body: JSON.stringify({ ...stored, watch: change(stored.watch) }) });
+        await api(`/api/trips/${q}`, { method: "PUT", body: JSON.stringify(change(stored)) });
         setNote(null);
         load();
-      } catch { setNote("Couldn’t save your watched flights. Try again."); }
+        return true;
+      } catch { setNote(failed); return false; }
     });
+    saves.current = saved.then(() => {});
+    return saved;
+  };
+  const changeWatch = (change: (watch: Trip["watch"]) => Trip["watch"]) => saveTrip((stored) => ({ ...stored, watch: change(stored.watch) }), "Couldn’t save your watched flights. Try again.");
+  const setRule = (field: string, value: unknown) => saveTrip((stored) => put(stored as unknown as Tree, field.split("."), value) as unknown as Trip, "Couldn’t change that rule. Try again.");
+  const loosen = async (field: string, value: unknown) => {
+    const from = getField({ ...trip, date_mode: "patterns" }, field);
+    setPicked(key);  // stay on these dates while the list is put in a new order
+    if (await setRule(field, value)) setLoosened({ field, from, to: value });
   };
   const watching = (o: Offer) => trip.watch.some((w) => watches(w, o));
   const toggleWatch = (o: Offer) => {
     const [out, back] = o.itineraries;
     const others = (watch: Trip["watch"]) => watch.filter((w) => !watches(w, o));
     changeWatch(watching(o) ? others : (watch) => [...others(watch), {
-      label: `${o.carriers.join("+")} ${out.depart.slice(5, 10)}–${(back ?? out).depart.slice(5, 10)}`,
+      label: `${sellersOf(o.carriers).join("+")} ${out.depart.slice(5, 10)}–${(back ?? out).depart.slice(5, 10)}`,
       out_date: out.depart.slice(0, 10), out_flights: out.flights, ret_date: back ? back.depart.slice(0, 10) : null, ret_flights: back ? back.flights : [],
     }]);
   };
@@ -127,24 +152,33 @@ function TripPage({ name }: { name: string }) {
   const changeSort = (s: Sort) => { setSort(s); setPicked(null); };
 
   const roundTrips = trip.dates.pairs.length > 0 || !!(trip.dates.start && trip.dates.end) || hist.runs.some((r) => r.best_price != null || r.best_verified != null);
+  const ranking = ranked.length > FEW, chart = ranked.length > 1 && hist.runs.length > 1;
+  const historyName = one ? "Lowest price on these dates" : "Lowest price on any of your dates";
   const historyBody = (
     <>
+      {roundTrips && <p className="mb-2 text-sm text-muted">The cheapest flights that fit your rules in each search, so they can be different flights each time{one ? "" : " and cost less than your best match"}. For one pair of flights, choose View flights.</p>}
       {roundTrips ? <PriceHistory runs={hist.runs} target={trip.target_price} /> : <p className="text-muted">Price history covers round trips, and this trip only has one-way dates.</p>}
       {res.reference.length > 0 && <p className="mt-2.5 text-sm text-muted">Older prices you noted, not current: {list(res.reference.map((r) => `${money(r.price)} (${r.description}${r.observed ? `, ${r.observed}` : ""})`))}.</p>}
     </>
   );
+  const lostTouch = problem && <div role="alert" className="warn mb-4 flex flex-wrap items-center justify-between gap-3"><p className="font-medium">Couldn’t load the latest prices. These may be out of date.</p><Button onClick={load}>Try again</Button></div>;
+  const box = { trip, budget, cost, home, lastSearch: res.run?.started_at ?? null, job, done, error, busy, onRun: (k: JobKind) => { run(name, k); } };
+  if (trip.tour) return (
+    <TourPage trip={trip} res={res} hist={hist} warning={lostTouch}
+      searchBox={(checks, searches, confirmable) => <SearchBox {...box} dates={searches} checks={checks} hasOptions={confirmable} />} />
+  );
   const searchBox = (
-    <SearchBox trip={trip} budget={budget} cost={cost} home={home} lastSearch={res.run?.started_at ?? null} dates={choices} job={job} done={done} error={error} busy={busy} onRun={(k) => run(name, k)}
+    <SearchBox {...box} dates={choices}
       hasOptions={pairs.some((p) => p.options.length || p.needs_fare.length) || [...res.outbound_only, ...res.inbound_only].some((r) => r.options.length)} />
   );
   return (
     <div className="trip">
-      {problem && <div role="alert" className="warn mb-4 flex flex-wrap items-center justify-between gap-3"><p className="font-medium">Couldn’t load the latest prices. These may be out of date.</p><Button onClick={load}>Try again</Button></div>}
+      {lostTouch}
       <div className="flex flex-wrap items-end justify-between gap-3.5">
         <div className="min-w-0 flex-[1_1_380px]">
           <p className="text-sm text-muted">
             {trip.name}, {either(trip.origin)} to {either(trip.destination)}. {rulesText(trip)} {trip.target_price != null && `Target ${money(trip.target_price)}. `}
-            {trip.monitor.enabled ? `Searched every day${whenDaily(trip.monitor.times)}.` : "Searched only when you ask."}
+            {trip.monitor.enabled ? `Searched ${whenRuns(trip.monitor)}.` : "Searched only when you ask."}
           </p>
           <div className="mt-1 flex flex-wrap items-center gap-x-3.5 gap-y-1.5">
             <h1>{one ? `${city}, ${monthDay(pairs[0].depart)} to ${monthDay(pairs[0].ret)}` : pairs.length ? `When should you go to ${city}?` : choices ? `One-way flights, ${either(trip.origin)} and ${city}` : `${either(trip.origin)} to ${city}`}</h1>
@@ -167,20 +201,27 @@ function TripPage({ name }: { name: string }) {
           </div>
         </div>
       )}
-      {current && key && (
-        <Readout several={several} leave={leave} ref={readout} pair={current} never={never} rank={ranked.findIndex((p) => pairKey(p) === key) + 1} of={ranked.length} top={SORTS[sort].top} cost={cost}
-          target={trip.target_price} open={open} busy={busy} onToggle={() => setOpen(!open)} onSearch={() => run(name, "search")} />
+      {loosened && (
+        <p role="status" className="mt-4 text-sm">Rule changed for this trip: {turnedOff(loosened) ? `“${ruleText(loosened.field, loosened.from)}” is off` : ruleText(loosened.field, loosened.to)}.{" "}
+          <button type="button" className="link" onClick={async () => { if (await setRule(loosened.field, loosened.from)) setLoosened(null); }}>Undo</button></p>
       )}
+      {current && key && (blank ? (
+        <NoFlights ref={readout} kind={blank} trip={trip} pair={current} city={city} leave={leave} one={one} cost={cost} busy={busy} away={home === false} open={open} onToggle={() => setOpen(!open)} onFix={loosen}
+          onStops={async (max) => { if (await setRule("prefs.max_stops", max)) run(name, "search"); }} onRetry={() => run(name, "search")} />
+      ) : (
+        <Readout place={res.to.city ? `in ${res.to.city}` : "there"} several={several} leave={leave} ref={readout} pair={current} never={never} rank={ranked.findIndex((p) => pairKey(p) === key) + 1} of={ranked.length} top={SORTS[sort].top} cost={cost}
+          target={trip.target_price} open={open} busy={busy} away={home === false} onToggle={() => setOpen(!open)} onSearch={() => run(name, "search")} />
+      ))}
       {!pairs.length && choices === 0 && <p className="my-5 text-muted">This trip has no dates left to search. <Link href={`/edit?name=${q}`} className="link">Change the dates</Link></p>}
       {pairs.length > 1 && key && (
         <DateBoard pairs={pairs} current={key} top={top} never={never} hover={!open} onMove={setPicked} onPick={setPicked} />
       )}
       {open && current && !never && (
-        <FlightsPanel key={`${key} ${leave}`} leave={leave} pair={current} trip={trip} res={res} rank={best.findIndex((p) => pairKey(p) === key) + 1 || null} watching={watching} onWatch={toggleWatch} onClose={() => setOpen(false)} onOutdated={() => { setPicked(key); load(); }} />
+        <FlightsPanel key={`${key} ${leave}`} leave={leave} pair={current} trip={trip} res={res} rank={best.findIndex((p) => pairKey(p) === key) + 1 || null} watching={watching} onWatch={toggleWatch} onOutdated={() => { setPicked(key); load(); }} />
       )}
       {note && <p className="mt-3" role="alert">{note}</p>}
 
-      {one && failed.length > 0 && !open && <Technical lines={failed[0].errors} />}
+      {one && failed.length > 0 && !open && !blank && <Technical lines={failed[0].errors} />}
       {!one && failed.length > 0 && (
         <div className="warn mt-3.5 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
@@ -188,33 +229,42 @@ function TripPage({ name }: { name: string }) {
             <p className="text-sm text-muted">{limited ? <>They would go over this trip’s limit of paid searches, so their prices are unknown. <Link href={`/edit?name=${q}`} className="link">Change the limit or the dates</Link></> : "The search got no answer, so the price is unknown. There may be flights."}</p>
             <Technical lines={failed.flatMap((p) => p.errors.map((e) => `${range(p)}: ${e}`))} className="mt-1" />
           </div>
-          {failed.length < pairs.length && !limited && <Button disabled={busy || cost === undefined} onClick={() => run(name, "search")}>{busy ? "Searching…" : withCost("Try again", cost)}</Button>}
+          {failed.length < pairs.length && !limited && <Button disabled={busy || home === false || cost === undefined} onClick={() => run(name, "search")}>{busy ? "Searching…" : withCost("Try again", cost)}</Button>}
         </div>
       )}
 
-      <div className={`trip-columns ${ranked.length > 1 ? "" : "single"}`}>
-        {ranked.length > 1 && <Ranked pairs={ranked} sort={sort} trip={trip} onOpen={showFlights} />}
+      <div className={`trip-columns ${ranking ? "" : chart ? "two" : "single"}`}>
+        {ranking && <Ranked pairs={ranked} sort={sort} trip={trip} onOpen={showFlights} />}
         <div>
           {searchBox}
-          {ranked.length > 1 && hist.runs.length > 1 && <div className="mt-7"><h2 className="mb-1.5">Price history</h2>{historyBody}</div>}
+          {chart && <div className={ranking ? "mt-7" : "max-[760px]:mt-7"}><h2 className="mb-1.5">{historyName}</h2>{historyBody}</div>}
         </div>
       </div>
 
       <div className="rows mt-6">
-        {!(ranked.length > 1 && hist.runs.length > 1) && (
-          <details className="row-item"><summary><b>Price history</b><span>{roundTrips ? lastFound(hist) ?? "Starts with your first search" : "Round trips only"}</span></summary><div>{historyBody}</div></details>
+        {!chart && (
+          <details className="row-item"><summary><b>{historyName}</b><span>{roundTrips ? lastFound(hist) ?? "Starts with your first search" : "Round trips only"}</span></summary><div>{historyBody}</div></details>
         )}
-        <OneWayRow trip={trip} res={res} busy={busy} cost={cost} onRetry={() => run(name, "search")} />
+        <OneWayRow trip={trip} res={res} busy={busy || home === false} cost={cost} onRetry={() => run(name, "search")} />
         <WatchedRow watched={res.watched} about={watchText(trip)} beat={res.price_to_beat} onStop={(i) => changeWatch((watch) => watch.filter((w) => JSON.stringify(w) !== JSON.stringify(trip.watch[i])))} />
         <QuotesRow trip={name} quotes={hist.quotes} beat={res.price_to_beat} onSaved={load} />
         <ChecksRow checks={res.verifications} about={watchText(trip)} watching={watching} onWatch={toggleWatch} />
       </div>
       <p className="mt-4 text-sm text-muted">
-        Search prices come from Google Flights and don’t say who sells them. A confirmed price is the airline’s own fare that meets your carry-on rule. Always check the airline’s site before you book.
+        Search prices come from Google Flights and don’t say who sells them. A confirmed price is the airline’s own fare that meets your carry-on rule.
       </p>
     </div>
   );
 }
+
+/** What to explain when the selected dates have no price. Null: the usual summary says it. */
+function whyBlank(p: Pair): "rules" | "empty" | "unknown" | null {
+  const state = pairState(p);
+  if (state === "none") return p.ruled_out ? "rules" : p.status === "no_results" ? "empty" : null;
+  return state === "failed" && !p.needs_fare.length && !p.rejected.length && !notSearched(p.errors) ? "unknown" : null;
+}
+
+const turnedOff = ({ to }: Change) => to == null || typeof to === "boolean" || (Array.isArray(to) && !to.length);
 
 function lastFound(hist: History): string | null {
   const last = [...hist.runs].reverse().find((r) => r.best_verified != null || r.best_price != null);
@@ -222,17 +272,17 @@ function lastFound(hist: History): string | null {
 }
 
 /** The selected dates at a glance. Price, days off and nights change together as you move across the board. */
-function Readout({ ref, several, leave, pair, never, rank, of, top, cost, target, open, busy, onToggle, onSearch }: {
-  ref: React.Ref<HTMLDivElement>; several: boolean; leave: string | null; pair: Pair; never: boolean; rank: number; of: number; top: string; cost: SearchCost | null | undefined; target: number | null; open: boolean; busy: boolean; onToggle: () => void; onSearch: () => void;
+function Readout({ ref, place, several, leave, pair, never, rank, of, top, cost, target, open, busy, away, onToggle, onSearch }: {
+  ref: React.Ref<HTMLDivElement>; place: string; several: boolean; leave: string | null; pair: Pair; never: boolean; rank: number; of: number; top: string; cost: SearchCost | null | undefined; target: number | null; open: boolean; busy: boolean; away: boolean; onToggle: () => void; onSearch: () => void;
 }) {
   const { pick, older_check: older } = pair;
   const state = never ? "new" : pairState(pair);
   const found = state === "failed" && pair.needs_fare.length + pair.rejected.length > 0;  // one search failed, another found flights
-  const retry = <Button kind={found ? "" : "go"} disabled={busy || cost === undefined} onClick={onSearch}>{busy ? "Searching…" : withCost(never ? "Search now" : "Try again", cost)}</Button>;
+  const retry = <Button kind={found ? "" : "go"} disabled={busy || away || cost === undefined} onClick={onSearch}>{busy ? "Searching…" : withCost(never ? "Search now" : "Try again", cost)}</Button>;
   const view = <Button kind="go" aria-expanded={open} onClick={onToggle}>{open ? "Hide flights" : "View flights"}</Button>;
   const goal = pick && targetText(pick.price, target), under = !!pick && target != null && Math.round(pick.price) <= Math.round(target);
   const stay = plural(nights(pair), "night");
-  const text = pick ? `${daysOff(pick.pto_days)}, ${stay}. ${pick.confirmed ? `Airline price confirmed ${ago(pick.at)}` : `Seller not confirmed. ${sourceText(pick.provider, pick.at)}`}`
+  const text = pick ? `${daysOff(pick.pto_days)}. ${pick.confirmed ? `Airline price confirmed ${ago(pick.at)}` : `Seller not confirmed. ${sourceText(pick.provider, pick.at)}`}`
     : { new: `${plural(nights(pair), "night")}. Not searched yet`, failed: found ? "One search for these dates failed. The flights found so far don’t meet every rule." : notSearched(pair.errors) ? "Not searched, to stay within this trip’s limit of paid searches." : "Couldn’t check these dates. There may be flights.",
         fare: "Flights fit, but only a pricier fare includes a carry-on. Confirming with the airline finds that price.", none: pair.status === "no_results" ? `The search worked and listed no flights${leave ? ` from ${leave}` : ""}.` : "Flights were found, but none meet every rule.", priced: "" }[state];
   return (
@@ -240,6 +290,7 @@ function Readout({ ref, several, leave, pair, never, rank, of, top, cost, target
       <FlipPrice value={pick?.price} failed={state === "failed"} className="price" />
       <div className="min-w-0">
         <p className="text-lg leading-snug">{range(pair)}</p>
+        {pick && <p className="font-medium">{pick.stay_hours ? `${plural(Math.round(pick.stay_hours), "hour")} ${place}, ` : ""}{stay}</p>}
         {several && pick && <p className="font-medium">{routeText(pick.legs)}</p>}
         <p className="text-muted">{text}</p>
         {pick?.cheaper && <p><b className="font-medium">Also found: {money(pick.cheaper.price)}</b> on {airlinesOf(pick.cheaper.carriers)}{several && `, ${routeText(pick.cheaper.legs)}`}. Seller not confirmed.</p>}
@@ -272,8 +323,8 @@ function Ranked({ pairs, sort, trip, onOpen }: { pairs: Priced[]; sort: Sort; tr
     places.current = now;
   }, [pairs, all]);
   const why = {
-    best: `Fare, plus ${money(dayOff)} for each day off work, minus ${money(dayThere)} for every 24 hours there. That gives a score, not a price, and the lowest wins.`,
-    low: "Cheapest fare first.", off: "Trips that use the least time off first, then the cheaper fare.",
+    best: `The dates above, in order. Fare, plus ${money(dayOff)} for each day off work, minus ${money(dayThere)} for every 24 hours there. That gives a score, not a price, and the lowest wins.`,
+    low: "The dates above, cheapest fare first.", off: "The dates above. Trips that use the least time off first, then the cheaper fare.",
   }[sort];
   const facts = (p: Priced) => {
     const f = formulaParts(p.pick, trip);
@@ -283,7 +334,7 @@ function Ranked({ pairs, sort, trip, onOpen }: { pairs: Priced[]; sort: Sort; tr
   };
   return (
     <section aria-label="Ranked dates">
-      <h2>Ranked for you</h2>
+      <h2>{{ best: "Your dates, best first", low: "Your dates, cheapest first", off: "Your dates, fewest days off first" }[sort]}</h2>
       <p className="mt-1 text-sm text-muted">{why}</p>
       <ol className="ranked" ref={box}>
         {shown.map((p, i) => {

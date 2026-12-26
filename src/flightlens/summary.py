@@ -9,6 +9,7 @@ from flightlens.airports import place
 from flightlens.config import MonitorConfig
 from flightlens.dates import expand_date_pairs
 from flightlens.models import CashOffer
+from flightlens.search import NOT_SEARCHED
 
 RECENT_RUNS = 12
 ALERTS_NOTE = "alert sent: "
@@ -117,11 +118,63 @@ def run_prices(db, trip: str, valid_days: float, among: list[int]) -> list[dict]
     return rows
 
 
+def _tour_summary(trip, today: date) -> dict:
+    names = [(at := place(p.place))["city"] or at["code"] for p in trip.tour.places]
+    return {"from": place(trip.origin), "to": place(trip.destination), "tour": list(dict.fromkeys(names)),
+            "dates_left": trip.tour.leave + timedelta(days=trip.tour.flex_days) >= today, "one_way": one_ways([])}
+
+
+def tour_overview(prices) -> dict:
+    """The parts of `trip_summary` that come from the prices of a trip with several stops (tour.TourPrices)."""
+    best, now, runs = prices.best(), prices.now, prices.history()
+    if best and best.plan.leave < date.today():  # it has left: an old price isn't a find
+        best = None
+    flown = [f for f in best.flights if f] if best else []
+    confirmed = bool(flown) and all(f.check and f.price == f.check["price"] for f in flown)
+    checked_at = [f.check["checked_at"] if confirmed else f.offer.observed_at.isoformat() for f in flown]
+    shown = best and {
+        "depart": best.plan.leave.isoformat(), "ret": best.plan.back.isoformat(), "price": best.price,
+        "confirmed": confirmed, "at": min(checked_at, default=now.at),
+        "provider": "seller_check" if confirmed else next((f.offer.provider for f in flown), ""), "cheaper": None,
+        "carriers": list(dict.fromkeys(c for f in flown for c in f.offer.carriers)),
+        "legs": [[f.it.origin, f.it.destination] for f in flown]}
+    n = prices.counts()
+    bad = n["failed"] + n["limited"]
+    return {"best": shown or None, "dates": {"total": n["total"] - n["missing"], "failed": bad},
+            "recent": [{k: r[k] for k in ("at", "price", "confirmed")} for r in runs[-RECENT_RUNS:]]}
+
+
+def tour_job(db, prices, job: dict) -> dict:
+    """The parts of `job_summary` that a run over several stops keeps elsewhere: each flight and day is one search. What it
+    searched comes from the run itself, so an edit doesn't change it. Its price takes the trip's stops: `prices` is None when
+    the trip has none any more, and `edited` says that this run didn't search what the trip needs now."""
+    out = {"tour": True, "edited": False, "one_way_confirmed": None}  # the lowest of its tickets isn't the trip's price
+    out["tickets_confirmed"] = db.execute(
+        "SELECT COUNT(*) FROM oneway_verifications WHERE trip = ? AND checked_at BETWEEN ? AND ? AND verified_price IS NOT NULL",
+        (job["trip"], job["started_at"], job["finished_at"] or datetime.now().isoformat(timespec="seconds"))).fetchone()[0]
+    if job["job"] == "verify":
+        return out
+    rows = db.execute("SELECT status, error FROM searches WHERE run_id = ?", (job["run_id"],)).fetchall()
+    out |= {"dates_total": len(rows), "dates_failed": sum(r["status"] == "source_error" for r in rows),
+            "over_limit": sum(r["error"] == NOT_SEARCHED for r in rows), "price": None, "previous_price": None}
+    run = next((r for r in prices.runs if r.id == job["run_id"]), None) if prices else None
+    if not run:
+        return out | {"edited": True}
+    runs = prices.history()
+    at = next((i for i, r in enumerate(runs) if r["id"] == run.id), None)
+    if at is not None and runs[at]["price"] is not None:
+        before = next((r["price"] for r in reversed(runs[:at]) if r["price"] is not None), None)
+        return out | {"price": runs[at]["price"], "previous_price": before}
+    return out | {"edited": not prices.needs(date.fromisoformat(run.at[:10])) <= run.searched.keys()}
+
+
 def trip_summary(db, trip, results: dict, among: list[int], cal=None, today: date | None = None) -> dict:
     """Only dates still ahead count: a saved search can be older than some of the trips in it."""
     today = today or date.today()
     pairs, rows = ([p for p in found if p["depart"] >= today.isoformat()]
                    for found in (results["pairs"], results["outbound_only"] + results["inbound_only"]))
+    if trip.tour:
+        return {**_tour_summary(trip, today), **results["tour"]}
     first = pairs[0] if pairs and pairs[0]["pick"] else None
     return {"from": place(trip.origin), "to": place(trip.destination),
             "best": {"depart": first["depart"], "ret": first["ret"], **first["pick"]} if first else None,
@@ -137,7 +190,7 @@ def job_summary(db, job: dict, trip, routes: dict[int, tuple[str, str] | None]) 
     """What one run found, so the Activity page doesn't read it out of the log text. `routes`: the trip's searches and where
     each went, because the trip may have been pointed at another airport since."""
     route = routes.get(job["run_id"])
-    to = trip and (route[1] if route and route != trip.route else trip.destination)
+    to = trip and (route[1] if route and route[0] and route != trip.route else trip.destination)
     out = {"city": place(to)["city"] or to if to else None, "dates_total": 0, "dates_failed": 0,
            "one_way_total": 0, "one_way_failed": 0, "backup_searches": 0, "price": None, "previous_price": None,
            "checked": 0, "reused": 0, "checks_failed": 0, "confirmed_price": None, "one_way_confirmed": None,

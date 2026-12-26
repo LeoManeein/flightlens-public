@@ -6,7 +6,7 @@ import type { Route } from "@/components/globe";
 import { Button, FlipPrice } from "@/components/kit";
 import { api, Budget, TripSummary } from "@/lib/api";
 import { ago, day, dayAndTime, list, money, plural } from "@/lib/format";
-import { runText, useTripJob, withCost } from "@/lib/jobs";
+import { runText, searchCount, useTripJob, withCost } from "@/lib/jobs";
 import { useMe } from "@/lib/me";
 import { airlinesOf, byBestFind, STATE_NAMES, stateText, stopsRule, tripPrice, TripState, tripState } from "@/lib/trips";
 
@@ -88,7 +88,7 @@ export default function Overview() {
             <li key={t.trip.name}>
               <button type="button" className="trip-row" aria-pressed={t === current} onClick={() => setPicked(t.trip.name)}>
                 <span className="min-w-0">
-                  <span className="font-medium">{cityOf(t.to)}</span> <span className="text-sm text-muted">{twin ? t.trip.name : t.to.code}</span><br />
+                  <span className="font-medium">{t.tour ? list(t.tour) : cityOf(t.to)}</span> <span className="text-sm text-muted">{twin || t.tour ? t.trip.name : t.to.code}</span><br />
                   <span className={`text-sm ${state === "good" ? "text-hot" : "text-muted"}`}>{stateText(t)}</span>
                 </span>
                 <span className="num">{price != null ? money(price) : <><span aria-hidden>{state === "failed" ? "?" : "–"}</span><span className="sr-only">Price unknown</span></>}</span>
@@ -129,7 +129,7 @@ function Lead({ t, first, reload }: { t: TripSummary; first: boolean; reload: ()
   return (
     <section className="lead" aria-label="Selected trip">
       <p className="text-sm text-muted">{first && price != null ? "Best find right now" : "Selected trip"}</p>
-      <h1 className="text-[22px]">{cityOf(t.from)} to {cityOf(t.to)}</h1>
+      <h1 className="text-[22px]">{t.tour ? list(t.tour) : `${cityOf(t.from)} to ${cityOf(t.to)}`}</h1>
       <p className="my-2.5"><FlipPrice value={price} failed={state === "failed"} className="price" /></p>
       <p className={`font-medium ${state === "good" ? "text-hot" : ""}`}>{stateText(t)}</p>
       {best ? <p>{day(best.depart)} to {day(best.ret)}</p> : price != null ? null : state === "past" ? <p>Every date for this trip has passed.</p> : state === "new" ? <p>{stopsRule(trip.prefs.max_stops)}{trip.target_price != null && `, target ${money(trip.target_price)}`}</p>
@@ -137,11 +137,11 @@ function Lead({ t, first, reload }: { t: TripSummary; first: boolean; reload: ()
       <p className="mb-3.5 text-sm text-muted">
         {best ? (best.confirmed ? `Airline price confirmed ${ago(best.at)}` : `Seller not confirmed. Checked ${ago(best.at)}`) : t.last_search && state !== "new" && state !== "past" ? `Checked ${ago(t.last_search)}` : ""}
         {best?.cheaper && <><br />Also found: {money(best.cheaper.price)} on {airlinesOf(best.cheaper.carriers)}, seller not confirmed</>}
-        {price != null && missed > 0 && <><br />Couldn’t check {missed} of {total} date choices</>}
+        {price != null && missed > 0 && <><br />Couldn’t check {missed} of {searchCount(t, total)}</>}
       </p>
       <div className="flex flex-wrap gap-2">
         {state === "past" ? <Link href={`/edit?name=${encodeURIComponent(trip.name)}`} className="btn go">Change the dates</Link>
-          : price != null || state === "none" ? <Link href={href(t)} className="btn go">See dates</Link>
+          : price != null || state === "none" ? <Link href={href(t)} className="btn go">{t.tour ? "See flights" : "See dates"}</Link>
           : <Button kind="go" disabled={busy} onClick={() => run(trip.name, "search")}>{busy ? "Searching…" : withCost(state === "new" ? "Search now" : "Try again", t.search_cost)}</Button>}
         {price != null || state === "none" ? <Button disabled={busy} onClick={() => run(trip.name, "search")}>{busy ? "Searching…" : withCost("Search again", t.search_cost)}</Button>
           : <Link href={href(t)} className="btn">Open trip</Link>}

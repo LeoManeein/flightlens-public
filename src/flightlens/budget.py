@@ -8,7 +8,8 @@ from datetime import datetime, time, timedelta
 
 from pydantic import BaseModel, Field, model_validator
 
-from flightlens.config import TripConfig
+from flightlens.config import WEEKDAYS, TripConfig
+from flightlens.due import GRACE_SECONDS, missed_runs, starting_at
 
 FREE_PLAN = 250  # SerpApi's free plan, assumed until SerpApi says what the plan allows
 
@@ -49,6 +50,11 @@ def at_set_time(trip: str, hhmm: str) -> time:
     return time.fromisoformat(hhmm)
 
 
+def _spends(t: TripConfig, every: bool) -> bool:
+    """Its automatic runs may use paid calls. `every`: all runs do, as friends' searches are paid."""
+    return t.monitor.enabled and (every or t.monitor.verify_top > 0)
+
+
 def scheduled_runs_left(trips: list[TripConfig], now: datetime, every: bool = False,
                         start: Callable[[str, str], time] = at_set_time) -> int:
     """Scheduled run slots from `now` to the end of the month, for trips with monitoring on that spend anything: with
@@ -56,23 +62,27 @@ def scheduled_runs_left(trips: list[TripConfig], now: datetime, every: bool = Fa
     last_day = calendar.monthrange(now.year, now.month)[1]
     n = 0
     for t in trips:
-        if not t.monitor.enabled or (t.monitor.verify_top <= 0 and not every):
+        if not _spends(t, every):
             continue
         for hhmm in t.monitor.times:
             first = datetime.combine(now.date(), start(t.name, hhmm))
             if first <= now:
                 first += timedelta(days=1)
             if first.month == now.month:
-                n += last_day - first.day + 1
+                days = range(first.day, last_day + 1)
+                n += len(days) if t.monitor.weekday is None else sum(
+                    WEEKDAYS[now.replace(day=d).weekday()] == t.monitor.weekday for d in days)
     return n
 
 
 def budget_status(store, trips: list[TripConfig], settings: BudgetSettings, now: datetime,
                   provider: dict | None = None, paid_searches: bool = False,
-                  start: Callable[[str, str], time] = at_set_time) -> BudgetStatus:
+                  start: Callable[[str, str], time] = at_set_time, planned: bool = False) -> BudgetStatus:
     """`provider` is SerpApi's own count (services.remember_usage). It is right about searches made elsewhere too, so it
     decides; our ledger only adds what we spent since. With `paid_searches` (friends) every automatic run spends, and the
-    one starting at `now` gets a share too, or the month's last run would search nothing."""
+    one starting at `now` gets a share too. The owner's runs that are due and not finished each get one: trips can start at the
+    same time, and together they must not touch the reserve. `planned`: `now` is a coming run's start. The runs before it will be done by
+    then, so only those that start with it count."""
     provider = provider or {}
     ledger, plan = store.serp_usage(month_of(now)), provider.get("limit")
     current = provider.get("month") == month_of(now) and provider.get("used") is not None
@@ -87,7 +97,15 @@ def budget_status(store, trips: list[TripConfig], settings: BudgetSettings, now:
     if current and provider.get("left") is not None:
         remaining = min(remaining, max(0, provider["left"] - since))
     runs_left = scheduled_runs_left(trips, now, every=paid_searches, start=start)
-    shares = runs_left + paid_searches
+    spending = [t for t in trips if _spends(t, paid_searches)]
+    if paid_searches:
+        shares = runs_left + 1
+    else:
+        due = starting_at(spending, now, start) if planned else []
+        if not due:  # a run caught up after a restart has no set time either
+            due = missed_runs(spending, store.last_scheduled(), now, GRACE_SECONDS / 3600, start, store.trips_saved(),
+                              store.last_started())
+        shares = runs_left + max(1, len(due)) if spending else 0
     spendable = max(0, remaining - settings.reserve)
     allowance = spendable // shares if shares else 0
     return BudgetStatus(month=month_of(now), cap=cap, plan_limit=plan, reserve=settings.reserve, used=used, ledger_used=ledger,

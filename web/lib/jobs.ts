@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, Job, RunCost, RunSummary, SearchCost, startJob, waitForJob } from "@/lib/api";
+import { ApiError, problems, api, Job, RunCost, RunSummary, SearchCost, startJob, waitForJob } from "@/lib/api";
 import { money, plural } from "@/lib/format";
 
 export type JobKind = "search" | "verify" | "track";
@@ -41,8 +41,9 @@ export function useTripJob(onDone?: () => void) {
       const j = await startJob(trip, kind);
       setStarting(false);
       await follow(j);
-    } catch {
-      if (live.current) { setStarting(false); setError("That didn’t start. Check that FlightLens is running, then try again."); }
+    } catch (e) {
+      const why = e instanceof ApiError && e.status === 409 ? problems(e)[0] : "That didn’t start. Check that FlightLens is running, then try again.";
+      if (live.current) { setStarting(false); setError(why); }
     }
   }, [follow]);
   return { job, done, error, run, follow, busy: starting || job != null };
@@ -56,8 +57,8 @@ export const withCost = (words: string, cost: SearchCost | null | undefined) =>
   cost === undefined ? words : `${words}, ${cost ? paidSearches(cost.search.uses) : "free"}`;
 
 /** What a friend's limit leaves out of a run, or null if it covers everything. */
-export function leftOut(c: RunCost): string | null {
-  if (c.covered < c.dates) return `Covers ${c.covered} of ${plural(c.dates, "date choice")}. Searching everything takes ${c.needs}.`;
+export function leftOut(c: RunCost, what = "date choice"): string | null {
+  if (c.covered < c.dates) return `Covers ${c.covered} of ${plural(c.dates, what)}. Searching everything takes ${c.needs}.`;
   return !c.round_trips && c.needs > c.uses ? `Leaves out round-trip fares, which can be cheaper. Including them takes ${c.needs}.` : null;
 }
 
@@ -65,14 +66,24 @@ export function leftOut(c: RunCost): string | null {
 export const notSearched = (errors: string[]) => errors.length > 0 && errors.every((e) => e.includes("not searched, to stay within"));
 
 /** How many of a run's date choices its limit left out. The rest of the unpriced ones got no answer. */
-export function overLimit(r: Job): number {
+export function overLimit(r: Job & { over_limit?: number }): number {
+  if (r.over_limit != null) return r.over_limit;
   const m = r.detail?.match(/searched (\d+) of (\d+) date choices to stay within the limit/);
   return m ? Number(m[2]) - Number(m[1]) : 0;
 }
 
+/** What a run searched, counted: "3 date choices", or for a trip with several stops "3 flight searches". */
+export const searchCount = (r: { tour?: unknown }, n: number) => (r.tour ? `${n} flight ${n === 1 ? "search" : "searches"}` : plural(n, "date choice"));
+
+/** Several stops: how many of the flights asked about have a price from the airline. */
+export const confirmedCount = (r: RunSummary) => `The airlines confirmed ${r.tickets_confirmed ?? 0} of ${plural(r.checked, "ticket")}`;
+
 export const tooFew = (r: Job) => !!r.detail?.startsWith("not enough paid searches");
 
 export const failedAll = (r: RunSummary) => r.dates_total + r.one_way_total > 0 && r.dates_failed + r.one_way_failed === r.dates_total + r.one_way_total;
+
+/** Several stops: no price, and at least one flight wasn't checked. That is unknown, not "nothing fits". */
+export const noTotal = (r: RunSummary) => !!r.tour && r.dates_failed > 0;
 
 /** Checks with the airline that got no answer: their prices are unknown, which isn't the same as no airline price. */
 export const checksFailed = (r: RunSummary) => (r.checks_failed ? `${r.checks_failed} of ${plural(r.checked, "airline check")} failed` : null);
@@ -97,13 +108,17 @@ export function runText(r: RunSummary): string {
   const skipped = notConfirmed(r);
   const unanswered = r.checks_failed ? `. ${checksFailed(r)}, so ${r.checks_failed === 1 ? "that price is" : "those prices are"} unknown` : "";
   if (r.job === "verify") return !r.checked ? `No prices were confirmed${skipped ? `, because ${skipped}` : ""}` : r.checks_failed === r.checked ? "Couldn’t check with the airline. Prices are unknown"
+    : r.tour ? confirmedCount(r) + unanswered
     : (r.confirmed_price == null && r.one_way_confirmed != null ? `Checked ${plural(r.checked, "option")} with the airline, lowest one-way ${money(r.one_way_confirmed)}`
       : r.confirmed_price != null ? `Checked ${plural(r.checked, "option")} with the airline, lowest ${money(r.confirmed_price)}` : `Checked ${plural(r.checked, "option")}. No airline price was confirmed`) + unanswered;
   if (!total) return "No dates left to search";
-  if (failed === total) return `Couldn’t check ${total === 1 ? "these dates" : `any of the ${total} date choices`}. Price unknown${r.job === "track" && !r.checked ? ", so there was nothing to confirm" : ""}`;
+  if (failed === total) return `Couldn’t check ${total === 1 ? "these dates" : `any of the ${searchCount(r, total)}`}. Price unknown${r.job === "track" && !r.checked ? ", so there was nothing to confirm" : ""}`;
   const price = r.confirmed_price ?? r.price, before = r.confirmed_price != null ? r.previous_confirmed : r.previous_price;
   const over = overLimit(r), noAnswer = failed - over;
-  const missed = (over ? `. ${over} of ${total} date choices weren’t searched, to stay within the limit` : "") + (noAnswer > 0 ? `. Couldn’t check ${noAnswer} of ${total}` : "") + (skipped ? `. Prices weren’t confirmed, because ${skipped}` : unanswered);
+  const missed = (over ? `. ${over} of ${searchCount(r, total)} weren’t searched, to stay within the limit` : "") + (noAnswer > 0 ? `. Couldn’t check ${noAnswer} of ${total}` : "") + (skipped ? `. Prices weren’t confirmed, because ${skipped}` : unanswered);
+  if (price == null && r.edited) return `Made ${searchCount(r, total)}, before you changed the trip${missed}`;
+  // A plan needs every flight, so one search without an answer can hide the only plan there is.
+  if (price == null && noTotal(r)) return `The total is unknown${missed}`;
   if (price == null) return (r.dates_total ? "Nothing fits your rules" : `Checked ${plural(total, "one-way date")}${r.one_way_confirmed != null ? `, airline price ${money(r.one_way_confirmed)}` : ""}`) + missed;
   const move = before == null || Math.round(before) === Math.round(price) ? "" : `, ${price < before ? "down" : "up"} ${money(Math.abs(Math.round(price) - Math.round(before)))}`;
   return `${r.confirmed_price != null ? "Airline price" : "Lowest price"} ${money(price)}${move}${missed}`;

@@ -7,6 +7,7 @@ from flightlens.config import WatchedOption
 from flightlens.models import CashOffer
 
 CHECK_VALID = timedelta(hours=48)   # an airline-direct check counts as current for this long
+WEEKLY_VALID = timedelta(days=8)    # for a trip searched once a week, long enough to reach the week before
 
 
 def flights_text(offer: CashOffer) -> str:
@@ -28,11 +29,18 @@ def matches_watch(offer: CashOffer, w: WatchedOption) -> bool:
             and its[1].depart.date() == w.ret_date)
 
 
-def price_to_beat(quotes: list[dict], checks: list[dict], now: datetime) -> dict | None:
-    """Lowest of: prices you recorded (kept until deleted) and airline-direct checks from the last 48 h."""
+def price_to_beat(quotes: list[dict], checks: list[dict], now: datetime, weekly: bool = False,
+                  reused_days: float = 0) -> dict | None:
+    """Lowest of: prices you recorded (kept until deleted) and airline-direct checks from the last 48 h. `weekly`: from the
+    last 8 days, or else from the last day that had any, so a week whose check failed doesn't silence the next deal.
+    `reused_days`: how long a check may be reused. The week after its last use, it is still the week before's price."""
+    checks = [c for c in checks if c["verified_price"] is not None]
+    since = now - (WEEKLY_VALID + timedelta(weeks=min(reused_days, 365) // 7) if weekly else CHECK_VALID)
+    if weekly and checks:
+        since = min(since, max(datetime.fromisoformat(c["checked_at"]) for c in checks) - timedelta(days=1))
     cands = [{"price": q["price"], "seller": q["seller"], "source": "user_reported", "at": q["created_at"],
               "depart": q["depart"], "ret": q["ret"], "flights": q.get("flights"), "note": q.get("note")} for q in quotes]
     cands += [{"price": c["verified_price"], "seller": c["sellers"], "source": "airline_direct", "at": c.get("priced_at", c["checked_at"]),
                "depart": c["depart"], "ret": c["ret"], "flights": c["flights"], "note": None}
-              for c in checks if c["verified_price"] is not None and now - datetime.fromisoformat(c["checked_at"]) <= CHECK_VALID]
+              for c in checks if datetime.fromisoformat(c["checked_at"]) >= since]
     return min(cands, key=lambda c: c["price"], default=None)

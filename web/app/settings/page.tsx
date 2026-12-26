@@ -8,7 +8,8 @@ import { api, Budget, problems, Trip, WorkCalendar } from "@/lib/api";
 import { monthDay, plural } from "@/lib/format";
 import { useMe } from "@/lib/me";
 import { chooseTheme, THEMES } from "@/lib/theme";
-import { whenDaily } from "@/lib/search-times";
+import { HowOften } from "@/components/how-often";
+import { whenRuns } from "@/lib/search-times";
 import { stopsRule } from "@/lib/trips";
 
 type Defaults = { home_airport: string | null; quote_seller: string | null; prefs: Trip["prefs"]; monitor: Trip["monitor"] };
@@ -89,7 +90,7 @@ export default function SettingsPage() {
       <h1>Settings</h1>
       <p className="text-muted">Each row shows what’s set now. Open one to change it, then press Save, which appears at the bottom.</p>
       <div className="rows mt-4.5">
-        <Row title="Days off" open value={`${cal.country} holidays, ${cal.extra_days_off.length ? plural(cal.extra_days_off.length, "extra day") : "no extra days"}, ${worked || "none"} worked`}>
+        <Row id="days-off" title="Days off" open value={`${cal.country} holidays, ${cal.extra_days_off.length ? plural(cal.extra_days_off.length, "extra day") : "no extra days"}, ${worked || "none"} worked`}>
           <p className="mb-4 text-sm text-muted">Decides how many days off work a trip costs you.</p>
           <Choices label="Holidays in the next 4 months. Tap one you work.">
             {holidays.length ? holidays.map((h) => {
@@ -118,7 +119,7 @@ export default function SettingsPage() {
         <Row title="New trips start with" value={`From ${d.home_airport ?? "anywhere"}, ${stopsRule(d.prefs.max_stops).toLowerCase()}${d.prefs.carry_on_required ? ", carry-on" : ""}`}>
           <div className="pair-grid">
             <Field label="Home airports" hint="One code, or several with commas."><input className="input" placeholder="e.g. JFK, LGA, EWR" value={d.home_airport ?? ""} onChange={(e) => setD({ home_airport: e.target.value.toUpperCase() || null })} /></Field>
-            <Field label="Shortest time there, in hours">
+            <Field label="Shortest time at the destination, in hours">
               <input type="number" min={0} className="input" placeholder="No minimum" value={d.prefs.min_hours_at_destination ?? ""} onChange={(e) => setPrefs({ min_hours_at_destination: e.target.value ? Number(e.target.value) : null })} />
             </Field>
             <Choices label="Stops">{["Nonstop", "Up to 1", "Up to 2"].map((l, n) => <Pill key={l} on={d.prefs.max_stops === n} onClick={() => setPrefs({ max_stops: n })}>{l}</Pill>)}</Choices>
@@ -128,7 +129,11 @@ export default function SettingsPage() {
           </div>
           <div className="mt-4.5 grid gap-3">
             <Check checked={d.prefs.carry_on_required} onChange={(carry_on_required) => setPrefs({ carry_on_required })}>Fare must include a full-size carry-on</Check>
-            <Check checked={d.monitor.enabled} onChange={(enabled) => setD({ monitor: { ...d.monitor, enabled } })}>Search new trips every day{whenDaily(d.monitor.times)}</Check>
+            <div>
+              <span className="label">Search new trips automatically</span>
+              <HowOften label="Search new trips automatically" monitor={d.monitor} onChange={(patch) => setD({ monitor: { ...d.monitor, ...patch } })} />
+              {d.monitor.enabled && <p className="hint !mt-2.5">Runs {whenRuns(d.monitor)}.</p>}
+            </div>
           </div>
         </Row>
         <Row title="How trips are ranked" value={`Day off $${d.prefs.pto_day_cost}, extra day there $${d.prefs.extra_day_value}`}>

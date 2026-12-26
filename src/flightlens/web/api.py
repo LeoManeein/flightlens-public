@@ -12,37 +12,44 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from typing import Annotated, Literal
 
 import jwt
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
-from flightlens import accounts, assistant, home, keys, offsite, services
+from flightlens import accounts, allowance, assistant, home, keys, offsite, services, tour
 from flightlens.airports import airport_name, cities, place, unsearchable
 from flightlens.budget import BudgetSettings
-from flightlens.config import DateSpec, TripConfig
+from flightlens.config import TOUR_ROUTE, DateSpec, TourConfig, TripConfig
 from flightlens.dates import expand_date_pairs
 from flightlens.filters import Evaluation, evaluate_offer
+from flightlens.flights import Flights, latest_checks
 from flightlens.links import booking_links
-from flightlens.models import CarryOn, CashOffer, Itinerary, SearchOutcome
-from flightlens.summary import job_summary, pick, run_prices, trip_summary
-from flightlens.watch import matches_watch, price_to_beat
+from flightlens.models import CarryOn, CashOffer, Itinerary, SearchOutcome, hours_there
+from flightlens.ruled_out import ruled_out
+from flightlens.summary import RECENT_RUNS, job_summary, pick, run_prices, tour_job, tour_overview, trip_summary
+from flightlens.watch import matches_watch
 from flightlens.workdays import WorkCalendar
 
 HOME_ROUTES = re.compile(r"/api/home/(next|searches/[0-9a-f]{32})")  # all a service token may reach
 UI_DIR = Path(__file__).parents[3] / "web" / "out"
-CHECK_WINDOW = timedelta(hours=48)  # seller checks shown/counted as current
 
 
 class JobRequest(BaseModel):
     kind: Literal["search", "verify", "track"] = "track"
     verify_top: int | None = None
     max_calls: int | None = None
+
+
+class TourForm(BaseModel):
+    origin: str
+    tour: TourConfig
 
 
 class InviteIn(BaseModel):
@@ -55,6 +62,10 @@ class KeyIn(BaseModel):
 
 class RenameIn(BaseModel):
     name: str
+
+
+class AssistantLimitIn(BaseModel):
+    limit: float = Field(ge=0, le=allowance.MAX_LIMIT, allow_inf_nan=False)
 
 
 class QuoteIn(BaseModel):
@@ -106,7 +117,7 @@ def checks_for(s, t: TripConfig) -> list[dict]:
 
 
 def beat_json(s, t: TripConfig) -> dict | None:
-    return price_to_beat(s.quotes(t.name), checks_for(s, t), datetime.now())
+    return services.best_known(s, t, datetime.now())
 
 
 def evaluation_json(e: Evaluation) -> dict:
@@ -242,7 +253,12 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         return {"deleted": True}
 
     def people_json() -> list[dict]:
-        return [p | services.person_status(replace(owner, person=p["id"])) for p in accounts.people(owner)]
+        out = []
+        for p in accounts.people(owner):
+            theirs = replace(owner, person=p["id"])
+            ai = allowance.status(theirs)
+            out.append(p | services.person_status(theirs) | {"assistant_used": ai["used"], "assistant_limit": ai["limit"]})
+        return out
 
     @app.get("/api/people", dependencies=OWNER_ONLY)
     def list_people():
@@ -268,6 +284,15 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         if not services.remove_friend(replace(owner, person=person_id)):
             raise HTTPException(404, "unknown person")
         reload_schedule()
+        return people_json()
+
+    @app.put("/api/people/{person_id}/assistant", dependencies=OWNER_ONLY)
+    def limit_assistant(person_id: str, body: AssistantLimitIn):
+        """The most this friend may use of the owner's OpenAI key in a month, in dollars. 0 turns it off for them."""
+        theirs = replace(owner, person=person_id)
+        if not accounts.is_active(theirs):
+            raise HTTPException(404, "unknown person")
+        allowance.set_limit(theirs, body.limit)
         return people_json()
 
     # ---- trips ---------------------------------------------------------------------------------
@@ -304,7 +329,10 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
             raise HTTPException(422, json.loads(e.json(include_url=False))) from None
         if problem := unsearchable(trip.origins) or unsearchable(trip.destinations):
             raise HTTPException(422, problem)
-        if both := set(trip.origins) & set(trip.destinations):
+        if trip.tour:
+            if problem := next((w for p in trip.tour.places if (w := unsearchable(p.place.split(",")))), None):
+                raise HTTPException(422, problem)
+        elif both := set(trip.origins) & set(trip.destinations):
             raise HTTPException(422, f"{', '.join(sorted(both))} can't be both where you leave from and where you go")
         s = services.open_store(paths)
         if name not in services.all_trips(s, paths):
@@ -350,19 +378,38 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
                            "long_weekend": None if (dep, ret) in plain else cal.holiday_name(ret) or "Long weekend"}
                           for dep, ret in pairs]}
 
+    @app.post("/api/tour-plan")
+    def tour_plan(paths: Mine, form: TourForm):
+        """What a trip with several stops would search, for the form's live count. Same code as the search."""
+        t = TripConfig.model_construct(origin=form.origin, tour=form.tour)  # not checked yet: that is what `problem` is for
+        why, total = tour.problem(t), tour.nights_to_spend(t)
+        need = [] if why else tour.searches(t, date.today())
+        return {"searches": None if why else len(need), "paid": None if why else sum(h.paid for h in need),
+                "plans": None if why else len(tour.plans(t)), "nights": total, "spare": total - tour.asked_nights(t), "problem": why}
+
     @app.post("/api/trip-assistant")
     def trip_assistant(paths: Mine, body: assistant.ChatRequest):
         """Chat beside the trip form: returns proposed field changes. Nothing is saved here."""
         client = assistant.make_client(services.openai_key(paths))
+        still = " The form still works without it."
         if client is None:
-            raise HTTPException(503, ("The assistant isn't available for invited friends yet." if paths.person else
-                                      "The assistant isn't set up: add OPENAI_API_KEY.") + " The form still works without it.")
+            raise HTTPException(503, (assistant.UNAVAILABLE if paths.person else
+                                      "The assistant isn't set up: add OPENAI_API_KEY.") + still)
         try:
             with client:
-                s = services.open_store(paths)
-                return assistant.respond(client, body, set(services.all_trips(s, paths)), services.work_calendar(s))
+                return services.ask_assistant(paths, client, body)
+        except services.AllowanceUsed:
+            off = not services.assistant_status(paths)["available"]
+            raise HTTPException(429, ("The assistant is turned off for you." if off else
+                                      "You’ve used this month’s AI help. It starts again on the 1st.") + still) from None
+        except assistant.TooLong as e:
+            raise HTTPException(422, f"{e}{still}") from None
         except assistant.AssistantError as e:
-            raise HTTPException(502, f"{e} The form still works without it.") from None
+            raise HTTPException(502, (e.for_friend if paths.person else str(e)) + still) from None
+
+    @app.get("/api/trip-assistant")
+    def assistant_status(paths: Mine):
+        return services.assistant_status(paths)
 
     @app.get("/api/settings/defaults")
     def get_defaults(paths: Mine):
@@ -465,8 +512,9 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         s = services.open_store(paths)
         t = trip_or_404(paths, s, name)
         run = s.db.execute("SELECT * FROM runs WHERE id = ?", (max(s.runs_for(t), default=0),)).fetchone()
-        if not run:
-            return {"run": None, "pairs": [], "outbound_only": [], "inbound_only": [], "verifications": [],
+        if not run or t.tour:
+            return {**({"tour": tour_overview(services.tour_prices(s, t, paths, recent=RECENT_RUNS))} if t.tour else {}),
+                    "run": run and dict(run), "pairs": [], "outbound_only": [], "inbound_only": [], "verifications": [],
                     "reference": [r.model_dump() for r in t.reference_observations],
                     "price_to_beat": beat_json(s, t), "watched": [], "target_price": t.target_price,
                     "from": place(t.origin), "to": place(t.destination)}
@@ -503,19 +551,22 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
             dep, ret = datetime.fromisoformat(pr["depart"]).date(), datetime.fromisoformat(pr["ret"]).date()
             every = full == f"{pr['depart']}|{pr['ret']}"
             top, few = (None, None) if every else (8, rejected)
+            why = ruled_out(failing, legs, t.prefs, rules) if not passing and not needs_fare else None
+            if why and why["fix"]:
+                why["fix"]["offer"] = offer_json(why["fix"]["offer"])
             pairs.append({
                 "depart": pr["depart"], "ret": pr["ret"], "status": status, "errors": json.loads(pr["errors"] or "[]"),
                 "depart_holiday": cal.holiday_name(dep), "ret_holiday": cal.holiday_name(ret),
                 "options": [evaluation_json(e) for e in passing[:top]],
                 "needs_fare": [evaluation_json(e) for e in needs_fare[:few]],
-                "rejected": [evaluation_json(e) for e in failing[:few]],
+                "rejected": [evaluation_json(e) for e in failing[:few]], "ruled_out": why,
                 # The lowest that comes home to the airport it left from, to compare with one that doesn't.
                 "same_home_price": min((e.offer.price for e in passing
                                         if e.offer.itineraries[0].origin == e.offer.itineraries[-1].destination), default=None),
                 "n_passing": len(passing), "n_needs_fare": len(needs_fare), "n_rejected": len(failing)})
         pairs.sort(key=lambda p: (p["options"][0]["effective_cost"] if p["options"] else float("inf")))
         latest: dict[str, dict] = {}  # newest check per option in the window; older attempts stay in the database
-        since = (datetime.now() - CHECK_WINDOW).isoformat(timespec="seconds")
+        since = (datetime.now() - services.CHECK_WINDOW).isoformat(timespec="seconds")
         for r in s.db.execute("SELECT * FROM verifications WHERE trip = ? AND (checked_at >= ? OR run_id = ?) ORDER BY id",
                               (name, since, run["id"])):
             latest[r["offer_key"] + "|" + json.loads(r["detail"])["offer"]["ticketing"]] = r
@@ -523,7 +574,7 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         for r in latest.values():
             d = json.loads(r["detail"])
             vo = CashOffer.model_validate(d["offer"])
-            if not services.on_route(vo, t) or (leave and vo.itineraries[0].origin != leave):
+            if not services.on_route(vo, t) or not vo.flyable or (leave and vo.itineraries[0].origin != leave):
                 continue
             if len(vo.itineraries) == 2 and (vo.itineraries[0].depart.date(), vo.itineraries[1].depart.date()) not in asked:
                 continue
@@ -539,7 +590,8 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
                          "watched": any(matches_watch(vo, w) for w in t.watch),
                          "verified_price": r["verified_price"], "sellers": r["sellers"], "fares": r["fares"],
                          "carry_on": r["carry_on"], "error": r["error"], "offer": offer_json(CashOffer.model_validate(d["offer"])),
-                         "tickets": [{"flights": tk["flights"], "found": tk["found"], "chosen": tk["chosen"],
+                         "tickets": [{"flights": tk["flights"], "found": tk["found"],
+                                      "chosen": tk["chosen"] and {k: v for k, v in tk["chosen"].items() if k != "book"},
                                       "quotes": tk["quotes"]} for tk in d["tickets"]]})
         searches = [dict(r) for r in s.db.execute("SELECT kind, status, error, n_offers FROM searches WHERE run_id = ?", (run["id"],))]
         vers.sort(key=lambda v: (v["effective_cost"] is None, v["effective_cost"] or 0))
@@ -646,13 +698,88 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
                 "reference": [r.model_dump() for r in t.reference_observations], "target_price": t.target_price,
                 "from": place(t.origin), "to": place(t.destination)}
 
+    @app.get("/api/trips/{name}/flights")
+    def flights(paths: Mine, name: str, depart: date, ret: date, leave: str | None = None, out: str | None = None, back: str | None = None):
+        """Departing and return flights for one choice of dates, and what the picked two cost now and in each search."""
+        s = services.open_store(paths)
+        t = trip_or_404(paths, s, name)
+        cal = services.work_calendar(s)
+        f = Flights(s, t, services.rules(paths), cal, depart, ret, leave if leave in t.origins else None)
+        going, coming, out, back = f.lists(out, back)
+
+        def row(r: dict) -> dict:
+            return {**r, "flight": itinerary_json(r["flight"])}
+        picked = None
+        if out and back:
+            since = (datetime.now() - services.CHECK_WINDOW).isoformat(timespec="seconds")
+            checks = latest_checks(s, t, f.now.id, since, f"{out} || {back}")
+            offers = []
+            for e in (f.evaluate(o, cal) for o in f.tickets(out, back)):
+                check = checks.get(e.offer.ticketing)
+                # As in the results: an airline price below today's lowest fare was asked before a rise.
+                offers.append(evaluation_json(e) | {"check": check and check | {
+                    "outdated": check["price"] is not None and check["price"] < e.offer.price}})
+            picked = {"out": out, "back": back, "flights": [itinerary_json(f.its[k]) for k in (out, back)],
+                      "stay_hours": round(hours_there(f.its[out], f.its[back]), 1),
+                      "offers": offers, "history": f.history(out, back)}
+        return {"run": f.now and f.now.id, "out": [row(r) for r in going], "back": [row(r) for r in coming], "picked": picked,
+                # Searches saved before every one-way price was kept can't price every pair.
+                "all_priced": bool(f.now and f.now.legs), "earlier": f.earlier_bests()}
+
+    @app.get("/api/trips/{name}/tour")
+    def tour_view(paths: Mine, name: str, plan: str | None = None, pick: Annotated[list[str] | None, Query()] = None):
+        """A trip with several stops: its cheapest plans, and the flights of one of them. `pick`: flights chosen by hand."""
+        s = services.open_store(paths)
+        t = trip_or_404(paths, s, name)
+        if not t.tour:
+            raise HTTPException(404, "this trip has one stop")
+        prices = services.tour_prices(s, t, paths, recent=1)
+        ranked, now = prices.ranked(prices.now), prices.now
+        top, known = tour.shortlist(ranked), prices.options(now) if now else {}
+        first = next((c for c in ranked if c.plan.id == plan), ranked[0])
+        chosen = prices.choose(now, first.plan, set(pick)) if pick else first
+
+        def stops(c: tour.Chosen) -> list[dict]:
+            on_the_way = [False] * (len(c.plan.order) - 1) + [c.plan.through]
+            return [{"place": place(t.tour.places[i].place), "nights": n, "asked": 0 if thru else t.tour.places[i].nights, "through": thru}
+                    for i, n, thru in zip(c.plan.order, c.stays, on_the_way, strict=True)]
+
+        def option(f: tour.Flight) -> dict:
+            return {**offer_json(f.offer), "price": f.price, "search_price": f.offer.price, "fits": f.fits,
+                    "carry_on": f.evaluation.carry_on, "reasons": [] if f.fits else f.evaluation.reasons, "check": f.check}
+
+        def ends(c: tour.Chosen) -> dict:
+            return {"leave": c.plan.leave.isoformat(), "back": c.plan.back.isoformat()}
+
+        legs, both = prices.legs(chosen.plan)
+        rounds = known.get(both, []) if both else []
+        at = [place(t.origin), *(place(t.tour.places[i].place) for i in chosen.plan.order), place(t.origin)]
+        flights = []
+        for n, ((day, hop, later), f, (a, b)) in enumerate(zip(legs, chosen.flights, pairwise(at), strict=True)):
+            every = known.get(hop, []) if hop else []
+            if n in (0, len(legs) - 1):
+                every = sorted(every + rounds, key=lambda x: x.price)
+            shown = [x for x in every if x.fits] + [x for x in every if not x.fits][:5]
+            flights.append({"day": day.isoformat(), "from": a, "to": b, "lands": (day + timedelta(days=later)).isoformat(),
+                            "state": "own" if not hop else now.state(hop, every) if now else "new", "side": int(n == len(legs) - 1),
+                            "picked": f and f.offer.key, "price": f and f.price, "options": [option(x) for x in shown]})
+        priced = [c.price for c in tour.full(ranked)]
+        ahead = ranked[0].plan.leave >= date.today()
+        return {"run": now and {"id": now.id, "started_at": now.at},
+                "confirmable": ahead and (ranked[0].price is not None or bool(services.tour_evaluations(s, t, paths))),
+                "searches": prices.counts(), "n_plans": len(ranked), "n_priced": len(priced), "highest": max(priced, default=None),
+                "plans": [{"id": c.plan.id, "price": c.price, "stops": stops(c), **ends(c)} for c in top],
+                "chosen": {"id": chosen.plan.id, "price": chosen.price, "conflict": chosen.conflict, **ends(chosen),
+                           "saves_through": tour.saved_through(ranked, chosen), "stays": stops(chosen), "flights": flights}}
+
     @app.get("/api/trips/{name}/history")
     def history(paths: Mine, name: str):
         s = services.open_store(paths)
         trip = trip_or_404(paths, s, name)
         runs = [{"id": r["id"], "started_at": r["at"], "best_price": r["price"], "best_verified": r["confirmed"],
                  "failed": bool(r["failed"]), "dates_failed": r["missed"] or 0}
-                for r in run_prices(s.db, name, trip.monitor.recheck_after_days, s.runs_for(trip))]
+                for r in (services.tour_prices(s, trip, paths, checked=False).history() if trip.tour
+                          else run_prices(s.db, name, trip.monitor.recheck_after_days, s.runs_for(trip)))]
         return {"runs": runs, "pairs": s.best_price_history(name), "quotes": s.quotes(name)}
 
     @app.post("/api/trips/{name}/quotes")
@@ -676,6 +803,8 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         s = services.open_store(paths)
         trip_or_404(paths, s, name)
         require_key(paths)
+        if req.kind == "search" and not paths.person and home.on_server() and not home.QUEUE.online():
+            raise HTTPException(409, "Free searches run on your home computer, which isn’t connected. Wake it up, then try again.")
         job_id = s.start_job(req.kind, name, "manual")
         submit(services.run_job, paths, req.kind, name, "manual", job_id=job_id,
                verify_top=req.verify_top, max_calls=req.max_calls)
@@ -696,6 +825,15 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         found = s.job_runs(limit=limit, trip=trip, alerted=alerts)
         routes = {n: s.run_routes(n) for n in {j["trip"] for j in found} if n}
         runs = [j | job_summary(s.db, j, trips.get(j["trip"]), routes.get(j["trip"], {})) for j in found]
+        tours = {}
+        for n in (n for n in routes if n in trips and trips[n].tour):
+            # The runs listed here and some before them, for the price to compare with: not the whole history.
+            oldest = min((j["run_id"] for j in found if j["trip"] == n and j["run_id"]), default=None)
+            listed = sum(i >= oldest for i in s.runs_for(trips[n])) if oldest else 0
+            tours[n] = services.tour_prices(s, trips[n], paths, checked=False, recent=listed + RECENT_RUNS)
+        for j in runs:
+            if (routes.get(j["trip"], {}).get(j["run_id"]) or ("", ""))[1] == TOUR_ROUTE:
+                j |= tour_job(s.db, tours.get(j["trip"]), j)
         upcoming = scheduler.upcoming(paths) if scheduler else []
         for u in upcoming:
             at = datetime.fromisoformat(u["next_run"]).astimezone().replace(tzinfo=None) if u["next_run"] else datetime.now()
@@ -716,7 +854,8 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         if paths.person:  # friends' searches never run on the owner's computer
             return {"online": None, "last_seen": None}
         seen = home.QUEUE.last_seen
-        return {"online": home.QUEUE.online(), "last_seen": seen.isoformat(timespec="seconds") if seen else None}
+        online = home.QUEUE.online() or (False if home.on_server() else None)  # run locally, searches don't need it
+        return {"online": online, "last_seen": seen.isoformat(timespec="seconds") if seen else None}
 
     @app.get("/api/home/next", dependencies=OWNER_ONLY)
     def home_next():

@@ -120,6 +120,14 @@ def test_results_reflect_rule_edits_without_a_new_search(env):
     pairs = c.get("/api/trips/weekend-trip/results").json()["pairs"]
     assert before > 0 and sum(p["n_passing"] for p in pairs) == 0
     assert any("min 1000h" in r for p in pairs for o in p["rejected"] for r in o["reasons"])
+    # The page can say which rule hides them and undo it, without a new search.
+    fix = pairs[0]["ruled_out"]["fix"]
+    assert fix["field"] == "prefs.min_hours_at_destination" and fix["offer"]["price"] > 0
+    t["prefs"]["min_hours_at_destination"] = fix["value"]
+    c.put("/api/trips/weekend-trip", json=t)
+    after = next(p for p in c.get("/api/trips/weekend-trip/results").json()["pairs"]
+                 if (p["depart"], p["ret"]) == (pairs[0]["depart"], pairs[0]["ret"]))
+    assert after["n_passing"] == fix["fits"] and after["ruled_out"] is None
 
 
 def test_calendar_settings_and_holiday_labels(env):

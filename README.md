@@ -10,6 +10,7 @@ Flight search that ranks trips by what they really cost: the fare, the vacation 
 
 - **Searches every date pair** of a flexible trip, as round trips and as two separate one-ways.
 - **Searches by city.** Pick New York and it covers JFK, LaGuardia and Newark in one search. Leave out airports you don't want, or add another city. A trip may fly home to a different airport if that's better, unless you say no.
+- **Plans trips with several stops.** Say where you want to stay and the fewest nights in each place. It searches every flight from home and back, then finds the cheapest days, and the cheapest order if you allow any. Each flight is its own ticket, except that the first and last can be a round trip.
 - **Applies your rules:** departure and arrival windows, stops, duration, carry-on, and minimum time at the destination. Rejected options stay visible with the reason.
 - **Ranks by value**, not only price:
 
@@ -18,6 +19,8 @@ Flight search that ranks trips by what they really cost: the fare, the vacation 
   ```
 
   Weekends, public holidays and your own days off don't use PTO.
+- **Lets you pick the flights.** Choose a departing and a return flight, and see what that pair cost in each earlier search.
+- **Says why a date has no price:** which rule hides the flights it found, and the one change that would show some.
 - **Confirms the seller.** A search price may come from an agency or leave out a bag, so shortlisted options are checked for the airline's own price and what that fare includes.
 - **Fills in the trip form from a description** (optional). The assistant uses the OpenAI API. It only proposes values, and you save the trip.
 - **Keeps going when the free search fails.** Scheduled runs can fill the gaps with a few paid searches, inside the same budget.

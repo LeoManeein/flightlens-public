@@ -16,7 +16,9 @@ from flightlens.dates import expand_date_pairs
 from flightlens.filters import Evaluation, evaluate_itinerary, evaluate_offer
 from flightlens.models import CarryOn, CashOffer, SearchOutcome, SearchStatus, Ticketing
 from flightlens.providers.base import CashProvider
+from flightlens.ruled_out import variants
 from flightlens.scoring import value_of
+from flightlens.tour import Hop, paid_choices, searches
 from flightlens.workdays import WorkCalendar
 
 # How long to wait before re-running failed searches. Google's throttling of a burst usually clears within a minute.
@@ -76,15 +78,30 @@ def _dates_to_search(trip: TripConfig, today: date | None, cal: WorkCalendar) ->
             sorted({d for d in trip.inbound_dates if d >= first}))
 
 
-def plan_paid(trip: TripConfig, limit: int, *, today: date | None = None, cal: WorkCalendar | None = None) -> PaidPlan:
-    """The searches that fit `limit`: whole date choices first, earliest first, so nothing is spent on half of one. Round
-    trips are added only if they fit for every date, since prices with and without them don't compare."""
-    pairs, outs, rets = _dates_to_search(trip, today, cal or WorkCalendar())
-    choices = [{("out", p[0]), ("ret", p[1])} for p in pairs] + [{("out", d)} for d in outs] + [{("ret", d)} for d in rets]
-    keys: set[tuple] = set()
+def _whole(choices: list[set], limit: int) -> set:
+    keys: set = set()
     for c in choices:
         if len(keys | c) <= limit:
             keys |= c
+    return keys
+
+
+def plan_paid(trip: TripConfig, limit: int, *, today: date | None = None, cal: WorkCalendar | None = None) -> PaidPlan:
+    """The searches that fit `limit`: whole date choices (or plans, for a trip with several stops) first, earliest
+    first, so nothing is spent on half of one. Round trips are added only if they fit for every date, since
+    prices with and without them don't compare."""
+    if trip.tour:
+        choices, extra = paid_choices(trip, today or date.today())
+        keys, everything = _whole(choices, limit), set().union(extra, *choices)
+        needs = sum(h.paid for h in everything)
+        covered = sum(c <= keys for c in choices)
+        if whole := covered == len(choices) and needs <= limit:
+            keys = everything
+        return PaidPlan(keys=keys, uses=sum(h.paid for h in keys), needs=needs, dates=len(choices), covered=covered,
+                        round_trips=whole or not extra)
+    pairs, outs, rets = _dates_to_search(trip, today, cal or WorkCalendar())
+    choices = [{("out", p[0]), ("ret", p[1])} for p in pairs] + [{("out", d)} for d in outs] + [{("ret", d)} for d in rets]
+    keys = _whole(choices, limit)
     everything, covered = set().union(*choices), sum(c <= keys for c in choices)
     needs = len(everything) + 2 * len(pairs)
     whole = bool(pairs) and needs <= limit
@@ -128,17 +145,77 @@ def _per_airport(outs: list[CashOffer], rets: list[CashOffer], trip: TripConfig,
     return [c for some in mine for rule in _pairings(trip) for c in combine_one_ways(some, rets, limit=5, cost=cost, **rule)]
 
 
+def _cheapest(outs: list[CashOffer], rets: list[CashOffer], limit: int) -> list[CashOffer]:
+    """The cheapest pairs, whatever the rules. If every flight home leaves before landing, one such pair: it is rejected with
+    that reason, so the page doesn't say no flights were listed."""
+    return combine_one_ways(outs, rets, limit=limit) or combine_one_ways(outs, rets, limit=1, flyable=False)
+
+
+def _explaining(outs: list[CashOffer], rets: list[CashOffer], trip: TripConfig, rules: CarryOnRules) -> list[CashOffer]:
+    """The cheapest few that meet all the rules, all but one, or one alone (`ruled_out.variants`). Also without the carry-on
+    rule, which a pricier fare can still meet."""
+    legs, any_fare = [trip.outbound, trip.return_], trip.prefs.model_copy(update={"carry_on_required": False})
+    found = []
+    for (going, coming), prefs in variants(legs, trip.prefs) + (variants(legs, any_fare) if trip.prefs.carry_on_required else []):
+        o, r = ([x for x in side if not evaluate_itinerary(x.itineraries[0], leg, prefs) and _can_pass(x, prefs, rules)]
+                for side, leg in ((outs, going), (rets, coming)))
+        found += combine_one_ways(o, r, limit=3, same_home=prefs.same_home_airport, same_city=not prefs.other_city_home,
+                                  min_hours=prefs.min_hours_at_destination)
+    return found
+
+
 def _fill_from_backup(backup: CashProvider, jobs, done: dict[tuple, SearchOutcome], pairs, tick) -> None:
     """Re-run what is still failing on the backup, both one-ways of a trip together so a small limit completes whole
     trips, then one-way-only dates, then round trips (which cost more). Failures name both sources."""
     order = {k: i for i, k in enumerate(k for p in pairs for k in (("out", p[0]), ("ret", p[1])))}
     failed = [j for j in jobs if done[j[0]].status == SearchStatus.SOURCE_ERROR]
-    for key, label, call in sorted(failed, key=lambda j: (j[0][0] == "rt", order.get(j[0], len(order)))):
+
+    def turn(j) -> tuple[bool, int]:
+        return j[0][0] == "rt" or bool(getattr(j[0], "back", None)), order.get(j[0], len(order))
+    for key, label, call in sorted(failed, key=turn):
         tick(f"backup {label}")
         got = call(backup)
         if got.status == SearchStatus.SOURCE_ERROR:
             got = done[key].model_copy(update={"error": f"{done[key].error} SerpApi backup: {got.error}"})
         done[key] = got
+
+
+def _run_all(jobs, provider: CashProvider, backup: CashProvider | None, pairs, retry_after: float | None, sleep, tick) -> dict:
+    """Every search as {key: outcome}. Google throttles bursts; a failure often clears after a pause. One retry pass, then the
+    backup, then it stays unknown."""
+    done: dict = {}
+    for key, label, call in jobs:
+        tick(label)
+        done[key] = call(provider)
+    failed = [j for j in jobs if done[j[0]].status == SearchStatus.SOURCE_ERROR]
+    if failed and retry_after:
+        tick(f"{len(failed)} searches failed; retrying in {retry_after:.0f}s")
+        sleep(retry_after)
+        for key, label, call in failed:
+            tick(f"retry {label}")
+            done[key] = call(provider)
+    if backup:
+        _fill_from_backup(backup, jobs, done, pairs, tick)
+    return done
+
+
+def _run_tour_search(trip: TripConfig, provider: CashProvider, today: date, plan: PaidPlan | None, run) -> TripSearchResult:
+    """A trip with several stops: one search for each flight and day it could need, and the round trips from home. The plans
+    are compared later, from the stored prices (tour.py)."""
+    started, need, stops = datetime.now(), searches(trip, today), trip.prefs.max_stops
+
+    def ask(src: CashProvider, h: Hop) -> SearchOutcome:
+        return src.search_round_trip(h.frm, h.to, h.day, h.back, max_stops=stops) if h.back \
+            else src.search_one_way(h.frm, h.to, h.day, max_stops=stops)
+    jobs = [(h, f"{'round trip' if h.back else 'one-way'} {h.frm}→{h.to} {h.day}", lambda src, h=h: ask(src, h))
+            for h in need if plan is None or h in plan.keys]
+    done = run(jobs)
+    # Named here, not by the provider, so a stored search can always be matched to its flight.
+    asked = {h: {"origin": h.frm, "dest": h.to, "date": h.day.isoformat(), "tour": True,
+                 **({"ret": h.back.isoformat()} if h.back else {})} for h in need}
+    outcomes = [done[h].model_copy(update={"query": asked[h]}) if h in done
+                else SearchOutcome.failure(provider.name, "round_trip" if h.back else "one_way", asked[h], NOT_SEARCHED) for h in need]
+    return TripSearchResult(trip=trip, started_at=started, finished_at=datetime.now(), outcomes=outcomes, pairs=[])
 
 
 def run_trip_search(trip: TripConfig, provider: CashProvider, rules: CarryOnRules, *,
@@ -151,6 +228,9 @@ def run_trip_search(trip: TripConfig, provider: CashProvider, rules: CarryOnRule
     other dates are unknown."""
     started = datetime.now()
     cal = cal or WorkCalendar()
+    if trip.tour:
+        return _run_tour_search(trip, provider, today or date.today(), plan,
+                                lambda jobs: _run_all(jobs, provider, backup, [], retry_after, sleep, progress or (lambda msg: None)))
     pairs, extra_dates, inbound_dates = _dates_to_search(trip, today, cal)
     legs, prefs = [trip.outbound, trip.return_], trip.prefs
     home, away = trip.route  # each may be several airports, which one search covers
@@ -178,19 +258,7 @@ def run_trip_search(trip: TripConfig, provider: CashProvider, rules: CarryOnRule
                 query = {"origin": origin, "dest": dest, "date": key[1].isoformat()}  # Store.run_routes reads the route
                 done[key] = SearchOutcome.failure(provider.name, "one_way", query, NOT_SEARCHED)
         jobs = [j for j in jobs if j[0] in plan.keys]
-    for key, label, call in jobs:
-        tick(label)
-        done[key] = call(provider)
-    # Google throttles bursts; a failure often clears after a pause. One retry pass, then it stays unknown.
-    failed = [j for j in jobs if done[j[0]].status == SearchStatus.SOURCE_ERROR]
-    if failed and retry_after:
-        tick(f"{len(failed)} searches failed; retrying in {retry_after:.0f}s")
-        sleep(retry_after)
-        for key, label, call in failed:
-            tick(f"retry {label}")
-            done[key] = call(provider)
-    if backup:
-        _fill_from_backup(backup, jobs, done, pairs, tick)
+    done |= _run_all(jobs, provider, backup, pairs, retry_after, sleep, tick)
     outs = {k[1]: o for k, o in done.items() if k[0] == "out"}
     rets = {k[1]: o for k, o in done.items() if k[0] == "ret"}
     rts = {k[1]: o for k, o in done.items() if k[0] == "rt"}
@@ -210,11 +278,14 @@ def run_trip_search(trip: TripConfig, provider: CashProvider, rules: CarryOnRule
         for a, b in ((good_o, good_r), (fit_o, fit_r)):
             candidates = candidates + [c for rule in _pairings(trip) for c in combine_one_ways(a, b, limit=15, cost=cost, **rule)]
             candidates += _per_airport(a, b, trip, cost)
-        candidates += combine_one_ways(o_ok, r_ok, limit=10)
+        candidates += _cheapest(o_ok, r_ok, limit=10)
         if len(trip.origins) > 1:  # so an airport whose flights all break a rule shows them, not "no flights"
             for airport in trip.origins:
-                candidates += combine_one_ways([o for o in o_ok if o.itineraries[0].origin == airport], r_ok, limit=3)
+                candidates += _cheapest([o for o in o_ok if o.itineraries[0].origin == airport], r_ok, limit=3)
         evals = _dedupe([evaluate_offer(c, legs, prefs, rules, cal) for c in candidates])
+        if not any(e.passes for e in evals):
+            candidates += _explaining(o_ok, r_ok, trip, rules)
+            evals = _dedupe([evaluate_offer(c, legs, prefs, rules, cal) for c in candidates])
         passing = [e for e in evals if e.passes]
         rejected = [e for e in evals if not e.passes]
         if passing:

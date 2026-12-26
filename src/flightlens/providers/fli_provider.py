@@ -6,6 +6,7 @@ LIVE_SEARCH with seller UNKNOWN.
 """
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import math
@@ -18,8 +19,10 @@ from fli.models import Airport, MaxStops, PassengerInfo, SeatType, SortBy, TripT
 from fli.models.google_flights.base import FlightResult, FlightSegment, TimeRestrictions
 from fli.models.google_flights.flights import FlightSearchFilters
 from fli.search import SearchFlights, SearchParseError, _tfs, flights
+from fli.search.client import Client
 
 from flightlens.config import LegPrefs, TimeWindow, split_airports
+from flightlens.home import HomeOffline, never_on_server
 from flightlens.models import CashOffer, Freshness, Itinerary, SearchOutcome, Segment, Ticketing
 
 # Google localizes by IP; pin the locale so a server in another country returns the same USD prices.
@@ -64,7 +67,21 @@ _tfs.extract_payload = _results_only
 flights.fetch_payload = _fetch_or_show
 
 
+def _refused_on_server(send):
+    @functools.wraps(send)
+    def guarded(*args, **kw):
+        never_on_server()
+        return send(*args, **kw)
+    return guarded
+
+
+# Every request Fli makes goes through these two, so nothing can reach Google from the deployed server.
+Client.get, Client.post = _refused_on_server(Client.get), _refused_on_server(Client.post)
+
+
 def _reason(e: Exception) -> str:
+    if isinstance(e, HomeOffline):
+        return f"Not searched: {e}."
     if isinstance(e, SearchParseError) and "no ds:1 payload" in str(e):
         _, found, answer = str(e).partition("Google sent: ")
         return ("Google didn't return results. It usually means it is limiting requests from this address or checking "
@@ -169,6 +186,7 @@ class FliProvider:
         query = {"origin": origin, "dest": dest, "date": day.isoformat(), "max_stops": max_stops}
         try:
             f = self._filters(TripType.ONE_WAY, [self._segment(origin, dest, day)], max_stops)
+            never_on_server()  # before waiting for a turn
             self.pacer.wait()
             rows = self.client.search(f, **LOCALE) or []
             now = datetime.now()
@@ -184,6 +202,7 @@ class FliProvider:
         try:
             segs = [self._segment(origin, dest, out_day, _leg_restrictions(out_leg)),
                     self._segment(dest, origin, ret_day, _leg_restrictions(ret_leg))]
+            never_on_server()
             self.pacer.wait()
             combos = self.client.search(self._filters(TripType.ROUND_TRIP, segs, max_stops), top_n=top_n, **LOCALE) or []
             now = datetime.now()

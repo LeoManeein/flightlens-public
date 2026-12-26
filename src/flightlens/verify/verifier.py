@@ -30,6 +30,7 @@ class FareQuote(BaseModel):
     carry_on: CarryOn
     baggage: list[str] = Field(default_factory=list)
     conditions: list[str] = Field(default_factory=list)
+    book: str | None = None  # an airline's own fares: what Google's redirect needs to open this fare on the airline's site
 
 
 class TicketCheck(BaseModel):
@@ -164,6 +165,16 @@ def _match(rows: list[dict], it: Itinerary) -> dict | None:
     return None
 
 
+REDIRECT = "https://www.google.com/travel/clk/f"
+
+
+def _book(t: dict) -> str | None:
+    """Only Google's own redirect, and only its one token: this is sent from the browser."""
+    request = t.get("booking_request") or {}
+    data = str(request.get("post_data") or "")
+    return data[2:] if t.get("airline") and request.get("url") == REDIRECT and data.startswith("u=") and "&" not in data else None
+
+
 def _quotes(data: dict) -> list[FareQuote]:
     default_bags = (data.get("baggage_prices") or {}).get("together") or []
     out = []
@@ -174,7 +185,7 @@ def _quotes(data: dict) -> list[FareQuote]:
         bags = t.get("baggage_prices") or default_bags
         out.append(FareQuote(seller=t.get("book_with") or "?", airline_direct=bool(t.get("airline")), price=float(t["price"]),
                              fare_name=t.get("option_title"), carry_on=carry_on_from_baggage(bags), baggage=bags,
-                             conditions=t.get("extensions") or []))
+                             conditions=t.get("extensions") or [], book=_book(t)))
     return out
 
 
@@ -190,7 +201,10 @@ def _choose(quotes: list[FareQuote], carry_on_required: bool) -> FareQuote | Non
 
 def _priced(codes: list[str], data: dict, carry_on_required: bool) -> TicketCheck:
     quotes = _quotes(data)
-    return TicketCheck(flights=codes, found=True, quotes=quotes, chosen=_choose(quotes, carry_on_required), priced_at=asked_at(data))
+    chosen = _choose(quotes, carry_on_required)
+    # Several kB each, so only the fare that is used keeps its link.
+    return TicketCheck(flights=codes, found=True, quotes=[q.model_copy(update={"book": None}) for q in quotes],
+                       chosen=chosen, priced_at=asked_at(data))
 
 
 def _base(it: Itinerary) -> dict:

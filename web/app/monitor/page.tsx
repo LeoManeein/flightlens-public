@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Button, Pill, Technical } from "@/components/kit";
 import { api, Budget, problems, RunSummary } from "@/lib/api";
 import { ago, clock, dayAndTime, list, money, onMyClock, plural } from "@/lib/format";
-import { checksFailed, failedAll, notConfirmed, overLimit, tooFew } from "@/lib/jobs";
+import { checksFailed, confirmedCount, failedAll, noTotal, notConfirmed, overLimit, searchCount, tooFew } from "@/lib/jobs";
 import { useMe } from "@/lib/me";
 
 type Upcoming = { id: string; trip: string; next_run: string | null; paid_limit: number; trip_limit: number };
@@ -105,11 +105,11 @@ function Next({ upcoming, runs, home }: { upcoming: Upcoming[]; runs: RunSummary
       {soon.length ? <>
         <p className="break-words text-muted">{sameLimit ? `${list(first.map(name))}. ${cap(limit(first[0].paid_limit))}${first.length > 1 && first[0].paid_limit ? " each" : ""}` : list(first.map((u) => `${name(u)} (${limit(u.paid_limit)})`))}.{paced && ` That’s fewer than ${first.length > 1 ? "a trip’s own limit" : `the trip’s limit of ${first[0].trip_limit}`}, so the month’s checks last.`}</p>
         {later.map((u) => <p key={u.id} className="mt-1 break-words text-sm text-muted">Then {name(u)}, {dayAndTime(u.next_run!)}</p>)}
-      </> : <p className="text-muted">Turn on daily searches in a trip.</p>}
+      </> : <p className="text-muted">Turn on automatic searches in a trip.</p>}
       <div className="mb-3.5 mt-4.5 border-t border-line" />
       {home.online !== null && <><p className={`home flex items-center gap-2.5 font-medium ${home.online ? "on" : ""}`}>{home.online ? "Your home computer is connected" : "Your home computer isn’t connected"}</p>
       <p className="mt-1 text-sm text-muted">{home.online ? "Free searches run there."
-        : `${home.last_seen ? `Last seen ${dayAndTime(home.last_seen)}. ` : ""}The server runs the free searches, which Google often leaves blank.`}</p></>}
+        : `${home.last_seen ? `Last seen ${dayAndTime(home.last_seen)}. ` : ""}Free searches can’t run until it is. Automatic searches use paid checks instead, within each trip’s limit.`}</p></>}
     </section>
   );
 }
@@ -193,11 +193,14 @@ function Sentence({ r }: { r: RunSummary }) {
   if (r.status === "failed") return r.detail?.includes("interrupted") ? <>The {city} search stopped before it finished.</> : <>Couldn’t check {city}. Something went wrong, so prices are unknown.</>;
   if (r.job === "verify") return !r.checked ? <>No {city} prices were confirmed.</>
     : r.checks_failed === r.checked ? <>Couldn’t check {city} with the airline. Prices are unknown.</>
+    : r.tour ? <>{confirmedCount(r)} for {city}.</>
     : r.confirmed_price == null && r.one_way_confirmed != null ? <>{city} was {price(r.one_way_confirmed)} one way from the airline.</>
     : r.confirmed_price != null ? <>The lowest airline price for {city} was {price(r.confirmed_price)}.</> : <>Checked {plural(r.checked, "option")} for {city}. No airline price was confirmed.</>;
   if (!total) return <>{city} had no dates left to search.</>;
-  if (failedAll(r)) return <>Couldn’t check {total === 1 ? city : `any of the ${total} ${city} date choices`}{r.job === "track" && !r.checked && ", so there was nothing to confirm"}. Prices are unknown.</>;
+  if (failedAll(r)) return <>Couldn’t check {total === 1 ? city : `any of the ${r.tour ? searchCount(r, total) : `${total} ${city} date choices`}${r.tour ? ` for ${city}` : ""}`}{r.job === "track" && !r.checked && ", so there was nothing to confirm"}. Prices are unknown.</>;
   const found = r.confirmed_price ?? r.price, before = r.confirmed_price != null ? r.previous_confirmed : r.previous_price;
+  if (found == null && r.edited) return <>Searched {city}, before you changed the trip.</>;
+  if (found == null && noTotal(r)) return <>Couldn’t get a total for {city}, because some flights weren’t checked. The price is unknown.</>;
   if (found == null) return r.dates_total ? <>Nothing for {city} fits your rules.</> : r.one_way_confirmed != null ? <>{city} was {price(r.one_way_confirmed)} one way from the airline.</> : <>Checked {plural(total, "one-way date")} for {city}.</>;
   const lowest = <>The lowest {r.confirmed_price != null && "airline "}price for {city}</>, seller = r.confirmed_price != null ? "" : ", seller not confirmed";
   const move = before == null ? 0 : Math.round(found) - Math.round(before);
@@ -208,14 +211,14 @@ function Sentence({ r }: { r: RunSummary }) {
 
 function detailText(r: RunSummary): string {
   const over = overLimit(r), failed = r.dates_failed + r.one_way_failed - over;
-  const searched = list([r.dates_total && plural(r.dates_total, "date choice"), r.one_way_total && plural(r.one_way_total, "one-way date")].filter((x) => typeof x === "string"));
+  const searched = list([r.dates_total && searchCount(r, r.dates_total), r.one_way_total && plural(r.one_way_total, "one-way date")].filter((x) => typeof x === "string"));
   return [
     r.trigger === "schedule" ? "Automatic search." : r.job === "verify" ? "You asked to confirm prices." : "You started this search.",
     searched && !over && `Searched ${searched}.`,
-    over > 0 && `${over} of ${plural(r.dates_total + r.one_way_total, "date choice")} weren’t searched, to stay within the limit of paid searches.`,
+    over > 0 && `${over} of ${searchCount(r, r.dates_total + r.one_way_total)} weren’t searched, to stay within the limit of paid searches.`,
     failed > 0 && `${failed} got no answer, so ${failed === 1 ? "that price is" : "those prices are"} unknown.`,
     notConfirmed(r) && `Prices weren’t confirmed with the airline, because ${notConfirmed(r)}.`,
-    r.checked > 0 && `Checked ${plural(r.checked, "option")} with the airline.`,
+    r.checked > 0 && (r.tour ? `${confirmedCount(r)}.` : `Checked ${plural(r.checked, "option")} with the airline.`),
     r.reused > 0 && `${r.reused === 1 ? "One earlier airline check was" : `${r.reused} earlier airline checks were`} still valid, so ${r.reused === 1 ? "it was" : "they were"} used again.`,
     r.one_way_confirmed != null && r.dates_total > 0 && `The lowest one-way airline price was ${money(r.one_way_confirmed)}.`,
     r.checks_failed > 0 && `${r.checks_failed === 1 ? "One of those checks" : `${r.checks_failed} of those checks`} got no answer, so ${r.checks_failed === 1 ? "that airline price is" : "those airline prices are"} unknown.`,

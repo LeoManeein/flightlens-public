@@ -4,9 +4,10 @@ from __future__ import annotations
 import re
 from datetime import date, time
 from pathlib import Path
+from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
@@ -47,17 +48,21 @@ class LegPrefs(_Model):
     _v = field_validator("depart_between", "arrive_between", mode="before")(lambda cls, v: _window(v))
 
 
+def _weekday(v: str) -> str:
+    v = v.lower()[:3]
+    if v not in WEEKDAYS:
+        raise ValueError(f"unknown weekday {v!r}")
+    return v
+
+
 class DatePattern(_Model):
     depart: str
     return_: str = Field(alias="return")
 
     @field_validator("depart", "return_")
     @classmethod
-    def _weekday(cls, v: str) -> str:
-        v = v.lower()[:3]
-        if v not in WEEKDAYS:
-            raise ValueError(f"unknown weekday {v!r}")
-        return v
+    def _day(cls, v: str) -> str:
+        return _weekday(v)
 
 
 class DateSpec(_Model):
@@ -90,7 +95,7 @@ class ReferenceObservation(_Model):
     observed: str | None = None
 
 
-# Parts of the day a daily search can run in. Each trip gets its own minute inside one (services.start_time), so searches
+# Parts of the day an automatic search can run in. Each trip gets its own minute inside one (services.start_time), so searches
 # don't all start at once. The names and times people see are in web/lib/search-times.ts; keep the two alike.
 WINDOWS = {"overnight": (time(3), time(6, 30)), "early morning": (time(6, 30), time(8, 30)),
            "midday": (time(11), time(13)), "evening": (time(18), time(20))}
@@ -100,6 +105,7 @@ class MonitorConfig(_Model):
     """Scheduled tracking for a trip (local time of the machine running `flightlens serve`)."""
 
     enabled: bool = False
+    weekday: str | None = None       # run only on this day of the week ("tue"); None: every day
     times: list[str] = Field(default_factory=lambda: ["07:00"])  # one of WINDOWS, or any number of "HH:MM"
     verify_top: int = 3              # seller-check this many cheapest options after each search
     max_calls_per_run: int = 12      # SerpApi cap per run (the monthly allowance may lower it)
@@ -108,6 +114,11 @@ class MonitorConfig(_Model):
     recheck_price_move: float = 10   # ...or its search price moved at least this many $ (or it's new / last check failed)
     alerts: bool = True              # send alerts (Discord) for deals, drops and failures
     alert_min_drop: float = 15       # re-alert the same option only after it drops at least this many $ more
+
+    @field_validator("weekday")
+    @classmethod
+    def _day(cls, v: str | None) -> str | None:
+        return _weekday(v) if v is not None else None
 
     @field_validator("times")
     @classmethod
@@ -121,6 +132,9 @@ class MonitorConfig(_Model):
         for t in v:
             unique.setdefault(time.fromisoformat(t), t)
         return list(unique.values())
+
+
+TOUR_ROUTE = "tour"
 
 
 def split_airports(text: str) -> list[str]:
@@ -138,6 +152,33 @@ class WatchedOption(_Model):
     ret_flights: list[str] = Field(default_factory=list)
 
 
+class TourPlace(_Model):
+    """One stop of a trip with several."""
+
+    place: str                          # one airport or several of the same city: "BKK,DMK"
+    nights: int = Field(ge=0, le=60)    # at least
+    by: Literal["fly", "own"] = "fly"   # how to get here from the stop before: search a flight, or not at all
+    overnight: bool = False             # only with "own": arrives the next day
+
+    @field_validator("place")
+    @classmethod
+    def _airports(cls, v: str) -> str:
+        if not (codes := split_airports(v)):
+            raise ValueError("choose a city or airport for every stop")
+        return ",".join(codes)
+
+
+class TourConfig(_Model):
+    """Several stops in a row, from home and back. Spare nights go where the flights are cheapest. See tour.py."""
+
+    leave: date
+    back: date                # the day the flight home leaves
+    flex_days: int = Field(default=0, ge=0, le=2)  # both can be this many days earlier or later
+    places: list[TourPlace] = Field(min_length=2, max_length=6)
+    any_order: bool = False
+    home_by: Literal["fly", "own"] = "fly"  # own: no flight home is searched
+
+
 class TripConfig(_Model):
     name: str
     origin: str       # one airport or several: "JFK,LGA,EWR". One search covers them all
@@ -152,6 +193,17 @@ class TripConfig(_Model):
     reference_observations: list[ReferenceObservation] = Field(default_factory=list)
     monitor: MonitorConfig = Field(default_factory=MonitorConfig)
     watch: list[WatchedOption] = Field(default_factory=list)
+    tour: TourConfig | None = None   # several stops. It replaces the dates above, which are then empty, and `destination` is the first
+
+    @model_validator(mode="after")
+    def _one_way_to_say_when(self) -> TripConfig:
+        if self.tour:
+            from flightlens.tour import problem
+            if why := problem(self):
+                raise ValueError(why)
+            self.destination = self.tour.places[0].place
+            self.dates, self.outbound_dates, self.inbound_dates, self.watch = DateSpec(), [], [], []
+        return self
 
     @field_validator("origin", "destination")
     @classmethod
@@ -167,12 +219,20 @@ class TripConfig(_Model):
         return split_airports(self.destination)
 
     @property
+    def airports(self) -> list[str]:
+        """Every airport the trip names, those of all its stops included."""
+        stops = [c for p in self.tour.places for c in split_airports(p.place)] if self.tour else []
+        return list(dict.fromkeys([*self.origins, *self.destinations, *stops]))
+
+    @property
     def route(self) -> tuple[str, str]:
-        """What is searched, and how saved searches are recognized. The order the airports were picked in doesn't matter."""
-        return ",".join(sorted(self.origins)), ",".join(sorted(self.destinations))
+        """What is searched, and how saved searches are recognized. The order the airports were picked in doesn't matter.
+        All searches of a trip with several stops count as one route; tour.py knows which flights each has."""
+        return ("", TOUR_ROUTE) if self.tour else (",".join(sorted(self.origins)), ",".join(sorted(self.destinations)))
 
     def to_json(self) -> dict:
-        return self.model_dump(mode="json", by_alias=True)
+        # Without stops the field is left out, so a version from before it existed can still read the trip after a rollback.
+        return self.model_dump(mode="json", by_alias=True, exclude=None if self.tour else {"tour"})
 
 
 def load_trips(path: Path) -> dict[str, TripConfig]:

@@ -8,7 +8,7 @@ from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from flightlens.config import TripConfig, load_trips
+from flightlens.config import TOUR_ROUTE, TripConfig, load_trips
 from flightlens.models import CashOffer
 from flightlens.search import TripSearchResult
 
@@ -27,6 +27,9 @@ CREATE TABLE IF NOT EXISTS outbound_results (
   run_id INTEGER, depart TEXT, status TEXT, error TEXT, offers TEXT);
 CREATE TABLE IF NOT EXISTS inbound_results (
   run_id INTEGER, depart TEXT, status TEXT, error TEXT, offers TEXT);
+CREATE TABLE IF NOT EXISTS itineraries (key TEXT PRIMARY KEY, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS leg_prices (
+  run_id INTEGER REFERENCES runs(id), depart TEXT, key TEXT, price REAL, provider TEXT, freshness TEXT, observed_at TEXT);
 CREATE TABLE IF NOT EXISTS oneway_verifications (
   id INTEGER PRIMARY KEY, trip TEXT, run_id INTEGER, checked_at TEXT, status TEXT, search_price REAL,
   verified_price REAL, sellers TEXT, fares TEXT, carry_on TEXT, calls INTEGER, error TEXT, offer_key TEXT, detail TEXT);
@@ -51,6 +54,7 @@ CREATE INDEX IF NOT EXISTS pair_results_run ON pair_results (run_id);
 CREATE INDEX IF NOT EXISTS searches_run ON searches (run_id);
 CREATE INDEX IF NOT EXISTS outbound_results_run ON outbound_results (run_id);
 CREATE INDEX IF NOT EXISTS inbound_results_run ON inbound_results (run_id);
+CREATE INDEX IF NOT EXISTS leg_prices_run ON leg_prices (run_id, depart);
 CREATE INDEX IF NOT EXISTS verifications_trip ON verifications (trip, checked_at);
 CREATE INDEX IF NOT EXISTS oneway_verifications_trip ON oneway_verifications (trip, checked_at);
 """
@@ -58,6 +62,8 @@ CREATE INDEX IF NOT EXISTS oneway_verifications_trip ON oneway_verifications (tr
 _RUNNING: dict[Path, set[int]] = {}  # paid calls still waiting for SerpApi's answer, by database file
 _RUNNING_GUARD = threading.Lock()
 _OPENING = threading.Lock()  # setting up a new file from two threads at once fails
+
+INTERRUPTED = "interrupted (process stopped)"  # what a run left behind by a stopped process says
 
 
 class Store:
@@ -89,6 +95,11 @@ class Store:
                 "INSERT INTO searches (run_id, provider, kind, query, status, error, observed_at, n_offers) VALUES (?,?,?,?,?,?,?,?)",
                 [(run_id, o.provider, o.kind, json.dumps(o.query), o.status, o.error, o.observed_at.isoformat(), len(o.offers))
                  for o in res.outcomes])
+            self._save_legs(run_id, res)
+            if res.trip.tour:  # its round trips belong to no pair of dates. Whether they fit is decided when they are read
+                self.db.executemany("INSERT INTO offers VALUES (?,?,?,?,?,0,NULL,'[]',?)",
+                                    [(run_id, o.query["date"], o.query["ret"], x.price, x.ticketing, x.model_dump_json())
+                                     for o in res.outcomes if o.kind == "round_trip" for x in o.offers])
             for day, outcome in res.outbound_only:
                 self.db.execute("INSERT INTO outbound_results VALUES (?,?,?,?,?)",
                                 (run_id, day.isoformat(), outcome.status, outcome.error,
@@ -111,6 +122,19 @@ class Store:
                       int(e.passes), e.carry_on, json.dumps(e.reasons), e.offer.model_dump_json())
                      for e in p.passing + p.rejected])
         return run_id
+
+    def _save_legs(self, run_id: int, res: TripSearchResult) -> None:
+        """Every one-way price found. `offers` keeps only the best combinations, so a flight that got dearer would drop out of
+        its own price history. What is flown is saved once, as the newest search lists it: airlines move arrival times."""
+        lowest: dict[str, CashOffer] = {}
+        for o in (o for outcome in res.outcomes if outcome.kind == "one_way" for o in outcome.offers):
+            if o.key not in lowest or o.price < lowest[o.key].price:
+                lowest[o.key] = o
+        self.db.executemany("INSERT INTO itineraries VALUES (?,?) ON CONFLICT(key) DO UPDATE SET body = excluded.body",
+                            [(k, o.itineraries[0].model_dump_json()) for k, o in lowest.items()])
+        self.db.executemany("INSERT INTO leg_prices VALUES (?,?,?,?,?,?,?)",
+                            [(run_id, o.itineraries[0].depart.date().isoformat(), k, o.price, o.provider, o.freshness,
+                              o.observed_at.isoformat()) for k, o in lowest.items()])
 
     def best_price_history(self, trip: str) -> list[dict]:
         rows = self.db.execute(
@@ -139,12 +163,13 @@ class Store:
         out: dict[int, tuple[str, str] | None] = {}
         for r in self.db.execute(
                 "SELECT r.id, json_extract(s.query, '$.origin') AS origin, json_extract(s.query, '$.dest') AS dest, "
+                "json_extract(s.query, '$.tour') AS tour, "
                 # Ways out are saved before ways back, so the first search is a way back only when the run had nothing else.
                 "NOT EXISTS (SELECT 1 FROM pair_results WHERE run_id = r.id) "
                 "AND NOT EXISTS (SELECT 1 FROM outbound_results WHERE run_id = r.id) AS only_back "
                 "FROM runs r LEFT JOIN searches s ON s.run_id = r.id WHERE r.trip = ? "
                 "ORDER BY r.id, s.id", (trip,)):
-            route = (r["dest"], r["origin"]) if r["only_back"] else (r["origin"], r["dest"])
+            route = ("", TOUR_ROUTE) if r["tour"] else (r["dest"], r["origin"]) if r["only_back"] else (r["origin"], r["dest"])
             out.setdefault(r["id"], route if r["origin"] else None)
         return out
 
@@ -198,6 +223,10 @@ class Store:
                                   f"ON CONFLICT(name) {conflict}",  # noqa: S608 — fixed SQL clauses
                                   (trip.name, json.dumps(trip.to_json()), datetime.now().isoformat(timespec="seconds")))
         return row.rowcount == 1
+
+    def trips_saved(self) -> dict[str, datetime]:
+        """When each trip was last saved."""
+        return {r[0]: datetime.fromisoformat(r[1]) for r in self.db.execute("SELECT name, updated_at FROM trips")}
 
     def rename_trip(self, old: str, new: str) -> None:
         """Rename a trip and carry its history (runs, checks, jobs, quotes, alerts) over to the new name."""
@@ -290,12 +319,33 @@ class Store:
         r = self.db.execute("SELECT * FROM job_runs WHERE id = ?", (job_id,)).fetchone()
         return dict(r) if r else None
 
+    def last_started(self) -> dict[str, datetime]:
+        """When each trip's last automatic run started, whether it finished or not."""
+        return {r[0]: datetime.fromisoformat(r[1]) for r in self.db.execute(
+            "SELECT trip, MAX(started_at) FROM job_runs WHERE trigger = 'schedule' GROUP BY trip")}
+
+    def last_scheduled(self) -> dict[str, datetime]:
+        """When each trip's last finished automatic run started. One cut off by a restart doesn't count, so it is repeated,
+        unless the one before it was cut off too: a run that crashes the server must not start again and again."""
+        runs: dict[str, list[tuple[datetime, bool]]] = {}
+        for r in self.db.execute("SELECT trip, started_at, detail FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY trip ORDER BY id DESC) "
+                                 "AS n FROM job_runs WHERE trigger = 'schedule' AND status != 'running') WHERE n <= 2 ORDER BY id DESC"):
+            runs.setdefault(r["trip"], []).append((datetime.fromisoformat(r["started_at"]), r["detail"] == INTERRUPTED))
+        last = {}
+        for trip, ((at, cut), *before) in runs.items():
+            if cut and not (before and before[0][1] and at - before[0][0] < timedelta(days=1)):
+                if before:
+                    last[trip] = before[0][0]
+            else:
+                last[trip] = at
+        return last
+
     def mark_interrupted_jobs(self) -> list[int]:
         """Jobs left 'running' by a previous process (crash, Mac shutdown) are closed out. Returns their ids."""
         with self.db:
             return [r[0] for r in self.db.execute(
-                "UPDATE job_runs SET status = 'failed', detail = 'interrupted (process stopped)', "
-                "problem = 'interrupted (process stopped)', finished_at = started_at WHERE status = 'running' RETURNING id").fetchall()]
+                "UPDATE job_runs SET status = 'failed', detail = :why, problem = :why, finished_at = started_at "
+                "WHERE status = 'running' RETURNING id", {"why": INTERRUPTED}).fetchall()]
 
     # ---- alerts ------------------------------------------------------------------------------
     def alert_state(self, key: str) -> float | None:

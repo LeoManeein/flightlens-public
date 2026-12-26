@@ -26,7 +26,7 @@ def test_defaults_start_empty_and_build_a_new_trip(tmp_path):
     d = d.model_copy(update={"home_airport": "SLC", "quote_seller": "My portal"})
     d.save(store)
     t = Defaults.load(store).new_trip()
-    assert t["origin"] == "SLC" and t["prefs"]["min_hours_at_destination"] == 48
+    assert t["origin"] == "SLC" and t["prefs"]["min_hours_at_destination"] is None  # a minimum nobody chose can hide every weekend flight
 
 
 def test_export_then_import_restores_trips_and_settings(tmp_path):

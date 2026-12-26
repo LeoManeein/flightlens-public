@@ -295,7 +295,8 @@ def test_airport_prices_leave_out_dates_that_have_passed(env):  # noqa: F811
             return got if day > today else got.model_copy(update={"offers": [o.model_copy(update={"price": 1.0}) for o in got.offers]})
     paths, c = env
     store, t = services.open_store(paths), trip(
-        dates={"pairs": [gone, ahead]}, prefs={"carry_on_required": False, "pto_day_cost": 0, "extra_day_value": 0})
+        dates={"pairs": [gone, ahead], "extend_through_holidays": False},
+        prefs={"carry_on_required": False, "pto_day_cost": 0, "extra_day_value": 0})
     store.save_trip(t)
     store.save_run(run_trip_search(t, CheapBefore(), CarryOnRules(), include_round_trip=False, today=gone[0]))
     res = c.get("/api/trips/t/results").json()

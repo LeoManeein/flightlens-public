@@ -69,7 +69,7 @@ export function DateBoard({ pairs, current, top, never, onMove, onPick, hover }:
     return (
       <button key={key} type="button" data-key={key} className={`cell ${key === top ? "top" : ""} ${state === "priced" ? "" : "unpriced"}`}
         aria-pressed={key === current} tabIndex={key === focusable ? 0 : -1}
-        aria-label={`${range(p)}, ${state === "priced" ? `${money(p.pick!.price)}, ${note}${key === top ? ", top of the list" : ""}` : `${note}${state === "failed" ? ", price unknown" : ""}`}`}
+        aria-label={`${range(p)}, ${state === "priced" ? `${money(p.pick!.price)}, ${note}${key === top ? ", first in this order" : ""}` : `${note}${state === "failed" ? ", price unknown" : ""}`}`}
         onPointerEnter={(e) => { if (hover && e.pointerType === "mouse") onMove(key); }}
         onFocus={() => onMove(key)} onClick={() => onPick(key)} onKeyDown={(e) => move(e, e.currentTarget)}>
         <span className={`cell-dates ${grid ? "" : "always"}`}>{monthDay(p.depart)} to {monthDay(p.ret)}</span>

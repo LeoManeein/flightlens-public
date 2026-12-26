@@ -29,6 +29,7 @@ from flightlens.models import CashOffer
 from flightlens.providers.serpapi_provider import SerpApiProvider
 from flightlens.search import NOT_SEARCHED, RETRY_AFTER_S, PairStatus, TripSearchResult, plan_paid, run_trip_search
 from flightlens.storage import Store
+from flightlens.tour import TourPrices
 from flightlens.verify.serpapi import KeyRejected, SerpApiClient, SerpApiError
 from flightlens.verify.verifier import Verification, VerifyStatus, select_candidates, select_categories, verify_offer
 from flightlens.workdays import WorkCalendar
@@ -36,6 +37,7 @@ from flightlens.workdays import WorkCalendar
 log = logging.getLogger(__name__)
 CACHE_TTL = timedelta(hours=3)
 BACKUP_MAX_SEARCHES = 10  # paid SerpApi searches one run may spend filling in for a failed free search
+CHECK_WINDOW = timedelta(hours=48)  # seller checks shown and counted as current
 MIN_VERIFY_CALLS = 2  # one one-way ticket
 SPREAD_MINUTES = 30  # friends' runs start within this long after an exact time they chose
 KEEP_FOR_CHECK = 4    # a friend's search leaves this many of the run's paid searches to confirm one option
@@ -109,7 +111,7 @@ def budget_settings(store: Store) -> BudgetSettings:
 
 
 def start_time(paths: Paths, trip: str, hhmm: str) -> time:
-    """When a daily run starts. In a part of the day (config.WINDOWS), each trip gets its own fixed minute. At an exact time,
+    """When an automatic run starts. In a part of the day (config.WINDOWS), each trip gets its own fixed minute. At an exact time,
     the owner's start on time, and friends' at a fixed minute soon after it, on the same day."""
     spot = zlib.crc32(f"{paths.person}/{trip}".encode())
     if hhmm in WINDOWS:
@@ -122,17 +124,18 @@ def start_time(paths: Paths, trip: str, hhmm: str) -> time:
     return time(*divmod(min(minute, 23 * 60 + 59), 60))
 
 
-def current_budget(store: Store, paths: Paths, now: datetime | None = None) -> BudgetStatus:
+def current_budget(store: Store, paths: Paths, now: datetime | None = None, planned: bool = False) -> BudgetStatus:
     now = now or datetime.now()
     return budget_status(store, list(all_trips(store, paths).values()), budget_settings(store), now,
-                         store.get_setting("provider_usage"), paid_searches=bool(paths.person), start=partial(start_time, paths))
+                         store.get_setting("provider_usage"), paid_searches=bool(paths.person), start=partial(start_time, paths),
+                         planned=planned)
 
 
 def scheduled_limit(store: Store, paths: Paths, trip: TripConfig, at: datetime) -> int:
     """The most paid calls this trip's automatic run at `at` may use, by run_job's own rules. For display only."""
     if (trip.monitor.verify_top <= 0 and not paths.person) or not serpapi_key(paths):
         return 0
-    return min(trip.monitor.max_calls_per_run, current_budget(store, paths, at).per_run_allowance)
+    return min(trip.monitor.max_calls_per_run, current_budget(store, paths, at, planned=True).per_run_allowance)
 
 
 def search_share(limit: int, kind: str, top: int) -> int:
@@ -187,7 +190,8 @@ def refresh_usage(store: Store, paths: Paths, max_age: timedelta = timedelta(min
 
 
 def _owner_secret(paths: Paths, name: str) -> str:
-    """A key from the server's settings. These are the owner's: a friend never spends or posts with them."""
+    """A key from the server's settings. These are the owner's: a friend never posts or searches with them, and uses the
+    OpenAI key only within their allowance (`ask_assistant`)."""
     if paths.person:
         return ""
     return os.environ.get(name) or (dotenv_values(paths.env).get(name) if paths.env.exists() else "") or ""
@@ -229,7 +233,40 @@ def remove_friend(paths: Paths) -> bool:
 
 
 def openai_key(paths: Paths) -> str:
-    return _owner_secret(paths, "OPENAI_API_KEY")
+    """The owner's key, for friends too. Use it only through `ask_assistant`, which keeps each friend to their limit."""
+    return _owner_secret(replace(paths, person=""), "OPENAI_API_KEY")
+
+
+class AllowanceUsed(Exception):
+    """This friend's assistant limit for the month is used up, or the owner turned the assistant off for them."""
+
+
+def assistant_status(paths: Paths) -> dict:
+    """Whether the assistant can be used, and how much of a friend's month is left. The owner has no limit here."""
+    from flightlens import allowance, assistant
+    ready = bool(openai_key(paths))
+    if not paths.person:
+        return {"available": ready, "left_percent": None}
+    a = allowance.status(paths)
+    left = a["limit"] - a["used"]
+    percent = min(100, max(1, round(100 * left / a["limit"]))) if left >= assistant.LEAST_HELD else 0
+    return {"available": ready and a["limit"] > 0, "left_percent": percent}
+
+
+def ask_assistant(paths: Paths, client, req) -> dict:
+    """One message to the trip assistant. A friend's is paid from their own monthly allowance, set aside before it is sent."""
+    from flightlens import allowance, assistant
+    store, bill = open_store(paths), assistant.Bill()
+    names, cal = set(all_trips(store, paths)), work_calendar(store)
+    messages, held = assistant.prepare(req, names, cal), None
+    if paths.person and not (held := allowance.reserve(paths, assistant.worst_cost(messages))):
+        raise AllowanceUsed
+    try:
+        answer = assistant.respond(client, req, names, cal, messages, bill)
+    finally:
+        if held:
+            allowance.settle(paths, held, bill.spent)
+    return answer | {"left_percent": assistant_status(paths)["left_percent"]}
 
 
 def serp_client(store: Store, paths: Paths, max_calls: int, purpose: str) -> SerpApiClient:
@@ -269,6 +306,32 @@ def one_way_evaluations(store: Store, trip: TripConfig, paths: Paths, run_id: in
         directions.append(groups)
     return [direction[index] for index in range(max(map(len, directions), default=0))
             for direction in directions if index < len(direction)]
+
+
+def tour_prices(store: Store, trip: TripConfig, paths: Paths, checked: bool = True, recent: int | None = None,
+                dearer: bool = False) -> TourPrices:
+    """A trip with several stops, priced from its stored searches. `checked`: with the airlines' prices still current."""
+    from flightlens.flights import oneway_checks
+    since = (datetime.now() - CHECK_WINDOW).isoformat(timespec="seconds")
+    return TourPrices(store, trip, rules(paths), oneway_checks(store, trip.name, since) if checked else None, recent, dearer)
+
+
+def tour_evaluations(store: Store, trip: TripConfig, paths: Paths) -> list[list[Evaluation]]:
+    """The flights of the plan the page puts first: what to confirm with the airlines. Prices they already gave count, so a
+    plan they made dearer gives way to the next one. When no plan fits, one whose flights may have a dearer fare with a carry-on,
+    leaving out those the airlines already said have none. Flights without a current price from the airline come first, then the
+    oldest checks, so a small limit covers the rest of the plan next time."""
+    from flightlens.flights import oneway_checks
+    best = tour_prices(store, trip, paths, recent=1).best() \
+        or tour_prices(store, trip, paths, recent=1, dearer=True).best()
+    if not best or best.plan.leave < date.today():
+        return []
+    checks = oneway_checks(store, trip.name, (datetime.now() - CHECK_WINDOW).isoformat(timespec="seconds"))
+
+    def turn(f) -> tuple[int, str]:
+        c = checks.get(f.offer.key)
+        return (0, "") if not c else (2 if c["price"] is not None else 1, c["checked_at"])
+    return [[f.evaluation] for f in sorted(best.tickets, key=turn)]
 
 
 def verify_candidates(store: Store, paths: Paths, trip: TripConfig, evals: list[Evaluation], run_id: int | None,
@@ -333,7 +396,7 @@ def on_route(offer: CashOffer, trip: TripConfig) -> bool:
 
 def check_rows(store: Store, trip: str, now: TripConfig | None = None) -> list[dict]:
     """Every seller check for a trip with its offer, oldest first (also used by the API). `now`: the trip as it is, to
-    leave out checks on flights from airports it no longer uses."""
+    leave out checks on flights from airports it no longer uses, and on round trips nobody can fly."""
     import json as _json
 
     from flightlens.watch import flights_text
@@ -341,7 +404,7 @@ def check_rows(store: Store, trip: str, now: TripConfig | None = None) -> list[d
     for r in store.db.execute("SELECT * FROM verifications WHERE trip = ? ORDER BY id", (trip,)):
         d = _json.loads(r["detail"])
         o = CashOffer.model_validate(d["offer"])
-        if now and not on_route(o, now):
+        if now and not (on_route(o, now) and o.flyable):
             continue
         out.append({"row": r, "offer": o, "verified_price": r["verified_price"], "sellers": r["sellers"], "fares": r["fares"],
                     "checked_at": r["checked_at"], "priced_at": priced_at(r["checked_at"], d), "status": r["status"],
@@ -355,11 +418,22 @@ def priced_at(checked_at: str, detail: dict) -> str:
     return min([checked_at, *(t["priced_at"][:19] for t in detail["tickets"] if t.get("priced_at"))])
 
 
+def best_known(store: Store, trip: TripConfig, now: datetime, rows: list[dict] | None = None) -> dict | None:
+    """The trip's price to beat, for its page and its alerts alike. Airline prices count only for dates it still searches:
+    a flight that has left can't be beaten."""
+    from flightlens.watch import price_to_beat
+    rows = check_rows(store, trip.name, trip) if rows is None else rows
+    ahead = {(a.isoformat(), b.isoformat()) for a, b in expand_date_pairs(trip.dates, today=now.date(), cal=work_calendar(store))}
+    return price_to_beat(store.quotes(trip.name), [r for r in rows if (r["depart"], r["ret"]) in ahead], now,
+                         weekly=trip.monitor.enabled and trip.monitor.weekday is not None,
+                         reused_days=trip.monitor.recheck_after_days)
+
+
 def alert_baseline(store: Store, trip: TripConfig, now: datetime) -> tuple[float | None, dict[str, float]]:
     """(price to beat, last airline-direct price per `option_key`) as they stood *before* a run."""
-    from flightlens.watch import option_key, price_to_beat
+    from flightlens.watch import option_key
     rows = check_rows(store, trip.name, trip)
-    beat = price_to_beat(store.quotes(trip.name), rows, now)
+    beat = best_known(store, trip, now, rows)
     previous = {option_key(r["depart"], r["ret"], r["flights"]): r["verified_price"] for r in rows if r["verified_price"] is not None}
     return (beat["price"] if beat else None), previous
 
@@ -407,11 +481,12 @@ def run_alerts(store: Store, trip: TripConfig, vs: list[Verification], beat: flo
 
 
 def _first_per_watch(trip: TripConfig, evals: list[Evaluation]) -> list[Evaluation]:
-    """For each watched option, the cheapest matching offer in this search (if the flights showed up)."""
+    """For each watched option, the cheapest matching offer in this search (if the flights showed up). One that flies home
+    before landing may have been watched when it was still offered: it is never checked."""
     from flightlens.watch import matches_watch
     out = []
     for w in trip.watch:
-        hit = min((e for e in evals if matches_watch(e.offer, w)), key=lambda e: e.offer.price, default=None)
+        hit = min((e for e in evals if e.offer.flyable and matches_watch(e.offer, w)), key=lambda e: e.offer.price, default=None)
         if hit:
             out.append(hit)
     return out
@@ -431,12 +506,12 @@ def _lock_for(paths: Paths, trip: str) -> threading.Lock:
 def default_provider():
     from flightlens.home import HomeFirst
     from flightlens.providers.fli_provider import FliProvider
-    return HomeFirst(FliProvider())  # on the home computer while it is connected (home.py)
+    return HomeFirst(FliProvider())  # the deployed server only ever searches on the home computer (home.py)
 
 
 def without_trip(trip: TripConfig, text: str) -> str:
     """An error without the trip's name, airports, dates or prices, for the owner to see about a friend's run."""
-    private = "|".join(re.escape(x) for x in sorted({trip.name, *trip.origins, *trip.destinations}, key=len, reverse=True))
+    private = "|".join(re.escape(x) for x in sorted({trip.name, *trip.airports}, key=len, reverse=True))
     text = re.sub(rf"(?<![A-Za-z0-9])(?:{private})(?![A-Za-z0-9])", "…", text)
     return re.sub(r"\d{4}-\d{2}-\d{2}|\$[\d,.]+", "…", text)[:300]
 
@@ -578,20 +653,29 @@ def _run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: i
             if home := getattr(source, "from_home", 0):
                 parts.append(f"{home} search(es) ran on the home computer")
             if plan and plan.covered < plan.dates:
-                parts.append(f"searched {plan.covered} of {plan.dates} date choices to stay within the limit of {share} paid searches")
-            elif plan and not plan.round_trips and res.pairs:
+                what = "plans" if trip.tour else "date choices"
+                parts.append(f"searched {plan.covered} of {plan.dates} {what} to stay within the limit of {share} paid searches")
+            elif plan and not plan.round_trips and (res.pairs or trip.tour):
                 parts.append(f"round-trip fares left out to stay within the limit of {share} paid searches")
             if backup and (filled := sum(o.provider == SerpApiProvider.name for o in res.outcomes)):
                 parts.append(f"free search failed, so SerpApi backup filled in {filled} search(es) for {calls} paid call(s)")
             problems += [o.error for o in res.outcomes if o.status == "source_error" and o.error and o.error != NOT_SEARCHED]
             failures += [e for p in res.pairs for e in p.errors]
+            if trip.tour and (unknown := [o for o in res.outcomes if o.status == "source_error"]):
+                failures += [f"{o.query['origin']} to {o.query['dest']} {o.query['date']}: {o.error}" for o in unknown]
+                status = "partial"
             failures += [f"outbound {d}: {o.error}" for d, o in res.outbound_only if o.status == "source_error"]
             failures += [f"inbound {d}: {o.error}" for d, o in res.inbound_only if o.status == "source_error"]
             if any(o.status == "source_error" for _, o in res.outbound_only + res.inbound_only):
                 status = "partial"
             if any(p.status in (PairStatus.SOURCE_ERROR, PairStatus.PARTIAL) for p in res.pairs):
                 status = "partial"
-        if kind == "verify":
+        if kind == "verify" and trip.tour:
+            run_id = max(store.runs_for(trip), default=None)
+            if run_id is None:
+                store.finish_job(job_id, "failed", "no saved search to verify; run a search first")
+                return job_id
+        elif kind == "verify":
             got = evaluations_for_run(store, trip, paths)
             if not got:
                 store.finish_job(job_id, "failed", "no saved search to verify; run a search first")
@@ -612,7 +696,11 @@ def _run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: i
             else:
                 gate = make_gate(store, trip, now()) if trigger == "schedule" else None
                 oneway_gate = make_gate(store, trip, now(), oneway=True) if trigger == "schedule" else None
-                groups = one_way_evaluations(store, trip, paths, run_id)
+                if trip.tour:  # the total is confirmed only once every flight in it is
+                    groups = tour_evaluations(store, trip, paths)
+                    top = max(len(groups), 1)
+                else:
+                    groups = one_way_evaluations(store, trip, paths, run_id)
                 vs, c, skipped = verify_candidates(store, paths, trip, evals, run_id, top, allowed, f"{trigger}:{trip.name}",
                                                    client, gate=gate, oneway_groups=groups, oneway_gate=oneway_gate)
                 calls = c.calls
@@ -629,7 +717,8 @@ def _run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: i
                     status = "partial"
         if trip.monitor.alerts:
             n = notifier or notifier_for(paths)
-            sent = run_alerts(store, trip, [v for v in vs if len(v.offer.itineraries) == 2], beat, previous, failures, n, now())
+            deals = [] if trip.tour else [v for v in vs if len(v.offer.itineraries) == 2]
+            sent = run_alerts(store, trip, deals, beat, previous, failures, n, now())
             if sent:
                 parts.append("alert sent: " + "; ".join(a.title for a in sent))
         store.finish_job(job_id, status, "; ".join(parts) or "nothing to do", calls, run_id,
@@ -642,6 +731,9 @@ def _run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: i
 
 
 def _search_summary(res: TripSearchResult) -> str:
+    if res.trip.tour:
+        bad = sum(o.status == "source_error" for o in res.outcomes)
+        return f"{len(res.outcomes)} flight searches" + (f"; prices for {bad} of them couldn't be checked" if bad else "")
     best = min((p for p in res.pairs if p.best), key=lambda p: p.best.rank_cost, default=None)
     errors = sum(1 for p in res.pairs if p.status == PairStatus.SOURCE_ERROR)
     s = f"{len(res.pairs)} date pairs searched"

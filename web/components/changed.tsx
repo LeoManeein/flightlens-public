@@ -18,7 +18,7 @@ export function Changed({ field, className = "", children }: { field: string; cl
 }
 
 /** Scroll to a field and pulse it, opening the section it is in. A field that isn't shown right now falls back
- *  to what hides it: the date type, or the daily search switch. */
+ *  to what hides it: the date type, or how often it searches. */
 export function jumpTo(field: string) {
   // Two frames: on a phone the chat has to close before the form can scroll.
   requestAnimationFrame(() => requestAnimationFrame(() => {
