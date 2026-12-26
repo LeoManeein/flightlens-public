@@ -6,6 +6,8 @@ Flight search that ranks trips by what they really cost: the fare, the vacation 
 
 ![Trip results ranked by value, with prices confirmed at the airline shown apart from search prices](docs/screenshot.png)
 
+![A trip with three stops: the cheapest ways to spend the nights, and one flight opened to show its other choices and price history](docs/several-stops.png)
+
 ## What it does
 
 - **Searches every date pair** of a flexible trip, as round trips and as two separate one-ways.
