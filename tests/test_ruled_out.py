@@ -61,6 +61,8 @@ def test_stops_length_and_airlines_change_only_as_far_as_needed():
     assert explain(trip, max_stops=0)["fix"]["value"] == 1
     assert explain(trip, max_duration_hours=6)["fix"]["value"] == 8  # 7 h 15 min, rounded up
     assert explain(trip, exclude_carriers=["WS", "F9"])["fix"]["value"] == ["F9"]
+    assert explain(trip, only_carriers=["DL"])["fix"] | {"offer": 0} == {
+        "field": "prefs.only_carriers", "value": ["DL", "WS"], "fits": 1, "offer": 0, "needs_fare": False, "stay_hours": 49.8}
 
 
 def test_airport_rules_are_switched_not_blanked():

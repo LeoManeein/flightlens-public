@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, time
+from datetime import date, time, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -67,6 +67,45 @@ class DatePattern(_Model):
         return _weekday(v)
 
 
+class FlexDates(_Model):
+    """What someone asked for in flexible dates. What is searched is worked out from it (flexible.py): `DateSpec.pairs` for a length
+    of stay, `outbound_dates` for one way, and for weekends the patterns themselves."""
+
+    one_way: bool = False
+    nights: tuple[int, int] | None = None                    # stay at least and at most this long. None: weekends, or one way
+    months: list[str] = Field(default_factory=list)          # "2038-08". Without any, from DateSpec.start to end
+    around: date | None = None                               # with nights, in place of months: away on this day, or home that day
+    leave_on: list[str] = Field(default_factory=list)        # weekdays. None: any
+    home_on: list[str] = Field(default_factory=list)
+    skip_weeks: list[date] = Field(default_factory=list)     # weekends left out, by the Monday of their week
+    all: bool = False       # a friend's choice to pay for searching every one
+    estimate: bool = False  # too many to search in full. Only those chosen by price estimate are, and until then none
+
+    @field_validator("nights")
+    @classmethod
+    def _stay(cls, v: tuple[int, int] | None) -> tuple[int, int] | None:
+        if v and not 1 <= v[0] <= v[1] <= 90:
+            raise ValueError("a stay can be 1 to 90 nights")
+        return v
+
+    @field_validator("skip_weeks")
+    @classmethod
+    def _mondays(cls, v: list[date]) -> list[date]:
+        return sorted({d - timedelta(days=d.weekday()) for d in v})
+
+    @field_validator("months")
+    @classmethod
+    def _months(cls, v: list[str]) -> list[str]:
+        if len(v) > 6:
+            raise ValueError("choose at most 6 months")
+        return sorted({f"{date.fromisoformat(f'{m}-01'):%Y-%m}" for m in v})
+
+    @field_validator("leave_on", "home_on")
+    @classmethod
+    def _days(cls, v: list[str]) -> list[str]:
+        return sorted({_weekday(d) for d in v}, key=WEEKDAYS.index)
+
+
 class DateSpec(_Model):
     start: date | None = None
     end: date | None = None
@@ -74,6 +113,12 @@ class DateSpec(_Model):
     pairs: list[tuple[date, date]] = Field(default_factory=list)
     exclude_dates: list[date] = Field(default_factory=list)
     extend_through_holidays: bool = True   # also return on the last day off when a weekend touches a holiday
+    flex: FlexDates | None = None
+
+    @model_serializer(mode="wrap")
+    def _flex_only_when_set(self, handler):
+        """Left out while unset, so a version from before it can still read the trip after a rollback."""
+        return {k: v for k, v in handler(self).items() if k != "flex" or v is not None}
 
 
 class TripPrefs(_Model):
@@ -81,12 +126,22 @@ class TripPrefs(_Model):
     max_duration_hours: float | None = None
     carry_on_required: bool = True
     exclude_carriers: list[str] = Field(default_factory=list)
+    only_carriers: list[str] = Field(default_factory=list)  # every flight must be sold by one of these. Empty: any airline
     min_hours_at_destination: float | None = None   # landing → departing the destination
     same_home_airport: bool = False                 # fly home to the airport the trip left from
     other_city_home: bool = False                   # may land in one city and fly home from another
     # Ranking trade-offs (effective cost = price + PTO days × pto_day_cost − days there × extra_day_value)
     pto_day_cost: float = 150
     extra_day_value: float = 100
+
+    @model_serializer(mode="wrap")
+    def _airlines_only_when_set(self, handler):
+        """Left out while empty, so a version from before it (after a rollback, or an older home helper) can still read this."""
+        return {k: v for k, v in handler(self).items() if k != "only_carriers" or v}
+
+    def other_airlines(self, sellers: list[str]) -> list[str]:
+        """Those that aren't among the airlines the trip is limited to. A partner's plane counts as the airline that sells it."""
+        return [c for c in sellers if c not in self.only_carriers] if self.only_carriers else []
 
 
 class ReferenceObservation(_Model):
@@ -189,6 +244,9 @@ class TourConfig(_Model):
         return {k: v for k, v in handler(self).items() if k not in ("there", "between", "home") or getattr(self, k) != LegPrefs()}
 
 
+NAME_MAX = 80  # for new names (web/api.py, assistant.py). Not checked here, so trips saved with longer ones still load
+
+
 class TripConfig(_Model):
     name: str
     origin: str       # one airport or several: "JFK,LGA,EWR". One search covers them all
@@ -227,6 +285,12 @@ class TripConfig(_Model):
     @property
     def destinations(self) -> list[str]:
         return split_airports(self.destination)
+
+    @property
+    def one_way(self) -> bool:
+        """The trip only goes there. Its prices never compare with a round trip's."""
+        return bool(self.outbound_dates or self.dates.flex and self.dates.flex.one_way) and not (
+            self.tour or self.inbound_dates or self.dates.pairs or self.dates.patterns)
 
     @property
     def airports(self) -> list[str]:

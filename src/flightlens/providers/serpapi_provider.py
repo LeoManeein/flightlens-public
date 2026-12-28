@@ -8,14 +8,13 @@ flights that exist (docs/providers.md) and Fli couldn't answer either.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
 from datetime import date, datetime, timedelta
 from functools import cache
 
 from fli.models import Airline
 
 from flightlens.config import LegPrefs, TripPrefs
-from flightlens.filters import evaluate_itinerary
+from flightlens.filters import airlines_allowed, evaluate_itinerary
 from flightlens.models import CashOffer, Freshness, Itinerary, SearchOutcome, Segment, Ticketing
 from flightlens.verify.serpapi import WHOLE_LIST, SerpApiClient, SerpApiError, asked_at, flight_code, listed
 
@@ -66,9 +65,9 @@ def _offer(itineraries: list[Itinerary], price: float, observed_at: datetime) ->
 class SerpApiProvider:
     name = "serpapi"
 
-    def __init__(self, client: SerpApiClient, max_searches: int, exclude_carriers: Iterable[str] = ()):
+    def __init__(self, client: SerpApiClient, max_searches: int):
         """At most `max_searches` paid calls, however many the shared client still allows."""
-        self._client, self._stop_at, self._exclude = client, client.calls + max_searches, set(exclude_carriers)
+        self._client, self._stop_at = client, client.calls + max_searches
 
     def _ask(self, max_stops: int, needed: int = 1, **params) -> tuple[list[dict], datetime]:
         """Priced rows, asking once more past SerpApi's cache if the first answer is empty. The first page has every nonstop;
@@ -102,7 +101,7 @@ class SerpApiProvider:
             prefs = prefs or TripPrefs(max_stops=max_stops)
             fits = [(r, it) for r in rows if r.get("departure_token")
                     and not evaluate_itinerary(it := _itinerary(r), out_leg or LegPrefs(), prefs)
-                    and not self._exclude & set(it.carriers)]
+                    and airlines_allowed(it, prefs)]
             if not fits:
                 return SearchOutcome.success(self.name, "round_trip", query, [])
             row, out = min(fits, key=lambda f: f[0]["price"])

@@ -43,6 +43,10 @@ def evaluate_itinerary(it: Itinerary, leg: LegPrefs, prefs: TripPrefs) -> list[s
     return reasons
 
 
+def airlines_allowed(it: Itinerary, prefs: TripPrefs) -> bool:
+    return not set(prefs.exclude_carriers) & set(it.carriers) and not prefs.other_airlines(it.sellers)
+
+
 def evaluate_offer(offer: CashOffer, legs: list[LegPrefs], prefs: TripPrefs, rules: CarryOnRules,
                    cal: WorkCalendar | None = None) -> Evaluation:
     reasons: list[str] = []
@@ -65,6 +69,8 @@ def evaluate_offer(offer: CashOffer, legs: list[LegPrefs], prefs: TripPrefs, rul
     for c in offer.carriers:
         if c in prefs.exclude_carriers:
             reasons.append(f"excluded carrier {c}")
+    for c in prefs.other_airlines(list(dict.fromkeys(c for it in offer.itineraries for c in it.sellers))):
+        reasons.append(f"{c} isn't one of your airlines ({', '.join(prefs.only_carriers)})")
     carry_on = rules.for_offer(offer)
     blocked = prefs.carry_on_required and carry_on == CarryOn.EXCLUDED
     if blocked:

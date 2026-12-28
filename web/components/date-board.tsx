@@ -3,6 +3,7 @@ import { useRef, useState } from "react";
 import { Pill } from "@/components/kit";
 import { Pair } from "@/lib/api";
 import { day, money, monthDay, nights, weekday } from "@/lib/format";
+import { moveFocus } from "@/lib/grid-keys";
 import { notSearched } from "@/lib/jobs";
 import { daysOff, PAIR_TEXT, pairKey, pairState, range } from "@/lib/trips";
 
@@ -49,29 +50,16 @@ export function DateBoard({ pairs, current, top, never, onMove, onPick, hover }:
   const focusable = visible.some((p) => pairKey(p) === current) ? current : visible[0] && pairKey(visible[0]);
   const years = new Set(months.map((m) => m.slice(0, 4))).size > 1;
 
-  const move = (e: React.KeyboardEvent, from: HTMLElement) => {
-    const dir = { ArrowRight: [1, 0], ArrowLeft: [-1, 0], ArrowDown: [0, 1], ArrowUp: [0, -1] }[e.key];
-    if (!dir || !box.current) return;
-    e.preventDefault();
-    const a = from.getBoundingClientRect();
-    let best: HTMLElement | null = null, least = Infinity;
-    for (const el of box.current.querySelectorAll<HTMLElement>("[data-key]")) {
-      const b = el.getBoundingClientRect(), x = b.left - a.left, y = b.top - a.top;
-      const along = x * dir[0] + y * dir[1], across = Math.abs(x * dir[1]) + Math.abs(y * dir[0]);
-      if (el !== from && along > 4 && along + across * 4 < least) { least = along + across * 4; best = el; }
-    }
-    best?.focus();
-  };
-
   const cell = (p: Pair) => {
     const key = pairKey(p), state = never ? "new" : pairState(p);
-    const note = state === "priced" ? daysOff(p.pick!.pto_days) : notSearched(p.errors) ? PAIR_TEXT.new : PAIR_TEXT[state];
+    const note = state === "priced" ? daysOff(p.pick!.pto_days) : notSearched(p.errors) ? PAIR_TEXT.new
+      : state === "none" && p.status === "no_results" ? "None listed" : PAIR_TEXT[state];  // no flights at all isn’t “none fit your rules”
     return (
       <button key={key} type="button" data-key={key} className={`cell ${key === top ? "top" : ""} ${state === "priced" ? "" : "unpriced"}`}
-        aria-pressed={key === current} tabIndex={key === focusable ? 0 : -1}
+        style={{ "--nth": visible.indexOf(p) } as React.CSSProperties} aria-pressed={key === current} tabIndex={key === focusable ? 0 : -1}
         aria-label={`${range(p)}, ${state === "priced" ? `${money(p.pick!.price)}, ${note}${key === top ? ", first in this order" : ""}` : `${note}${state === "failed" ? ", price unknown" : ""}`}`}
         onPointerEnter={(e) => { if (hover && e.pointerType === "mouse") onMove(key); }}
-        onFocus={() => onMove(key)} onClick={() => onPick(key)} onKeyDown={(e) => move(e, e.currentTarget)}>
+        onFocus={() => onMove(key)} onClick={() => onPick(key)} onKeyDown={(e) => moveFocus(e, box.current)}>
         <span className={`cell-dates ${grid ? "" : "always"}`}>{monthDay(p.depart)} to {monthDay(p.ret)}</span>
         <span className="num">{state === "priced" ? money(p.pick!.price) : state === "failed" ? "?" : "–"}</span>
         <span className="cell-note">{note}</span>

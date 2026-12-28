@@ -12,7 +12,8 @@ from flightlens.models import hours_there
 # Every rule by its field in the trip, with the value that turns it off.
 LEG_RULES = {"depart_between": None, "arrive_between": None, "arrive_same_day": False}
 PREF_RULES = {"max_stops": 99, "max_duration_hours": None, "min_hours_at_destination": None, "same_home_airport": False,
-              "other_city_home": True, "exclude_carriers": [], "carry_on_required": False}
+              "other_city_home": True, "exclude_carriers": [], "only_carriers": [],
+              "carry_on_required": False}
 OFF = {**{f"{leg}.{rule}": off for leg in ("outbound", "return") for rule, off in LEG_RULES.items()},
        **{f"prefs.{rule}": off for rule, off in PREF_RULES.items()}}
 
@@ -58,6 +59,8 @@ def _loosened(field: str, e: Evaluation, prefs: TripPrefs):
         return math.ceil(max(i.duration_min for i in its) / 60)
     if field == "prefs.exclude_carriers":
         return [c for c in prefs.exclude_carriers if c not in e.offer.carriers]
+    if field == "prefs.only_carriers":
+        return prefs.only_carriers + prefs.other_airlines(list(dict.fromkeys(c for i in its for c in i.sellers)))
     return OFF[field]
 
 

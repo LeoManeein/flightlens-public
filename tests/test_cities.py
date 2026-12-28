@@ -305,3 +305,22 @@ def test_airport_prices_leave_out_dates_that_have_passed(env):  # noqa: F811
     res = c.get("/api/trips/t/results").json()
     assert len(res["pairs"]) == 2
     assert {x["code"]: x["price"] for x in res["leave_from"]} == {"JFK": 280, "LGA": 200, "EWR": 220}
+
+
+@pytest.mark.parametrize("code, city", [("ATH", "Athens"), ("BRU", "Brussels"), ("KUL", "Kuala Lumpur"), ("FLR", "Florence"),
+                                        ("VCE", "Venice"), ("PTY", "Panama City"), ("PBI", "West Palm Beach"), ("LIN", "Milan")])
+def test_an_airport_goes_by_the_city_it_serves(code, city):
+    """The source names the suburb it stands in ("Spata-Artemida"), or uses the local name, and then nobody finds it."""
+    assert place(code)["city"] == city
+    assert any(code in [a["code"] for a in c["airports"]] and c["name"] == city for c in cities())
+
+
+def test_cities_that_share_a_name_stay_apart():
+    assert same_city("PTY", "BLB") and not same_city("PTY", "ECP")
+    assert not same_city("ATH", "AHN") and not same_city("NAP", "APF")
+
+
+@pytest.mark.parametrize("city, main", [("Dubai", "DXB"), ("San Juan", "SJU"), ("Melbourne", "MEL"),
+                                        ("Panama City", "PTY"), ("Johannesburg", "JNB"), ("Warsaw", "WAW")])
+def test_the_main_airport_of_a_city_comes_first(city, main):
+    assert next(c for c in cities() if c["name"] == city)["airports"][0]["code"] == main

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from enum import StrEnum
+from functools import cached_property
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -101,6 +102,11 @@ class Itinerary(BaseModel):
         return out
 
     @property
+    def sellers(self) -> list[str]:
+        """The airlines whose flight numbers these are, whoever flies the plane."""
+        return list(dict.fromkeys(s.carrier for s in self.segments))
+
+    @cached_property  # a trip with several stops asks for it hundreds of thousands of times. `segments` never change
     def key(self) -> str:
         return "|".join(f"{s.code}@{s.depart:%Y-%m-%dT%H:%M}" for s in self.segments)
 
@@ -156,7 +162,7 @@ class CashOffer(BaseModel):
     seller_name: str | None = None
     booking_url: str | None = None
 
-    @property
+    @cached_property  # as above. A copy keeps it, so never give one other `itineraries`
     def key(self) -> str:
         return " || ".join(i.key for i in self.itineraries)
 

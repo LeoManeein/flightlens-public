@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import time
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -138,6 +139,7 @@ def test_the_form_saves_a_new_trip(page, size):
         page.get_by_role("option", name=city).first.click()
     page.get_by_label("Trip name").fill(name)
     page.get_by_label("Target price").fill("280")
+    page.get_by_role("button", name="Use exact dates").click()
     page.get_by_label("Leave no earlier than").fill("2038-02-05")
     page.get_by_label("Leave no later than").fill("2038-02-12")
     page.get_by_role("button", name="Nonstop", exact=True).click()
@@ -477,3 +479,314 @@ def test_flight_times_of_a_trip_with_several_stops(page, size):
     expect(page.locator(".price")).to_contain_text("$535")
     set_between("Any time")
     expect(page.locator(".price")).to_contain_text("$500")
+
+
+def change(page: Page, url: str, edit) -> None:
+    """Edits the server's answer to `url`."""
+    def answer(route):
+        response = route.fetch()
+        body = response.json()
+        edit(body)
+        route.fulfill(response=response, json=body)
+    page.route(url, answer)
+
+
+@pytest.mark.parametrize("width", [320, 390])
+def test_long_values_fit_a_phone(page, width):
+    page.set_viewport_size({"width": width, "height": 844})
+    name = "aleksandra_and_tomeks_10th_anniversary_with_both_families"
+
+    def longer(body):
+        for it in body["picked"]["flights"]:
+            it |= {"stops": 3, "via": ["ORD", "SEA", "LAX"], "duration_min": 2525, "carriers": ["EY", "6E"],
+                   "arrive": it["arrive"].replace("-15T", "-17T").replace("-17T2", "-18T2")}
+    change(page, "**/api/trips/denver-weekend", lambda t: t.update(origin="BOS,JFK"))
+    change(page, "**/denver-weekend/flights?*", longer)
+    change(page, "**/denver-weekend/results", lambda r: r["airport_names"].update(
+        BOS="Logan, Boston", DEN="Trivandrum, Thiruvananthapuram"))
+    change(page, "**/denver-weekend/history", lambda h: (h["runs"][0].update(started_at="2020-11-01T12:00:00Z"), h.update(quotes=[{
+        "id": 1, "depart": "2038-01-15", "ret": "2038-01-17", "price": 11020, "seller": name, "flights": None,
+        "created_at": "2038-01-01T12:00:00Z",
+        "note": "https://example.com/quotes/9f8e7d6c5b4a4c3d8e2f1a0b9c8d7e6f9f8e7d6c5b4a4c3d8e2f"}])))
+    page.goto("/trip?name=denver-weekend")
+    expect(page.get_by_text("Nov 1, 2020").first).to_be_visible()  # another year is named
+    page.get_by_text("Prices you saw yourself").click()
+    price, seller = page.locator(".offer-row .num").first, page.locator(".offer-row p").first
+    expect(price).to_have_text("$11,020")
+    assert price.evaluate("e => { const r = document.createRange(); r.selectNodeContents(e); return r.getBoundingClientRect().right }") \
+        < seller.bounding_box()["x"]
+    fits(page)
+    page.get_by_role("button", name="View flights").click()
+    leg = page.locator(".leg").first
+    expect(leg).to_contain_text("Etihad, IndiGo")
+    expect(leg.get_by_text("3 stops, ORD, SEA, LAX")).to_be_visible()
+    length, line = leg.locator(".phone").bounding_box(), leg.locator(".stops-text").bounding_box()
+    assert line["y"] - 2 <= length["y"] <= line["y"] + line["height"], "the length of the flight isn't in the line with its stops"
+    # No two pieces of text in the leg cover each other.
+    assert leg.evaluate("""leg => {
+        const boxes = [], walk = document.createTreeWalker(leg, NodeFilter.SHOW_TEXT);
+        while (walk.nextNode()) {
+            const r = document.createRange();
+            r.selectNodeContents(walk.currentNode);
+            for (const b of r.getClientRects()) if (b.width > 1) boxes.push([walk.currentNode.data, b]);
+        }
+        return boxes.flatMap(([a, x], i) => boxes.slice(i + 1).filter(([, y]) =>
+            Math.min(x.right, y.right) - Math.max(x.left, y.left) > 1
+            && Math.min(x.bottom, y.bottom) - Math.max(x.top, y.top) > 6).map(([b]) => [a, b]));
+    }""") == []
+    fits(page)
+
+    page.unroute("**/api/trips/denver-weekend")
+    change(page, "**/api/trips/denver-weekend", lambda t: t.update(name=name))
+    page.reload()
+    expect(page.get_by_text(name).first).to_be_visible()
+    fits(page)
+
+
+def test_dates_without_flights_never_say_that_none_fit(page):
+    def empty(body):
+        for p in body["pairs"]:
+            p |= {"status": "no_results", "errors": [], "options": [], "needs_fare": [], "rejected": [], "pick": None, "ruled_out": None}
+    change(page, "**/denver-weekend/results", empty)
+    page.goto("/trip?name=denver-weekend")
+    expect(page.get_by_role("heading", name="No flights listed for these dates.")).to_be_visible()
+    dates = page.get_by_role("group", name="Dates")
+    expect(dates.get_by_text("None listed")).to_have_count(3)
+    expect(dates).not_to_contain_text("Nothing fits")
+
+
+@WIDTHS
+def test_dates_are_in_order_on_a_phone_and_in_rows_on_a_desktop(page, size):
+    """The labels of the rows ("Back Monday") only show on a wide screen, so without them the dates must run in order."""
+    page.set_viewport_size(size)
+    change(page, "**/denver-weekend/results", lambda r: r["pairs"].extend(
+        [p | {"ret": p["ret"][:-2] + str(int(p["ret"][-2:]) + 1)} for p in r["pairs"]]))
+    page.goto("/trip?name=denver-weekend")
+    cells = page.get_by_role("group", name="Dates").get_by_role("button")
+    expect(cells).to_have_count(6)
+    seen = cells.evaluate_all("""all => all.map(e => [e.getBoundingClientRect(), e.dataset.key])
+        .sort(([a], [b]) => a.top - b.top || a.left - b.left).map(([, key]) => key)""")
+    days = ["2038-01-08|2038-01-10", "2038-01-15|2038-01-17", "2038-01-22|2038-01-24"]
+    later = ["2038-01-08|2038-01-11", "2038-01-15|2038-01-18", "2038-01-22|2038-01-25"]
+    assert seen == (days + later if size == DESKTOP else sorted(days + later))
+
+
+def covered(page: Page, selector: str) -> list:
+    """Pieces of text inside each of these elements that cover each other, or stick out of it."""
+    return page.locator(selector).evaluate_all("""all => all.flatMap(e => {
+        const boxes = [], box = e.getBoundingClientRect(), walk = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
+        while (walk.nextNode()) {
+            const r = document.createRange();
+            if (walk.currentNode.parentElement.closest('.sr-only')) continue;
+            r.selectNodeContents(walk.currentNode);
+            for (const b of r.getClientRects()) if (b.width > 1) boxes.push([walk.currentNode.data, b]);
+        }
+        return boxes.filter(([, b]) => b.right > box.right + 1).map(([a]) => a).concat(boxes.flatMap(([a, x], i) => boxes.slice(i + 1)
+            .filter(([, y]) => Math.min(x.right, y.right) - Math.max(x.left, y.left) > 1
+                && Math.min(x.bottom, y.bottom) - Math.max(x.top, y.top) > 6)
+            .map(([b]) => `${a} / ${b}`)));
+    })""")
+
+
+@pytest.mark.parametrize("width", [320, 390, 1280])
+def test_long_trip_names_fit_the_overview_and_activity(page, width):
+    page.set_viewport_size({"width": width, "height": 844})
+    name = "aleksandra_and_tomeks_10th_anniversary_with_both_families_2038"
+
+    def longer(trips):
+        next(t for t in trips if t["trip"]["name"] == "denver-weekend")["trip"]["name"] = name
+
+    def run(body):
+        body["runs"] = [r | {"trip": name, "alerts": [f"↓ {name}: watched flights dropped $300"]} for r in body["runs"]]
+        body["upcoming"] = [{"id": f"{i}", "trip": name if i < 1 else f"trip-{i}", "next_run": f"2038-01-{i + 1:02}T07:00:00Z",
+                             "waiting_until": None, "paid_limit": 0, "trip_limit": 0} for i in range(9)]
+    change(page, "**/api/trips", longer)
+    change(page, "**/api/jobs?*", run)
+    page.goto("/")
+    expect(page.locator(".trip-row", has_text=name)).to_be_visible()
+    fits(page)
+    assert covered(page, ".trip-row") == [] and covered(page, ".foot") == []
+    page.goto("/monitor")
+    page.locator(".run summary").first.click()
+    expect(page.get_by_role("link", name=f"Open {name}").first).to_be_visible()
+    fits(page)
+    later = page.get_by_text(re.compile("^Then trip-"))
+    expect(later).to_have_count(5)
+    page.get_by_role("button", name="Show 3 more").click()
+    expect(later).to_have_count(8)
+
+
+def test_a_search_that_listed_nothing_is_not_blamed_on_the_rules(page):
+    def empty(trips):
+        t = next(t for t in trips if t["trip"]["name"] == "denver-weekend")
+        t |= {"best": None, "none_listed": True, "dates": {"total": 3, "failed": 0}, "one_way": {"total": 0, "failed": 0, "price": None}}
+    change(page, "**/api/trips", empty)
+    page.goto("/")
+    row = page.locator(".trip-row", has_text="denver-weekend")
+    row.click()
+    expect(row).to_contain_text("No flights listed")
+    expect(page.get_by_text("The search worked and listed no flights.")).to_be_visible()
+
+
+@pytest.mark.parametrize("width", [320, 390])
+def test_the_form_of_a_trip_with_several_stops_fits_a_phone(page, width):
+    page.set_viewport_size({"width": width, "height": 844})
+    change(page, "**/api/trips/west-coast", lambda t: (t.update(target_price=24999.99), t["tour"]["places"][0].update(place="TRV")))
+    page.goto("/edit?name=west-coast")
+    city = page.get_by_role("combobox", name="Stop 1")
+    expect(city).to_have_value("Thiruvananthapuram")
+    assert city.evaluate("e => e.scrollWidth <= e.clientWidth"), "the city's name is cut off"
+    expect(page.locator(".save-bar")).to_contain_text("target $24,999.99")
+    assert covered(page, ".stop") == [] and covered(page, ".four .pill") == [] and covered(page, ".ticks") == []
+    fits(page)
+
+
+def test_two_trips_that_start_in_the_same_city_go_by_their_own_names(page):
+    def run(body):
+        if body["runs"]:  # the list of alerts has none
+            one = body["runs"][0] | {"status": "ok", "city": "Denver"}
+            several = {"tour": True, "cities": ["Denver", "Seattle", "Miami"]}
+            body["runs"] = [one | {"id": 901, "trip": "ski", "tour": False}, one | {"id": 902, "trip": "tour"} | several]
+        body["upcoming"] = [{"id": t, "trip": t, "next_run": "2038-01-01T07:00:00Z", "waiting_until": None, "paid_limit": 0,
+                             "trip_limit": 0} for t in ("ski", "tour")]
+    change(page, "**/api/jobs?*", run)
+    page.goto("/monitor")
+    expect(page.get_by_label("What runs next")).to_contain_text("ski and tour. No paid checks.")
+    expect(page.locator(".run").filter(has_text="Denver and 2 more stops").first).to_be_visible()
+
+
+def test_the_first_and_last_day_show_their_year_on_a_small_phone(page):
+    page.set_viewport_size({"width": 320, "height": 700})
+    page.goto("/edit?name=denver-weekend")
+    page.get_by_role("button", name="I’m flexible").click()
+    for name in ("Leave no earlier than", "Leave no later than"):
+        assert page.get_by_label(name).bounding_box()["width"] > 130
+
+
+def new_trip(page, name: str) -> None:
+    page.goto("/edit")
+    for side, city in (("From", "Boston"), ("To", "Denver")):
+        page.get_by_role("combobox", name=side, exact=True).fill(city)
+        page.get_by_role("option", name=city).first.click()
+    page.get_by_label("Trip name").fill(name)
+
+
+@WIDTHS
+def test_two_weeks_are_chosen_from_price_estimates(page, size):
+    page.set_viewport_size(size)
+    asked = []
+
+    def estimates(route):
+        """In place of Google's price calendar: a trip a day, the 5th unknown, dearer each day. The five best are ours."""
+        asked.append(route.request.post_data_json)
+        days = [date(2038, 8, d) for d in range(1, 32)]
+        trips = [{"depart": f"{d}", "ret": f"{d + timedelta(14)}", "price": None if d.day == 5 else 400 + 10 * d.day,
+                  "days_off": [10, 10 if d.weekday() > 4 else 11]} for d in days]
+        route.fulfill(json={"at": datetime.now().isoformat(), "failed": 0, "origin": None, "destination": None, "used": 1, "prices": trips})
+    page.context.route("**/api/price-estimates", estimates)
+    name = f"two-weeks-{size['width']}"
+    new_trip(page, name)
+    expect(page.get_by_role("heading", name="Time in Denver")).to_be_visible()  # weekends only
+    page.get_by_role("button", name=re.compile("^2 weeks")).click()
+    expect(page.get_by_role("heading", name="Time in Denver")).to_have_count(0)
+    page.get_by_role("button", name="Change the fewest and most nights").click()
+    expect(page.get_by_label("Stay at least, in nights")).to_have_value("14")
+    page.get_by_role("button", name=re.compile("^2 weeks")).click()
+    page.get_by_role("button", name="Use exact dates").click()
+    page.get_by_label("Leave no earlier than").fill("2038-08-01")
+    page.get_by_label("Leave no later than").fill("2038-08-31")
+    page.get_by_role("button", name="Show price estimates, 1 paid search").click()
+
+    calendar = page.get_by_role("group", name="Price estimates")
+    expect(page.get_by_text("Choosing days here is free.")).to_be_visible()
+    expect(calendar.locator("[aria-pressed=true]")).to_have_count(5)
+    expect(calendar.get_by_role("button", name="Thu, Aug 5 to Thu, Aug 19, no estimate")).to_be_visible()
+    calendar.get_by_role("button", name=re.compile("Tue, Aug 10 to Tue, Aug 24, about")).click()
+    fits(page)
+    page.get_by_role("button", name="Save trip").click()
+    page.wait_for_url(f"**/trip?name={name}")
+    expect(page.get_by_role("group", name="Dates").get_by_role("button")).to_have_count(6)
+    assert len(asked) == 1  # choosing asked for nothing more
+    page.get_by_role("link", name="Edit trip").click()
+    expect(page.get_by_role("button", name=re.compile("^2 weeks"))).to_have_attribute("aria-pressed", "true")
+
+
+@WIDTHS
+def test_a_one_way_trip(page, size):
+    page.set_viewport_size(size)
+    name = f"one-way-{size['width']}"
+    new_trip(page, name)
+    page.get_by_role("button", name="One way", exact=True).click()
+    expect(page.get_by_text("Target price, one way")).to_be_visible()
+    expect(page.get_by_text("Flight home")).to_have_count(0)
+    page.get_by_role("button", name="I know my dates").click()
+    page.get_by_label("Leave", exact=True).fill("2038-02-09")
+    page.get_by_role("button", name="Add another day").click()
+    page.get_by_label("Leave", exact=True).nth(1).fill("2038-02-11")
+    fits(page)
+    page.get_by_role("button", name="Save trip").click()
+    page.wait_for_url(f"**/trip?name={name}")
+    expect(page.get_by_role("group", name="Days").get_by_role("button")).to_have_count(2)
+    expect(page.get_by_role("group", name="Days")).to_contain_text("Not searched")
+    fits(page)
+    page.get_by_role("link", name="Edit trip").click()
+    expect(page.get_by_role("button", name="One way", exact=True)).to_have_attribute("aria-pressed", "true")
+    expect(page.get_by_label("Leave", exact=True)).to_have_count(2)
+
+
+@WIDTHS
+def test_a_trip_that_makes_the_most_of_a_holiday(page, size):
+    """Every trip of 4 to 9 nights that is away on it or flies home that day, all searched for nothing."""
+    page.set_viewport_size(size)
+    name = f"holiday-{size['width']}"
+    new_trip(page, name)
+    pick = page.get_by_label("Around a holiday")
+    expect(pick.locator("option", has_text="Presidents")).to_have_count(1)  # the list has loaded
+    pick.select_option(index=pick.locator("option").count() - 1)
+    expect(page.get_by_text("39 trips, all searched in full")).to_be_visible()
+    expect(page.get_by_text("Searching is free.")).to_be_visible()
+    expect(page.get_by_text(re.compile("Leaving after 6 PM takes no day off"))).to_be_visible()
+    fits(page)
+    page.get_by_role("button", name="Save trip").click()
+    page.wait_for_url(f"**/trip?name={name}")
+    expect(page.get_by_role("group", name="Dates").get_by_role("button").first).to_be_visible()
+    fits(page)
+    page.get_by_role("link", name="Edit trip").click()
+    expect(page.get_by_text("39 trips, all searched in full")).to_be_visible()
+    page.get_by_role("button", name="Choose months").click()
+    expect(page.get_by_role("group", name="Months you could leave in")).to_be_visible()
+
+
+@pytest.mark.parametrize("other", ["Weekend", "One way"])
+def test_a_holiday_is_dropped_with_the_length_of_stay(page, other):
+    """It stayed in the form, which then said every day was searched, while the saved trip had no days."""
+    new_trip(page, f"dropped-{other[:3].lower()}")
+    pick = page.get_by_label("Around a holiday")
+    expect(pick.locator("option", has_text="Presidents")).to_have_count(1)
+    pick.select_option(index=pick.locator("option").count() - 1)
+    expect(page.get_by_text("39 trips, all searched in full")).to_be_visible()
+    page.get_by_role("button", name=other, exact=True).click()
+    expect(page.get_by_text("Choose at least one month.")).to_be_visible()
+    expect(page.get_by_role("group", name="Months you could leave in")).to_be_visible()
+
+
+def test_the_price_calendar_fits_the_smallest_phone(page):
+    """Two weeks take "10–11" days off, and a fare can have five digits."""
+    page.set_viewport_size({"width": 320, "height": 800})
+
+    def estimates(route):
+        days = [date(2038, 8, d) for d in range(1, 32)]
+        route.fulfill(json={"at": datetime.now().isoformat(), "failed": 0, "origin": None, "destination": None, "used": 1, "prices": [
+            {"depart": f"{d}", "ret": f"{d + timedelta(14)}", "price": 1284 + 700 * d.day, "days_off": [10, 11]} for d in days]})
+    page.context.route("**/api/price-estimates", estimates)
+    new_trip(page, "small-calendar")
+    page.get_by_role("button", name=re.compile("^2 weeks")).click()
+    page.get_by_role("button", name="Use exact dates").click()
+    page.get_by_label("Leave no earlier than").fill("2038-08-01")
+    page.get_by_label("Leave no later than").fill("2038-08-31")
+    page.get_by_role("button", name="Show price estimates, 1 paid search").click()
+    calendar = page.get_by_role("group", name="Price estimates")
+    expect(calendar.get_by_role("button")).to_have_count(31)
+    assert calendar.evaluate("""e => [...e.querySelectorAll('button.d')].filter(d => d.scrollWidth > d.clientWidth)
+        .map(d => `${d.innerText.replaceAll('\\n', ' ')}: ${d.scrollWidth} in ${d.clientWidth}`)""") == []
+    fits(page)

@@ -6,23 +6,27 @@ import { AirportPicker, useCities } from "@/components/airport-picker";
 import { Changed, ChangesContext, ChangeStrip, jumpTo } from "@/components/changed";
 import { FlightTime, TimeThere } from "@/components/flight-times";
 import { HowOften } from "@/components/how-often";
-import { Check, Dollars, Remove, Section, SkipAirlines, ValueChips } from "@/components/form-controls";
+import { AirlineChips, Check, Dollars, Remove, Section, ValueChips } from "@/components/form-controls";
+import { FlexibleDates } from "@/components/flexible-dates";
 import { Button, Choices, Field, Pill } from "@/components/kit";
+import { bestOf, PriceCalendar, tripKey } from "@/components/price-calendar";
 import { emptyPlace, StopsEditor, typed, useTourPlan } from "@/components/stops-editor";
 import { Invitation, TripAssistant } from "@/components/trip-assistant";
-import { DatePreview, TripDates, useTripDates } from "@/components/trip-dates";
+import { DatePreview, FlexBox, TripDates, useTripDates } from "@/components/trip-dates";
 import { cityOf, codesOf, either } from "@/lib/airports";
-import { api, AssistantStatus, problems, TourPlan, Trip } from "@/lib/api";
-import { list, plural, windowText } from "@/lib/format";
+import { api, AssistantStatus, Estimates, FlexTrip, problems, TourPlan, Trip } from "@/lib/api";
+import { day, exactMoney, list, grouped, nights, plural, windowText } from "@/lib/format";
+import { paidSearches } from "@/lib/jobs";
 import { useMe } from "@/lib/me";
 import { morph } from "@/lib/morph";
-import { activeDates, ANY_TIME, Change, DateMode, FormState, inForm, show, TOUR_FLIGHTS, withTimes } from "@/lib/trip-fields";
+import { activeDates, ANY_TIME, Change, DateMode, flexOf, FormState, inForm, show, toForm, TOUR_FLIGHTS } from "@/lib/trip-fields";
 import { everyText, whenRuns, WINDOWS, windowOf } from "@/lib/search-times";
-import { stopsRule } from "@/lib/trips";
+import { stopsName, stopsRule } from "@/lib/trips";
 
-const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
-type Shape = Trip["dates"]["patterns"][number];
-const SHAPES: Shape[] = [["fri", "sun"], ["fri", "mon"], ["thu", "sun"], ["thu", "mon"], ["sat", "mon"]].map(([d, r]) => ({ depart: d, return: r }));
+type Weights = Pick<Trip["prefs"], "pto_day_cost" | "extra_day_value">;
+const WEIGHED = 21;  // nights. Longer stays start out ranked by price alone
+const LONG = 31;  // nights. Over this the free search lists too few round trips (dates.LONG_NIGHTS)
+const isLong = ([a, b]: string[]) => !!a && !!b && nights({ depart: a, ret: b }) > LONG;
 
 const blank = (): Trip => ({
   name: "", origin: "", destination: "", outbound_dates: [], inbound_dates: [], target_price: null, reference_observations: [], watch: [],
@@ -35,7 +39,6 @@ const blank = (): Trip => ({
     recheck_after_days: 3, recheck_price_move: 10, alerts: true, alert_min_drop: 15 },
 });
 
-const cap = (s: string) => s[0].toUpperCase() + s.slice(1);
 const num = (s: string) => (s ? Number(s) : null);
 
 /** Keyed by trip, so neither the form nor the chat carries over from another trip. */
@@ -54,7 +57,6 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
   const [errors, setErrors] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);  // asked to delete, waiting for the second click
-  const usesPairs = (trip?.dates.pairs.length ?? 0) > 0 && !(trip?.dates.patterns.length);
   const [mode, setMode] = useState<DateMode>("patterns");
 
   const [chatOpen, setChatOpen] = useState(false), [chatClosed, setChatClosed] = useState(false);  // closed: after it was open
@@ -68,21 +70,30 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
   useLayoutEffect(() => { live.current = trip && { ...trip, name: newName, date_mode: mode }; }, [trip, newName, mode]);
 
   useEffect(() => {
-    if (!name) api<{ new_trip: Trip }>("/api/settings/defaults").then((r) => setTrip(r.new_trip)).catch(() => setTrip(blank()));
+    const open = (t: Trip) => { const f = toForm(t); setTrip(f.trip); setMode(f.mode); return f.trip; };
+    if (!name) api<{ new_trip: Trip }>("/api/settings/defaults").then((r) => open(r.new_trip)).catch(() => open(blank()));
     if (name) api<Trip>(`/api/trips/${encodeURIComponent(name)}`).then((t) => {
-      setTrip(t.tour ? { ...t, tour: withTimes(t.tour) } : t);
-      setMode(t.dates.pairs.length && !t.dates.patterns.length ? "pairs" : "patterns");
+      const asked = open(t);
+      if (t.dates.flex?.estimate && !t.tour) api<Estimates | null>(`/api/trips/${encodeURIComponent(name)}/price-estimates`)
+        .then((got) => got && setGuided({ got, asked: estimateKey(asked) })).catch(() => {});  // the form works without: they can be asked for again
     }).catch(() => setErrors(["This trip couldn’t be loaded. It may have been renamed or deleted."]));
   }, [name]);
+
+  // Price estimates, what they were asked about, and what happened while choosing from them.
+  const [guided, setGuided] = useState<{ got: Estimates; asked: string } | null>(null);
+  const [loading, setLoading] = useState(false), [guideProblem, setGuideProblem] = useState<string | null>(null), [note, setNote] = useState<string | null>(null);
+  const weights = useRef<Weights | null>(null);  // what a day off was worth before a very long stay turned it off
+  const kinds = useRef<Record<string, Pick<Trip, "outbound_dates" | "inbound_dates"> & { pairs: [string, string][] }>>({});  // the dates of the other kind of trip, to come back to
 
   const loaded = !!trip;
   useEffect(() => { if (loaded && at) jumpTo(at); }, [loaded, at]);
 
   const form: FormState | null = trip && { ...trip, name: newName, date_mode: mode };
   const dates = form && activeDates(form);
-  const pairs = (dates?.pairs ?? []).filter(([a, b]) => a && b && a <= b);
-  const datesDone = !!dates && (mode === "patterns" ? !!(dates.start && dates.end && dates.patterns.length) : pairs.length > 0);
-  const preview = useTripDates(datesDone ? { ...dates, pairs } : null);
+  const pairs = (dates?.dates.pairs ?? []).filter(([a, b]) => a && b && a <= b);
+  const flexible = mode === "patterns", one = !!trip && flexOf(trip).one_way;
+  const picks: FlexTrip[] = !dates ? [] : one ? dates.outbound_dates.map((depart) => ({ depart, ret: null })) : pairs.map(([depart, ret]) => ({ depart, ret }));
+  const preview = useTripDates(!dates || trip?.tour ? null : flexible ? dates.dates : pairs.length && !one ? { ...dates.dates, pairs } : null, picks.map((t) => [t.depart, t.ret ?? t.depart]));
 
   const { plan, retry } = useTourPlan(trip?.origin ?? "", trip?.tour ?? null);
   const cities = useCities();
@@ -98,24 +109,98 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
     if (!next.tour === !trip.tour) apply(); else morph(apply);
   };
 
+  const flex = flexOf(trip), weekends = !one && !flex.nights, known = flexible ? preview.plan ?? preview.was : null;
+  const guide = guided?.got ?? null, stale = !!guided && guided.asked !== estimateKey(trip);
+  const datesDone = flexible ? !known?.problem : picks.length > 0;
+  const exactTrips = flexible ? [] : picks;
+  // What each search looks at. With too many dates and nothing chosen yet, the first search chooses.
+  const searched: FlexTrip[] | null = !flexible ? picks : known?.direct ? known.trips ?? [] : picks.length ? picks : null;
+  const perRun = searched ? paidFor(searched, friend) : (flex.nights?.[1] ?? 0) > LONG ? 2 * (known?.automatic ?? 0) : 0;
+  const refresh = known && !known.direct ? known.estimate_paid : 0;
+  const weighs = trip.prefs.pto_day_cost > 0 || trip.prefs.extra_day_value > 0;
+  /** With or without days off and time there in the ranking. Turned on again, they are worth what they were. */
+  const weigh = (on: boolean): Weights => {
+    if (!on && weighs) weights.current = { pto_day_cost: trip.prefs.pto_day_cost, extra_day_value: trip.prefs.extra_day_value };
+    const { pto_day_cost, extra_day_value } = blank().prefs;
+    return on ? weights.current ?? { pto_day_cost, extra_day_value } : { pto_day_cost: 0, extra_day_value: 0 };
+  };
+  const veryLong = (n?: [number, number] | null) => (n?.[1] ?? 0) > WEIGHED;
+  const weighed = veryLong(flex.nights) && !weighs ? { ...trip.prefs, ...weigh(true) } : trip.prefs;  // for another kind of dates
+  const best = guide && known ? bestOf(guide.prices, trip.prefs, known.automatic) : [];
+
+  const chosenIn = (t: Trip, list: FlexTrip[]): Trip => (one ? { ...t, outbound_dates: list.map((p) => p.depart).sort() }
+    : { ...t, dates: { ...t.dates, pairs: list.map((p): [string, string] => [p.depart, p.ret!]).sort((a, b) => a.join().localeCompare(b.join())) } });
+  const setPicks = (list: FlexTrip[]) => setTrip(chosenIn(trip, list));
+  const toggle = (t: Estimates["prices"][number]) => {
+    const key = tripKey(t), most = known?.cap ?? 0, price = new Map(guide?.prices.map((p) => [tripKey(p), p.price ?? 0]));
+    setNote(null);
+    if (picks.some((p) => tripKey(p) === key)) return setPicks(picks.filter((p) => tripKey(p) !== key));
+    if (picks.length < most) return setPicks([...picks, t]);
+    const ours = new Set(best.map(tripKey)), priciest = picks.filter((p) => ours.has(tripKey(p))).sort((a, b) => price.get(tripKey(b))! - price.get(tripKey(a))!)[0];
+    if (!priciest) return setNote(`You can search up to ${plural(most, one ? "day" : "trip")}. Remove one to add ${day(t.depart)}.`);
+    setPicks([...picks.filter((p) => p !== priciest), t]);
+    setNote(`Added ${day(t.depart)} in place of ${day(priciest.depart)}, the priciest we had picked for you.`);
+  };
+  const loadEstimates = async () => {
+    if (!trip.origin || !trip.destination) return setGuideProblem("Choose where from and where to first.");
+    const asked = estimateKey(trip), before = new Set(best.map(tripKey));
+    setLoading(true); setGuideProblem(null); setNote(null);
+    try {
+      const got = await api<Estimates>("/api/price-estimates", { method: "POST", body: JSON.stringify(toSave(savedName ?? "")) });
+      const listed = new Set(got.prices.map(tripKey)), mine = picks.filter((p) => !before.has(tripKey(p)) && listed.has(tripKey(p)));  // chosen by hand, so kept
+      const added = bestOf(got.prices, trip.prefs, known?.automatic ?? 0).filter((p) => !mine.some((m) => tripKey(m) === tripKey(p))).slice(0, Math.max(0, (known?.automatic ?? 0) - mine.length));
+      setGuided({ got, asked });
+      setTrip((now) => now && (estimateKey(now) === asked ? chosenIn(now, [...mine, ...added]) : now));
+    } catch (e) { setGuideProblem(problems(e)[0]); } finally { setLoading(false); }
+  };
+  const setOne = (next: boolean) => {
+    if (next === one) return;
+    kinds.current[String(one)] = { pairs: trip.dates.pairs, outbound_dates: trip.outbound_dates, inbound_dates: trip.inbound_dates };
+    const { pairs: kept, ...days } = kinds.current[String(next)] ?? { outbound_dates: next && !flexible ? trip.dates.pairs.map(([a]) => a) : [], inbound_dates: [], pairs: !next && !flexible ? trip.outbound_dates.map((d): [string, string] => [d, ""]) : [] };
+    const empty = !flexible && (next ? !days.outbound_dates.length && { outbound_dates: [""] } : !kept.length && { pairs: [["", ""]] as [string, string][] });
+    const { pairs: row, ...first } = { pairs: kept, ...days, ...empty };
+    set({ ...first, dates: { ...trip.dates, pairs: row, flex: { ...flex, one_way: next, around: next ? null : flex.around } } });  // a holiday goes with a length of stay
+  };
+  /** Long trips cost paid searches every time, so they start out searched once a week. */
+  const changeDates = (patch: Partial<Trip["dates"]>) => {
+    const long = (n?: [number, number] | null) => (n?.[1] ?? 0) > LONG, weekly = !friend && trip.monitor.enabled && !trip.monitor.weekday && long(patch.flex?.nights) && !long(flex.nights);
+    const goes = veryLong(patch.flex?.nights), switches = !!patch.flex?.nights && goes !== veryLong(flex.nights) && goes === weighs;  // days off hardly decide between very long stays
+    const fixed = patch.flex?.nights && trip.prefs.min_hours_at_destination != null;  // a length of stay already says how long
+    set({ dates: { ...trip.dates, ...patch }, ...((fixed || switches) && { prefs: { ...trip.prefs, ...(fixed && { min_hours_at_destination: null }), ...(switches && weigh(!goes)) } }), ...(weekly && { monitor: { ...trip.monitor, weekday: "tue" } }) });
+  };
+
   const highlighted = lastChanges.filter((c) => inForm(form, c));
-  const reversed = dates.pairs.some(([a, b]) => a && b && b < a);
-  const oneWay = [...(trip.outbound_dates ?? []), ...(trip.inbound_dates ?? [])].filter(Boolean).length;
+  const reversed = !flexible && dates.dates.pairs.some(([a, b]) => a && b && b < a);
+  const oneWay = one ? 0 : dates.outbound_dates.length + dates.inbound_dates.length;  // beside round trips
+  const nonePicked = flexible && !!guide && !stale && !!known && !known.problem && !known.direct && !picks.length;
   const tour = trip.tour ?? null, bookable = !!plan && !plan.problem;
   // Only flights that are searched have times. In any order, any of the stops can be the first.
   const flying = tour?.places.map((p) => p.by === "fly") ?? [];
   const flown = tour ? TOUR_FLIGHTS.filter(([part]) => part === "home" ? tour.home_by === "fly" : part === "there" ? flying[0] || (tour.any_order && flying.some(Boolean)) : flying.slice(tour.any_order ? 0 : 1).some(Boolean)) : [];
   const homes = codesOf(trip.origin), both = tour ? [] : homes.filter((c) => codesOf(trip.destination).includes(c));
+  const stops = tour ? tour.places.map((p) => cityOf(cities, codesOf(p.place)[0])?.name ?? (either(p.place) || "?")) : [];
   const towns = [...new Set(codesOf(trip.destination).map((c) => cityOf(cities, c)?.name ?? c))];
   const missing = tour ? [!trip.origin && "where from", tour.places.some((p) => !p.place) && "a city for every stop", !(typed(tour.leave) && typed(tour.back)) && "the days you leave and fly home", !newName && "a trip name"].filter((m) => m !== false)
-    : [!trip.origin && "where from", !trip.destination && "where to", both.length > 0 && `different airports to leave from and go to (${both.join(", ")} is in both)`, !newName && "a trip name", reversed ? "a return date after you leave" : !datesDone && !oneWay && "dates"].filter((m) => m !== false);
+    : [!trip.origin && "where from", !trip.destination && "where to", both.length > 0 && `different airports to leave from and go to (${both.join(", ")} is in both)`, !newName && "a trip name", reversed ? "a return date after you leave" : !datesDone && !oneWay ? "dates" : nonePicked && `at least one ${one ? "day" : "trip"} to search`].filter((m) => m !== false);
   const ready = !missing.length;
+  const only = trip.prefs.only_carriers ?? [];
   const part = windowOf(trip.monitor.times);
   const runs = trip.monitor.times.filter(Boolean).length;
+  const daily = 30 * runs * perRun + 5 * refresh, eachWeek = runs * perRun + refresh;
+  const monthly = trip.monitor.weekday ? `about ${4 * eachWeek} to ${paidSearches(5 * eachWeek)}` : `up to about ${paidSearches(daily)}`;
   const scheduled = trip.monitor.enabled || highlighted.some((c) => SCHEDULE.includes(c.field));
 
   // What a saved trip with one stop has that a list of stops replaces. Still here until it is saved.
   const watching = trip.watch.length, replaces = !!tour && !!savedName && !!(trip.dates.pairs.length || trip.dates.patterns.length || oneWay || watching);
+
+  function toSave(name: string): Trip {
+    return {
+      ...trip!, ...dates!, name,
+      ...(tour ? { destination: tour.places[0].place, dates: { ...dates!.dates, flex: null } }
+        : one && { return: ANY_TIME, prefs: { ...trip!.prefs, min_hours_at_destination: null } }),  // nothing of the way home
+      monitor: { ...trip!.monitor, times: trip!.monitor.times.filter(Boolean) },
+    };
+  }
 
   const addStop = () => {
     const [leave, back] = pairs[0] ?? ["", ""];
@@ -125,16 +210,7 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
 
   const save = async () => {
     setSaving(true); setErrors([]);
-    const target = (newName || trip.name).trim().toLowerCase().replace(/\s+/g, "-");
-    const body: Trip = {
-      ...trip,
-      name: target,
-      outbound_dates: (trip.outbound_dates ?? []).filter(Boolean),
-      inbound_dates: (trip.inbound_dates ?? []).filter(Boolean),
-      dates,
-      ...(tour && { destination: tour.places[0].place }),
-      monitor: { ...trip.monitor, times: trip.monitor.times.filter(Boolean) },
-    };
+    const target = (newName || trip.name).trim().toLowerCase().replace(/\s+/g, "-"), body = toSave(target);
     try {
       if (savedName && target !== savedName) {  // rename first: carries runs, checks, jobs and quotes over
         await api(`/api/trips/${encodeURIComponent(savedName)}/rename`, { method: "POST", body: JSON.stringify({ name: target }) });
@@ -200,35 +276,44 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
       </div>
       )}
       <div className="pair-grid mb-6">
-        <Changed field="target_price"><Field label={tour ? "Target price, all flights" : "Target price, round trip"}>
+        <Changed field="target_price"><Field label={`Target price, ${tour ? "all flights" : one ? "one way" : "round trip"}`}>
           <Dollars placeholder="Optional" value={trip.target_price} onChange={(target_price) => set({ target_price })} />
         </Field></Changed>
         <Changed field="name"><Field label="Trip name" hint={name ? "Renaming keeps this trip’s history." : undefined}>
-          <input className="input" placeholder="e.g. spring-break" value={newName} onChange={(e) => setNewName(e.target.value.toLowerCase().replace(/\s+/g, "-"))} />
+          <input className="input" maxLength={80} placeholder="e.g. spring-break" value={newName} onChange={(e) => setNewName(e.target.value.toLowerCase().replace(/\s+/g, "-"))} />
         </Field></Changed>
       </div>
 
       {!tour && <><section className="block-row">
         <h2>When</h2>
+        <div className="mb-6 flex flex-wrap gap-x-6 gap-y-3">
+          <Changed field="dates.flex.one_way"><div role="group" aria-label="Kind of trip" className="flex flex-wrap gap-2">
+            <Pill on={!one} onClick={() => setOne(false)}>Round trip</Pill><Pill on={one} onClick={() => setOne(true)}>One way</Pill>
+          </div></Changed>
+          <Changed field="date_mode"><div role="group" aria-label="Kind of dates" className="flex flex-wrap gap-2">
+            <Pill on={flexible} onClick={() => setMode("patterns")}>I’m flexible</Pill>
+            <Pill on={!flexible} onClick={() => { setMode("pairs"); set({ prefs: weighed, ...(one ? !trip.outbound_dates.length && { outbound_dates: [""] } : !trip.dates.pairs.length && { dates: { ...trip.dates, pairs: [["", ""]] } }) }); }}>I know my dates</Pill>
+          </div></Changed>
+        </div>
         <div className="when">
           <div className="grid min-w-0 gap-4.5">
-            <Changed field="date_mode"><div role="group" aria-label="Kind of dates" className="flex flex-wrap gap-2">
-              <Pill on={mode === "patterns"} onClick={() => setMode("patterns")}>I’m flexible</Pill>
-              <Pill on={mode === "pairs"} onClick={() => { setMode("pairs"); if (!trip.dates.pairs.length) setDates({ pairs: [["", ""]] }); }}>I know my dates</Pill>
-            </div></Changed>
-            {mode === "patterns" ? (
-              <>
-                <Changed field="dates.patterns"><Shapes value={trip.dates.patterns} onChange={(patterns) => setDates({ patterns })} /></Changed>
-                <div role="group" aria-label="Leave any time between">
-                  <span className="label">Leave any time between</span>
-                  <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-x-2.5">
-                    <Changed field="dates.start"><input type="date" aria-label="Leave no earlier than" className="input min-w-0" value={trip.dates.start ?? ""} onChange={(e) => setDates({ start: e.target.value || null })} /></Changed>
-                    <span>and</span>
-                    <Changed field="dates.end"><input type="date" aria-label="Leave no later than" className="input min-w-0" value={trip.dates.end ?? ""} onChange={(e) => setDates({ end: e.target.value || null })} /></Changed>
+            {flexible ? (
+              <FlexibleDates dates={trip.dates} plan={known} onChange={changeDates} onWeekends={() => set({ dates: { ...trip.dates, patterns: trip.dates.patterns.length ? trip.dates.patterns : [{ depart: "fri", return: "sun" }], flex: { ...flex, nights: null, around: null, leave_on: [], home_on: [] } }, prefs: weighed })}
+                holidays={<Changed field="dates.extend_through_holidays">
+                  <Check checked={trip.dates.extend_through_holidays} onChange={(extend_through_holidays) => setDates({ extend_through_holidays })}
+                    hint={holidayHint(trip.dates.extend_through_holidays, preview)}>Stay through long weekends</Check>
+                  <Link href="/settings#days-off" target="_blank" className="link ml-[26px] text-sm">Change your days off<span aria-hidden> ↗</span><span className="sr-only">, opens a new tab</span></Link>
+                </Changed>} />
+            ) : one ? (
+              <Changed field="outbound_dates" className="max-w-xs space-y-2.5">
+                {trip.outbound_dates.map((d, i) => (
+                  <div key={i} className="flex items-end gap-2">
+                    <div className="min-w-0 flex-1"><Field label="Leave"><input type="date" className="input min-w-0" value={d} onChange={(e) => set({ outbound_dates: trip.outbound_dates.map((x, j) => j === i ? e.target.value : x) })} /></Field></div>
+                    <Remove label={`Remove day ${i + 1}`} onClick={() => set({ outbound_dates: trip.outbound_dates.filter((_, j) => j !== i) })} />
                   </div>
-                  <p className="hint">We compare every trip that leaves between these dates, so you can pick the best one.</p>
-                </div>
-              </>
+                ))}
+                <Button onClick={() => set({ outbound_dates: [...trip.outbound_dates, ""] })}>Add another day</Button>
+              </Changed>
             ) : (
               <Changed field="dates.pairs" className="space-y-2.5">
                 {trip.dates.pairs.map((p, i) => (
@@ -241,30 +326,32 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
                       <Remove label={`Remove trip ${i + 1}`} onClick={() => setDates({ pairs: trip.dates.pairs.filter((_, j) => j !== i) })} />
                     </div>
                     {p[0] && p[1] && p[1] < p[0] && <p className="mt-1 text-sm font-medium">The return is before you leave.</p>}
+                    {!friend && isLong(p) && <p className="hint">Over {LONG} nights, so the round trip uses 2 paid searches.</p>}
                   </div>
                 ))}
                 <Button onClick={() => setDates({ pairs: [...trip.dates.pairs, ["", ""]] })}>Add another trip</Button>
               </Changed>
             )}
-            <Changed field="dates.extend_through_holidays">
-              <Check checked={trip.dates.extend_through_holidays} onChange={(extend_through_holidays) => setDates({ extend_through_holidays })}
-                hint={holidayHint(trip.dates.extend_through_holidays, preview)}>Stay through long weekends</Check>
-              <Link href="/settings#days-off" target="_blank" className="link ml-[26px] text-sm">Change your days off<span aria-hidden> ↗</span><span className="sr-only">, opens a new tab</span></Link>
-            </Changed>
-            {usesPairs && mode === "patterns" && <p className="text-sm font-medium">Saving as flexible drops the dates you picked.</p>}
           </div>
-          <TripDates complete={datesDone} preview={preview} />
+          {flexible ? <FlexBox preview={preview} one={one} weekends={weekends} friend={friend} estimates={!!guide} stale={stale} loading={loading} problem={guideProblem} kept={known?.chosen.length ?? 0} weighs={weighs && !one} onLoad={loadEstimates}
+              onAll={(all) => set({ dates: { ...trip.dates, flex: { ...flex, all } }, ...(all && { monitor: { ...trip.monitor, max_calls_per_run: Math.max(trip.monitor.max_calls_per_run, known?.all_paid ?? 0) } }) })} />
+            : <TripDates complete={datesDone} preview={one ? oneWayPreview(trip.outbound_dates) : preview} paid={paidFor(exactTrips, friend)} />}
         </div>
+        {known && !known.problem && !known.direct && flexible && (guide || loading) && (
+          <PriceCalendar estimates={guide} plan={known} months={monthsOf(trip)} one={one} weekends={weekends} picks={picks} auto={best.map(tripKey)} weights={trip.prefs} note={note} stale={stale && !loading} loading={loading}
+            runs={paidFor(picks, friend) ? `Searching these takes up to ${paidSearches(paidFor(picks, friend))}${friend ? " from your SerpApi key" : `. Trips over ${LONG} nights need them, because the free search misses most airlines`}.` : "Searching these for real flights is free."}
+            onToggle={toggle} onCheapest={() => { setNote(null); setPicks(best); }} />
+        )}
       </section>
 
       <section className="block-row">
         <h2 className="!mb-1">Flight times</h2>
-        <p className="mb-4 text-sm text-muted">For each flight, limit when it leaves or when it lands, not both. Times are local.</p>
+        <p className="mb-4 text-sm text-muted">{one ? "Limit" : "For each flight, limit"} when it leaves or when it lands, not both. Times are local.</p>
         <div className="flight-times">
-          <FlightTime id="outbound" title="Flight there" leg={trip.outbound} onChange={(outbound) => set({ outbound })} />
-          <FlightTime id="return" title="Flight home" leg={trip.return} onChange={(leg) => set({ return: leg })} />
+          <FlightTime id="outbound" title={one ? "Your flight" : "Flight there"} leg={trip.outbound} onChange={(outbound) => set({ outbound })} />
+          {!one && <FlightTime id="return" title="Flight home" leg={trip.return} onChange={(leg) => set({ return: leg })} />}
         </div>
-        <TimeThere where={towns.length ? `in ${list(towns).replace(/ and (?=[^,]*$)/, " or ")}` : "at your destination"} trip={trip} preview={preview} onChange={(min_hours_at_destination) => setPrefs({ min_hours_at_destination })} />
+        {!one && (!flexible || weekends) && <TimeThere where={towns.length ? `in ${list(towns).replace(/ and (?=[^,]*$)/, " or ")}` : "at your destination"} trip={trip} preview={preview} onChange={(min_hours_at_destination) => setPrefs({ min_hours_at_destination })} />}
       </section></>}
 
       {tour && flown.length > 0 && (
@@ -290,6 +377,17 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
       </section>
 
       <section className="block-row">
+        <h2>Airlines</h2>
+        <div className="pair-grid">
+          <Changed field="prefs.only_carriers"><AirlineChips label="Only fly" placeholder="Any airline" hint="Includes partner flights sold under their flight numbers."
+            codes={only} onChange={(codes) => setPrefs({ only_carriers: codes, exclude_carriers: trip.prefs.exclude_carriers.filter((c) => !codes.includes(c)) })} /></Changed>
+          <Changed field="prefs.exclude_carriers"><AirlineChips label="Never fly" placeholder="e.g. Frontier" hint="Leaves out every flight that uses them."
+            codes={trip.prefs.exclude_carriers} onChange={(exclude_carriers) => setPrefs({ exclude_carriers, only_carriers: only.filter((c) => !exclude_carriers.includes(c)) })} /></Changed>
+        </div>
+        {tour && only.length > 0 && <p className="mt-3 text-sm">Every flight of the trip must be on {only.length > 1 ? "these airlines" : "this airline"}. Short flights between your stops may not have {only.length > 1 ? "them" : "it"}.</p>}
+      </section>
+
+      <section className="block-row">
         <h2 className="!mb-2.5">Search automatically</h2>
         <HowOften label="Search automatically" monitor={trip.monitor} onChange={setMonitor} />
         {scheduled && (
@@ -305,20 +403,21 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
           : !runs ? <span className="font-medium text-ink">Add a time, or it won’t run.</span>
           : <>Runs {whenRuns(trip.monitor)}, {trip.monitor.weekday ? `${runs * 4} ${runs > 1 ? "to" : "or"} ${runs * 5} times a month. Price drops in between can be missed` : `about ${runs * 30} times a month`}. {friend
             ? `Each run uses up to ${trip.monitor.max_calls_per_run} of your SerpApi searches, fewer if the month is running short.${part ? "" : " It starts within half an hour after, so everyone’s searches don’t run at once."}`
-            : "Searching is free. Checking prices with the airline uses paid searches."}</>}</p>
+            : !tour && perRun + refresh > 0 ? `That takes ${monthly} a month${refresh ? ", with new estimates once a week" : ""}. Checking prices with the airline is extra.`
+              : "Searching is free. Checking prices with the airline uses paid searches."}</>}</p>
+        {!tour && !friend && !trip.monitor.weekday && trip.monitor.enabled && daily > 150 && <p className="mt-2 font-medium">That’s most or all of a 250-search month. Every week is a better fit for this trip.</p>}
       </section>
 
       <h2 className="border-t border-line pt-5 mb-2">More options</h2>
       <div className="rows">
-        <Section title="Airlines and travel time" value={limits(trip)}
-          fields={["prefs.exclude_carriers", "prefs.max_duration_hours", "outbound.arrive_same_day", "return.arrive_same_day", ...TOUR_FLIGHTS.map(([part]) => `tour.${part}.arrive_same_day`)]}>
+        <Section title="Travel time" value={limits(trip)}
+          fields={["prefs.max_duration_hours", "outbound.arrive_same_day", "return.arrive_same_day", ...TOUR_FLIGHTS.map(([part]) => `tour.${part}.arrive_same_day`)]}>
           <div className="pair-grid">
-            <Changed field="prefs.exclude_carriers"><SkipAirlines label="Airlines to skip" codes={trip.prefs.exclude_carriers} onChange={(exclude_carriers) => setPrefs({ exclude_carriers })} /></Changed>
-            <Changed field="prefs.max_duration_hours"><Field label={tour ? "Longest travel time for each flight, in hours" : "Longest travel time each way, in hours"}>
+            <Changed field="prefs.max_duration_hours"><Field label={tour ? "Longest travel time for each flight, in hours" : one ? "Longest travel time, in hours" : "Longest travel time each way, in hours"}>
               <input type="number" min={0} step="0.5" placeholder="No limit" className="input" value={trip.prefs.max_duration_hours ?? ""} onChange={(e) => setPrefs({ max_duration_hours: num(e.target.value) })} />
             </Field></Changed>
-            {!tour && <><Changed field="outbound.arrive_same_day"><Check checked={trip.outbound.arrive_same_day} onChange={(arrive_same_day) => set({ outbound: { ...trip.outbound, arrive_same_day } })}>Flight there must land the day it leaves</Check></Changed>
-            <Changed field="return.arrive_same_day"><Check checked={trip.return.arrive_same_day} onChange={(arrive_same_day) => set({ return: { ...trip.return, arrive_same_day } })}>Flight home must land the day it leaves</Check></Changed></>}
+            {!tour && <><Changed field="outbound.arrive_same_day"><Check checked={trip.outbound.arrive_same_day} onChange={(arrive_same_day) => set({ outbound: { ...trip.outbound, arrive_same_day } })}>{one ? "It" : "Flight there"} must land the day it leaves</Check></Changed>
+            {!one && <Changed field="return.arrive_same_day"><Check checked={trip.return.arrive_same_day} onChange={(arrive_same_day) => set({ return: { ...trip.return, arrive_same_day } })}>Flight home must land the day it leaves</Check></Changed>}</>}
             {tour && flown.map(([part, title]) => (
               <Changed key={part} field={`tour.${part}.arrive_same_day`}><Check checked={!!tour[part]?.arrive_same_day} onChange={(arrive_same_day) => set({ tour: { ...tour, [part]: { ...ANY_TIME, ...tour[part], arrive_same_day } } })}>
                 {title} must land the day {part === "between" ? "they leave" : "it leaves"}</Check></Changed>
@@ -333,24 +432,25 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
             <Changed field="monitor.alert_min_drop" className="mt-3.5 max-w-xs"><Field label={`Same flight${tour ? "s" : ""} again only after ${tour ? "they drop" : "it drops"} by another`}><Dollars value={trip.monitor.alert_min_drop} onChange={(v) => setMonitor({ alert_min_drop: v ?? 0 })} /></Field></Changed>
           </Section>
         )}
-        {!tour && <><Section title="How trips are ranked" value={`Day off $${trip.prefs.pto_day_cost}, extra day there $${trip.prefs.extra_day_value}`} fields={["prefs.pto_day_cost", "prefs.extra_day_value"]}>
-          <div className="pair-grid">
+        {!tour && !one && <Section title="How trips are ranked" value={weighs ? `Day off ${exactMoney(trip.prefs.pto_day_cost)}, extra day there ${exactMoney(trip.prefs.extra_day_value)}` : "By price alone"} fields={["prefs.pto_day_cost", "prefs.extra_day_value"]}>
+          <div className="mb-3.5"><Check checked={weighs} onChange={(on) => setPrefs(weigh(on))}>Count days off work and time there</Check></div>
+          {weighs && <div className="pair-grid">
             <Changed field="prefs.pto_day_cost"><Field label="A day off work costs me" hint="Weekends and holidays are free.">
               <Dollars value={trip.prefs.pto_day_cost} onChange={(v) => setPrefs({ pto_day_cost: v ?? 0 })} />
             </Field></Changed>
             <Changed field="prefs.extra_day_value"><Field label="An extra day there is worth" hint="How much more you’d pay to stay 24 hours longer.">
               <Dollars value={trip.prefs.extra_day_value} onChange={(v) => setPrefs({ extra_day_value: v ?? 0 })} />
             </Field></Changed>
-          </div>
+          </div>}
           <p className="hint !mt-3">
-            Lowest total first: the fare, plus ${trip.prefs.pto_day_cost} for each day off work, minus ${trip.prefs.extra_day_value} for each full day there.
+            {weighs ? `Lowest total first: the fare, plus ${exactMoney(trip.prefs.pto_day_cost)} for each day off work, minus ${exactMoney(trip.prefs.extra_day_value)} for each full day there.` : "Lowest fare first."}
           </p>
-        </Section>
-        <Section title="Dates to skip" value={trip.dates.exclude_dates.some(Boolean) ? show("exclude_dates", trip.dates.exclude_dates.filter(Boolean)) : "None"} fields={["dates.exclude_dates"]}>
+        </Section>}
+        {!tour && <><Section title="Dates to skip" value={trip.dates.exclude_dates.some(Boolean) ? show("exclude_dates", trip.dates.exclude_dates.filter(Boolean)) : "None"} fields={["dates.exclude_dates"]}>
           <p className="mb-2.5 text-sm text-muted">Never leave or return on these days.</p>
           <Changed field="dates.exclude_dates"><ValueChips type="date" label="Dates to skip" values={trip.dates.exclude_dates} onChange={(exclude_dates) => setDates({ exclude_dates })} /></Changed>
         </Section>
-        <Section title="One-way flights" value={oneWay ? plural(oneWay, "date") : "None"} fields={["outbound_dates", "inbound_dates"]}>
+        {!one && <Section title="One-way flights" value={oneWay ? plural(oneWay, "date") : "None"} fields={["outbound_dates", "inbound_dates"]}>
           <p className="mb-3 text-sm text-muted">Also search these days one way, for when you have another way there or back.</p>
           <div className="pair-grid">
             <Changed field="outbound_dates"><span className="label">Going to {either(trip.destination) || "?"}</span>
@@ -358,7 +458,7 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
             <Changed field="inbound_dates"><span className="label">Coming back to {either(trip.origin) || "?"}</span>
               <ValueChips type="date" label="One-way dates coming back" values={trip.inbound_dates ?? []} onChange={(inbound_dates) => set({ inbound_dates })} /></Changed>
           </div>
-        </Section></>}
+        </Section>}</>}
       </div>
 
       {name && (
@@ -379,12 +479,12 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
         )}
         {replaces && <p className="w-full border-b border-line pb-2.5 text-sm">Saving replaces this trip’s dates{watching > 0 && ` and its ${plural(watching, "watched flight")}`} for good. To keep them, make a new trip instead.</p>}
         <div className="min-w-0 flex-1 sm:basis-60">
-          <p className="font-medium">{tour ? list(tour.places.map((p) => cityOf(cities, codesOf(p.place)[0])?.name ?? (either(p.place) || "?"))) : `${either(trip.origin) || "?"} to ${either(trip.destination) || "?"}`}{trip.target_price ? `, target $${trip.target_price}` : ""}</p>
-          <p className="text-sm text-muted max-sm:line-clamp-2">{missing.length ? `Still needed: ${missing.join(", ")}` : tour ? retry ? "Couldn’t check these stops" : tourSummary(plan, friend) : summary(trip, preview, oneWay)}</p>
+          <p className="font-medium">{tour ? <><span className="max-sm:hidden">{list(stops)}</span><span className="sm:hidden">{stopsName(stops)}</span></> : `${either(trip.origin) || "?"} to ${either(trip.destination) || "?"}`}{trip.target_price ? `, target ${exactMoney(trip.target_price)}` : ""}</p>
+          <p className="text-sm text-muted max-sm:line-clamp-2">{missing.length ? `Still needed: ${missing.join(", ")}` : tour ? retry ? "Couldn’t check these stops" : tourSummary(plan, friend) : summary(trip, searched && !flexible ? preview.trips?.length ?? searched.length : searched?.length ?? null, one, oneWay)}</p>
         </div>
         <div className="flex gap-2">
           <Button className="max-sm:hidden" onClick={() => router.back()}>Cancel</Button>
-          <Button kind="go" disabled={saving || (tour ? missing.length > 0 || !bookable : reversed || both.length > 0 || !newName || !trip.origin || !trip.destination)} onClick={save}>{saving ? "Saving…" : "Save trip"}</Button>
+          <Button kind="go" disabled={saving || (tour ? missing.length > 0 || !bookable : reversed || both.length > 0 || nonePicked || loading || !newName || !trip.origin || !trip.destination)} onClick={save}>{saving ? "Saving…" : "Save trip"}</Button>
         </div>
       </div>
     </div>
@@ -401,22 +501,52 @@ function tourSummary(plan: TourPlan | null, friend: boolean): string {
   if (plan.problem) return "These stops can’t be searched yet";
   if (!plan.searches) return "Nothing to search. The dates may have passed, or you’re getting everywhere yourself.";
   const n = friend ? plan.paid! : plan.searches;
-  return `${n} ${friend ? "paid" : "free"} ${n === 1 ? "search" : "searches"}${plan.plans! > 1 ? `, comparing ${plan.plans} plans` : ""}.${
+  return `${grouped(n)} ${friend ? "paid" : "free"} ${n === 1 ? "search" : "searches"}${plan.plans! > 1 ? `, comparing ${grouped(plan.plans!)} plans` : ""}.${
     plan.searches > 40 ? " That’s a lot at once, so some may fail. More nights in each place, a fixed order or fixed days take fewer." : ""}`;
 }
 
-function summary(trip: Trip, { trips }: DatePreview, oneWay: number): string {
+/** Everything about a trip that its price estimates depend on. */
+function estimateKey({ origin, destination, dates, prefs, outbound, return: back }: Trip): string {
+  const { one_way, nights, months, around, leave_on, home_on, skip_weeks } = flexOf({ dates } as Trip), weekends = !one_way && !nights;
+  return JSON.stringify([origin, destination, one_way, !one_way && nights, months, months.length ? null : around ?? [dates.start, dates.end], leave_on, !one_way && home_on, weekends && [dates.patterns, skip_weeks, dates.extend_through_holidays],
+    dates.exclude_dates.filter(Boolean), prefs.max_stops, prefs.only_carriers ?? [], prefs.exclude_carriers, outbound.depart_between, outbound.arrive_between, !one_way && [back.depart_between, back.arrive_between]]);
+}
+
+/** Paid searches to look at these, like `paid_searches` in flexible.py. The owner pays only for round trips over 31 nights. */
+function paidFor(trips: FlexTrip[], friend: boolean): number {
+  const round = trips.filter((t) => t.ret);
+  return friend ? new Set(trips.map((t) => t.depart)).size + new Set(round.map((t) => t.ret)).size + 2 * round.length : 2 * round.filter((t) => isLong([t.depart, t.ret!])).length;
+}
+
+/** The months someone could leave in, to draw the calendar while its prices load. */
+function monthsOf({ dates }: Trip): string[] {
+  const { months, around, nights: stay } = flexOf({ dates } as Trip);
+  if (around && stay) return [...new Set([stay[1], 1].map((n) => new Date(Date.parse(`${around}T12:00:00Z`) - n * 864e5).toISOString().slice(0, 7)))];
+  if (months.length || !dates.start || !dates.end) return months;
+  const [y, m] = dates.start.split("-").map(Number), out: string[] = [];
+  for (let i = 0; i < 7; i++) { const at = new Date(Date.UTC(y, m - 1 + i, 1)).toISOString().slice(0, 7); if (at <= dates.end.slice(0, 7)) out.push(at); }
+  return out;
+}
+
+function oneWayPreview(days: string[]): DatePreview {
+  const today = new Date().toLocaleDateString("en-CA");
+  return { trips: [...new Set(days)].filter((d) => d >= today).sort().map((d) => ({ depart: d, ret: d, long_weekend: null })), previous: null, error: null, plan: null, was: null };
+}
+
+/** `count`: trips searched, or null when the first search chooses them. */
+function summary(trip: Trip, count: number | null, one: boolean, oneWay: number): string {
   const limit = (name: string, l: Trip["outbound"]) => {
     const parts = [l.depart_between && `leaves ${windowText(l.depart_between)}`, l.arrive_between && `lands ${windowText(l.arrive_between)}`].filter(Boolean);
     return parts.length ? `${name} ${parts.join(" and ")}` : null;
   };
   const stay = trip.prefs.min_hours_at_destination;
   return [
-    trips?.length ? plural(trips.length, "trip") : trips && !oneWay ? "no matching trips" : null,
+    count == null ? `we’ll take the ${trip.prefs.pto_day_cost && !one ? "best" : "cheapest"} ${one ? "days" : "trips"}` : count ? `${plural(count, one ? "day" : "trip")}${one ? ", one way" : ""}` : !oneWay ? "no matching trips" : null,
     oneWay ? plural(oneWay, "one-way date") : null,
     stopsRule(trip.prefs.max_stops).toLowerCase(),
-    limit("flight there", trip.outbound), limit("flight home", trip.return),
-    stay && `at least ${plural(stay, "hour")} there`,
+    limit(one ? "flight" : "flight there", trip.outbound), one ? null : limit("flight home", trip.return),
+    trip.prefs.only_carriers?.length && `only ${show("prefs.only_carriers", trip.prefs.only_carriers)}`,
+    !one && stay && `at least ${plural(stay, "hour")} there`,
     trip.monitor.enabled ? `searched ${everyText(trip.monitor.weekday)}` : "searched when you ask",
   ].filter(Boolean).join(", ");
 }
@@ -424,41 +554,9 @@ function summary(trip: Trip, { trips }: DatePreview, oneWay: number): string {
 function limits({ prefs, outbound, return: back, tour }: Trip): string {
   const flights = tour ? TOUR_FLIGHTS.map(([part]) => tour[part]) : [outbound, back];
   return [
-    prefs.exclude_carriers.length ? `Skip ${show("prefs.exclude_carriers", prefs.exclude_carriers)}` : null,
     prefs.max_duration_hours ? `up to ${prefs.max_duration_hours} h` : null,
     flights.some((l) => l?.arrive_same_day) ? "lands the same day" : null,
   ].filter(Boolean).join(", ").replace(/^./, (c) => c.toUpperCase()) || "No limits";
-}
-
-/** Which weekdays to leave and return on: common ones as buttons, any other pair behind "Other days". */
-function Shapes({ value, onChange }: { value: Shape[]; onChange: (v: Shape[]) => void }) {
-  const [other, setOther] = useState<Shape | null>(null);
-  const is = (a: Shape) => (b: Shape) => a.depart === b.depart && a.return === b.return;
-  const add = (p: Shape) => { if (!value.some(is(p))) onChange([...value, p]); };
-  const days = (key: keyof Shape, label: string) => other && (
-    <Field label={label}>
-      <span className="picker block"><select className="input" value={other[key]} onChange={(e) => setOther({ ...other, [key]: e.target.value })}>
-        {DAYS.map((d) => <option key={d} value={d}>{cap(d)}</option>)}
-      </select></span>
-    </Field>
-  );
-  return (
-    <div className="space-y-2.5">
-      <Choices label="Days away, pick any">
-        {[...SHAPES, ...value.filter((p) => !SHAPES.some(is(p)))].map((p) => {
-          const on = value.some(is(p));
-          return <Pill key={p.depart + p.return} on={on} onClick={() => (on ? onChange(value.filter((x) => !is(p)(x))) : add(p))}>{cap(p.depart)} to {cap(p.return)}</Pill>;
-        })}
-        <Pill on={!!other} onClick={() => setOther(other ? null : { depart: "wed", return: "sun" })}>Other days</Pill>
-      </Choices>
-      {other && (
-        <div className="flex items-end gap-2">
-          {days("depart", "Leave on")}{days("return", "Come home on")}
-          <Button onClick={() => { add(other); setOther(null); }}>Add</Button>
-        </div>
-      )}
-    </div>
-  );
 }
 
 /** Names the holidays the list really searches, so nothing is claimed for dates without one. */

@@ -8,7 +8,7 @@ import { api, Budget, Place, TripSummary } from "@/lib/api";
 import { ago, day, dayAndTime, list, money, plural } from "@/lib/format";
 import { runText, searchCount, useTripJob, withCost } from "@/lib/jobs";
 import { useMe } from "@/lib/me";
-import { airlinesOf, byBestFind, STATE_NAMES, stateText, stopsRule, tripPrice, TripState, tripState } from "@/lib/trips";
+import { airlinesOf, byBestFind, STATE_NAMES, stateText, stopsName, stopsRule, tripPrice, TripState, tripState } from "@/lib/trips";
 
 const Globe = dynamic(() => import("@/components/globe"), { ssr: false });
 
@@ -64,7 +64,7 @@ export default function Overview() {
 
   const current = trips.find((t) => t.trip.name === picked) ?? trips[0];
   // The city, or the trip's own name when two trips go to the same one.
-  const nameOf = (name: string) => { const t = trips.find((x) => x.trip.name === name); return !t || trips.some((x) => x !== t && x.to.code === t.to.code) ? name : cityOf(t.to); };
+  const nameOf = (name: string) => { const t = trips.find((x) => x.trip.name === name); return !t || trips.some((x) => x !== t && x.to.code === t.to.code) ? name : t.tour ? stopsName(t.tour) : cityOf(t.to); };
   const missing = trips.filter((t) => !routes.some((r) => r.key === t.trip.name));
   const states = new Set(routes.map((r) => r.state)), both = states.has("over") && states.has("priced");  // they share a line
   return (
@@ -73,7 +73,7 @@ export default function Overview() {
       <p className="font-medium">Couldn’t load the latest prices. These may be out of date.</p><Button onClick={load}>Try again</Button></div>}
     <div className="overview">
       <div className="stage">
-        {globe && <Globe routes={routes} selected={current.trip.name} onSelect={setPicked} />}
+        <div className="globe">{globe && <Globe routes={routes} selected={current.trip.name} onSelect={setPicked} />}</div>
         <div className="key">
           {(Object.keys(STATE_NAMES) as TripState[]).filter((s) => states.has(s) && !(both && s === "priced"))
             .map((s) => <span key={s}><LineSample state={s} />{both && s === "over" ? "Above target, or no target set" : STATE_NAMES[s]}</span>)}
@@ -87,7 +87,7 @@ export default function Overview() {
           return (
             <li key={t.trip.name}>
               <button type="button" className="trip-row" aria-pressed={t === current} onClick={() => setPicked(t.trip.name)}>
-                <span className="min-w-0">
+                <span className="min-w-0 break-words">
                   <span className="font-medium">{t.tour ? list(t.tour) : cityOf(t.to)}</span> <span className="text-sm text-muted">{twin || t.tour ? t.trip.name : t.to.code}</span><br />
                   <span className={`text-sm ${state === "good" ? "text-hot" : "text-muted"}`}>{stateText(t)}</span>
                 </span>
@@ -107,7 +107,7 @@ export default function Overview() {
 }
 
 function LineSample({ state }: { state: TripState }) {
-  const dash = { failed: "6 4", none: "9 3 2 3", new: "0 5", past: "2 7" }[state as string];
+  const dash = { failed: "6 4", none: "9 3 2 3", empty: "7 3 2 3 2 3", new: "0 5", past: "2 7" }[state as string];
   return (
     <svg width="24" height="6" aria-hidden>
       <path d="M1 3H24" fill="none" stroke={`var(${state === "good" ? "--accent" : state === "over" || state === "priced" ? "--ink" : "--muted"})`}
@@ -133,7 +133,7 @@ function Lead({ t, first, reload }: { t: TripSummary; first: boolean; reload: ()
       <p className="my-2.5"><FlipPrice value={price} failed={state === "failed"} className="price" /></p>
       <p className={`font-medium ${state === "good" ? "text-hot" : ""}`}>{stateText(t)}</p>
       {best ? <p>{day(best.depart)} to {day(best.ret)}</p> : price != null ? null : state === "past" ? <p>Every date for this trip has passed.</p> : state === "new" ? <p>{stopsRule(trip.prefs.max_stops)}{trip.target_price != null && `, target ${money(trip.target_price)}`}</p>
-        : <p>{state === "failed" ? "There may be flights. The search got no answer." : "The search worked, but no flights meet every rule."}{t.one_way.price != null && ` One-way flights start at ${money(t.one_way.price)}.`}</p>}
+        : <p>{state === "failed" ? "There may be flights. The search got no answer." : state === "empty" ? "The search worked and listed no flights." : "The search worked, but no flights meet every rule."}{t.one_way.price != null && ` One-way flights start at ${money(t.one_way.price)}.`}</p>}
       <p className="mb-3.5 text-sm text-muted">
         {best ? (best.confirmed ? `Airline price confirmed ${ago(best.at)}` : `Seller not confirmed. Checked ${ago(best.at)}`) : t.last_search && state !== "new" && state !== "past" ? `Checked ${ago(t.last_search)}` : ""}
         {best?.cheaper && <><br />Also found: {money(best.cheaper.price)} on {airlinesOf(best.cheaper.carriers)}, seller not confirmed</>}
@@ -141,9 +141,9 @@ function Lead({ t, first, reload }: { t: TripSummary; first: boolean; reload: ()
       </p>
       <div className="flex flex-wrap gap-2">
         {state === "past" ? <Link href={`/edit?name=${encodeURIComponent(trip.name)}`} className="btn go">Change the dates</Link>
-          : price != null || state === "none" ? <Link href={href(t)} className="btn go">{t.tour ? "See flights" : "See dates"}</Link>
+          : price != null || state === "none" || state === "empty" ? <Link href={href(t)} className="btn go">{t.tour ? "See flights" : "See dates"}</Link>
           : <Button kind="go" disabled={busy} onClick={() => run(trip.name, "search")}>{busy ? "Searching…" : withCost(state === "new" ? "Search now" : "Try again", t.search_cost)}</Button>}
-        {price != null || state === "none" ? <Button disabled={busy} onClick={() => run(trip.name, "search")}>{busy ? "Searching…" : withCost("Search again", t.search_cost)}</Button>
+        {price != null || state === "none" || state === "empty" ? <Button disabled={busy} onClick={() => run(trip.name, "search")}>{busy ? "Searching…" : withCost("Search again", t.search_cost)}</Button>
           : <Link href={href(t)} className="btn">Open trip</Link>}
       </div>
       {job && <div className="working mt-3" />}

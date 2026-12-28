@@ -1,13 +1,21 @@
 export const money = (n: number | null | undefined) =>
   n == null ? "—" : n.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 
+/** An amount someone typed, with its cents if it has any: "$12,345.67", "$150". */
+export const exactMoney = (n: number) => n.toLocaleString("en-US", { style: "currency", currency: "USD", minimumFractionDigits: Number.isInteger(n) ? 0 : 2 });
+/** A count: "12,345" */
+export const grouped = (n: number) => n.toLocaleString("en-US");
+
 export const hm = (iso: string) => iso.slice(11, 16);
 
 export const day = (iso: string) =>
   new Date(`${iso.slice(0, 10)}T12:00:00`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
 
+/** The year, for a date that isn't in this one. */
+const otherYear = (iso: string) => (Number(iso.slice(0, 4)) === new Date().getFullYear() ? {} : { year: "numeric" as const });
+
 export const when = (iso: string | null | undefined) =>
-  iso ? new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "never";
+  iso ? new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", ...otherYear(iso), hour: "numeric", minute: "2-digit" }) : "never";
 
 export const dur = (min: number) => `${Math.floor(min / 60)}h${String(min % 60).padStart(2, "0")}`;
 
@@ -26,10 +34,12 @@ export function stay(h: number | null | undefined): string {
   return total >= 48 ? `${Math.floor(total / 24)}d ${total % 24}h` : `${total}h`;
 }
 
-export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+export const plural = (n: number, word: string) => `${grouped(n)} ${word}${n === 1 ? "" : "s"}`;
 
 /** "Jan 1" */
 export const monthDay = (iso: string) => new Date(`${iso.slice(0, 10)}T12:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+/** A day something was searched or seen: "Jan 1", or "Jan 1, 2025" in another year. */
+export const pastDay = (iso: string) => new Date(`${iso.slice(0, 10)}T12:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric", ...otherYear(iso) });
 export const weekday = (iso: string, style: "short" | "long" = "short") => new Date(`${iso.slice(0, 10)}T12:00:00`).toLocaleDateString("en-US", { weekday: style });
 export const nights = (t: { depart: string; ret: string }) => Math.round((Date.parse(t.ret) - Date.parse(t.depart)) / 864e5);
 
@@ -54,13 +64,14 @@ export function onMyClock(iso: string): string {
   return new Date(t.getTime() - t.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
 }
 
-/** "today, 7 AM", "tomorrow, 7 AM" or "Fri, Jan 1, 7 AM" */
+/** "today, 7 AM", "tomorrow, 7 AM" or "Fri, Jan 1, 7 AM". A past day in another year names it. */
 export function dayAndTime(iso: string): string {
   const t = new Date(iso);
   const time = clock(`${t.getHours()}:${t.getMinutes()}`);
   const start = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const days = Math.round((start(t) - start(new Date())) / 864e5);
-  const name = days === 0 ? "today" : days === 1 ? "tomorrow" : days === -1 ? "yesterday" : t.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+  const name = days === 0 ? "today" : days === 1 ? "tomorrow" : days === -1 ? "yesterday"
+    : t.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", ...(days < 0 && t.getFullYear() !== new Date().getFullYear() && { year: "numeric" }) });
   return `${name}, ${time}`;
 }
 

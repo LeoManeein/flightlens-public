@@ -65,6 +65,23 @@ def test_excluded_carrier(daytime_return):
     assert any("excluded carrier AS" in r for r in result.reasons)
 
 
+def test_only_chosen_airlines_counts_who_sells_each_flight(daytime_return):
+    only_as = prefs(only_carriers=["AS"], carry_on_required=False)
+    assert evaluate_offer(offer(daytime_return, price=200), [RET], only_as, RULES).passes
+    partner = itin(seg("AS1", "DEN", "SLC", "2038-01-10T12:00", "2038-01-10T14:00"),
+                   seg("AS2", "SLC", "BOS", "2038-01-10T15:00", "2038-01-10T20:00"))
+    partner.segments[1].operating_carrier = "OO"  # sold as Alaska, flown by a partner
+    assert evaluate_offer(offer(partner, price=200), [RET], only_as, RULES).passes
+    mixed = itin(partner.segments[0], seg("DL2", "SLC", "BOS", "2038-01-10T15:00", "2038-01-10T20:00"))
+    assert evaluate_offer(offer(mixed, price=200), [RET], only_as, RULES).reasons == ["DL isn't one of your airlines (AS)"]
+
+
+def test_a_trip_without_chosen_airlines_is_saved_as_before():
+    """A version from before the rule refuses fields it doesn't know, so after a rollback it must not meet one."""
+    assert "only_carriers" not in TripPrefs().model_dump(mode="json")
+    assert TripPrefs(only_carriers=["DL"]).model_dump(mode="json")["only_carriers"] == ["DL"]
+
+
 def test_carry_on_not_required_ignores_rules(morning_out):
     result = evaluate_offer(offer(morning_out, price=300), [OUT], prefs(carry_on_required=False), RULES)
     assert result.passes

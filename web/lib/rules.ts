@@ -20,6 +20,7 @@ export function ruleText(field: string, v: unknown): string {
     case "same_home_airport": return "Home to the airport you left from";
     case "other_city_home": return "Home from the city you land in";
     case "exclude_carriers": return `Not on ${list(airlines(v))}`;
+    case "only_carriers": return `Only on ${list(airlines(v))}`;
     case "carry_on_required": return "Carry-on included in the lowest fare";
     default: return field;
   }
@@ -36,7 +37,8 @@ export function unmetText(field: string, v: unknown, city: string): string {
     case "arrive_same_day": return `every flight ${flight(field)} lands on another day`;
     case "same_home_airport": return "none come home to the airport they left from";
     case "other_city_home": return "all fly home from another city";
-    case "exclude_carriers": return "all are on an airline you skip";
+    case "exclude_carriers": return "all are on an airline you never fly";
+    case "only_carriers": return `none use only ${list(airlines(v))}`;
     default: return "none fit all your rules";
   }
 }
@@ -52,7 +54,8 @@ export function fixText(field: string, v: unknown, was: unknown): string {
     case "arrive_same_day": return `Let the flight ${flight(field)} land another day`;
     case "same_home_airport": return "Allow another airport home";
     case "other_city_home": return "Allow flying home from another city";
-    case "exclude_carriers": return `Stop skipping ${list(airlines((was as string[]).filter((c) => !(v as string[]).includes(c))))}`;
+    case "only_carriers": return (v as string[]).length ? `Also allow ${list(airlines((v as string[]).filter((c) => !(was as string[]).includes(c))))}` : "Allow any airline";
+    case "exclude_carriers": return `Allow ${list(airlines((was as string[]).filter((c) => !(v as string[]).includes(c))))}`;
     default: return "Change this rule";
   }
 }

@@ -26,6 +26,8 @@ export function Header() {
       </select></span>
       <nav className="contents" aria-label="Main">
         {tabs.map((t) => <Link key={t.href} href={t.href} className="tab" aria-current={path === t.href || path === t.also ? "page" : undefined}>{t.label}</Link>)}
+        {/* Cloudflare's own page, on this address: it ends the sign-in. Locally nobody signs in. */}
+        {me?.email && <a href="/cdn-cgi/access/logout" className="tab logout">Log out</a>}
         <Link href="/edit" className="btn" aria-current={path === "/edit" ? "page" : undefined}>New trip</Link>
       </nav>
     </header>

@@ -11,7 +11,9 @@ from pydantic import BaseModel, Field, field_validator
 
 @lru_cache(maxsize=64)
 def _public(country: str, subdiv: str | None, year: int) -> dict[date, str]:
-    return dict(holidays.country_holidays(country, subdiv=subdiv, years=year))
+    found = holidays.country_holidays(country, subdiv=subdiv, years=year)
+    return {d: name.replace("Washington's Birthday", "Presidents' Day").replace("Juneteenth National Independence Day", "Juneteenth")
+            for d, name in found.items()}  # as people call them
 
 
 class WorkCalendar(BaseModel):

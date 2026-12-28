@@ -40,7 +40,7 @@ def test_scheduled_gate_skips_unchanged_and_rechecks_on_price_move(tmp_path):
 
 def test_run_alerts_uses_price_to_beat_from_before_the_run(tmp_path):
     paths, store, trip = setup(tmp_path)
-    store.add_quote("t", date(2038, 1, 8), date(2038, 1, 8), 265, "Portal")
+    store.add_quote("t", date(2038, 1, 8), date(2038, 1, 10), 265, "Portal")
     beat, previous = services.alert_baseline(store, trip, NOW)
     vs, _, _ = services.verify_candidates(store, paths, trip, [ev(trip, 385)], None, 1, 6, "t", client=client(fixture_handler))
     n = Capture()

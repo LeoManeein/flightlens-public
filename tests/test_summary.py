@@ -130,6 +130,31 @@ def test_better_flights_that_cost_less_are_named_beside_a_confirmed_price():
     assert cheaper(None, sold) is None and cheaper(priced(123, 10), None) is None
 
 
+class Nothing(FakeProvider):
+    """Every search works and lists no flights."""
+
+    def search_one_way(self, origin, dest, day, **kw):
+        from flightlens.models import SearchOutcome
+        return SearchOutcome.success(self.name, "one_way", {}, [])
+
+    search_round_trip = lambda self, *a, **kw: Nothing.search_one_way(self, None, None, None)  # noqa: E731
+
+
+def test_no_flights_listed_is_told_apart_from_none_that_fit(app, monkeypatch):
+    _, c = app
+    assert summary(c)["none_listed"] is False  # never searched
+    assert search(c)["none_listed"] is False and summary(c)["none_listed"] is False
+    trip = c.get(f"/api/trips/{TRIP}").json()
+    trip["prefs"]["max_duration_hours"] = 1  # flights are listed, none fit
+    c.put(f"/api/trips/{TRIP}", json=trip)
+    assert summary(c)["best"] is None and summary(c)["none_listed"] is False
+    assert search(c)["none_listed"] is False
+    monkeypatch.setattr(services, "default_provider", Nothing)
+    assert search(c)["none_listed"] is True and summary(c)["none_listed"] is True
+    monkeypatch.setattr(services, "default_provider", Down)
+    assert search(c)["none_listed"] is False and summary(c)["none_listed"] is False  # unknown
+
+
 def test_failed_dates_are_counted_and_have_no_price(app, monkeypatch):
     _, c = app
     monkeypatch.setattr(services, "default_provider", lambda: Down())

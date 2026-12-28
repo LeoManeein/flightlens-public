@@ -3,15 +3,17 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { Button, Pill, Technical } from "@/components/kit";
 import { api, Budget, problems, RunSummary } from "@/lib/api";
-import { ago, clock, dayAndTime, list, money, onMyClock, plural } from "@/lib/format";
+import { ago, clock, grouped, dayAndTime, list, money, onMyClock, plural } from "@/lib/format";
 import { checksFailed, confirmedCount, failedAll, noTotal, notConfirmed, overLimit, searchCount, tooFew } from "@/lib/jobs";
 import { useMe } from "@/lib/me";
+import { stopsName } from "@/lib/trips";
 
 type Upcoming = { id: string; trip: string; next_run: string | null; waiting_until: string | null; paid_limit: number; trip_limit: number };
 type Data = { runs: RunSummary[]; alerted: RunSummary[]; upcoming: Upcoming[]; budget: Budget; home: { online: boolean | null; last_seen: string | null } };
 type Provider = { plan_name: string; searches_per_month: number; plan_searches_left: number; this_month_usage: number };
 
 const cap = (s: string) => s[0].toUpperCase() + s.slice(1);
+const goesTo = (r: RunSummary) => (r.cities ? stopsName(r.cities) : r.city);
 
 export default function Activity() {
   const [data, setData] = useState<Data | null>(null);
@@ -61,16 +63,16 @@ function PaidChecks({ b, reload }: { b: Budget; reload: () => void }) {
   const compare = () => {
     setAsked({ text: "Asking…" });
     api<Provider>("/api/budget/provider").then((p) => {
-      setAsked({ text: `SerpApi counts ${p.this_month_usage} used, with ${p.plan_searches_left} of ${p.searches_per_month} left.` });
+      setAsked({ text: `SerpApi counts ${grouped(p.this_month_usage)} used, with ${grouped(p.plan_searches_left)} of ${grouped(p.searches_per_month)} left.` });
       reload();
     }).catch((e) => setAsked({ text: "Couldn’t get SerpApi’s count.", error: problems(e)[0] }));
   };
   return (
     <section aria-label="Paid checks">
       <p className="text-sm text-muted">Paid checks left in {name("long")}</p>
-      <p className="num price mt-2">{b.remaining}</p>
-      <div className="meter" role="img" aria-label={`${b.used} of ${b.cap} used, ${kept} kept for searches you start`}><i style={{ width: share(b.used) }} /><u style={{ width: share(kept) }} /></div>
-      <p className="text-sm text-muted">{b.used} of {b.cap} used. {kept > 0 && `The striped part, ${kept}, is kept for searches you start yourself.`}</p>
+      <p className="num price mt-2">{grouped(b.remaining)}</p>
+      <div className="meter" role="img" aria-label={`${grouped(b.used)} of ${grouped(b.cap)} used, ${grouped(kept)} kept for searches you start`}><i style={{ width: share(b.used) }} /><u style={{ width: share(kept) }} /></div>
+      <p className="text-sm text-muted">{grouped(b.used)} of {grouped(b.cap)} used. {kept > 0 && `The striped part, ${grouped(kept)}, is kept for searches you start yourself.`}</p>
       {b.key_configured && <p className="mt-1 text-sm text-muted">{b.checked_at ? `SerpApi’s own count, from ${ago(b.checked_at)}, plus anything FlightLens used since.` : "SerpApi couldn’t be asked, so this is FlightLens’s own count and may be low."}</p>}
       <p className="mt-1 text-sm text-muted">{friend ? "Every flight search uses these, and so does confirming a price with the airline." : "Paid checks confirm prices with the airline. Each option takes 2 to 4."}</p>
       {b.ledger_used > 0 && <>
@@ -90,13 +92,16 @@ function PaidChecks({ b, reload }: { b: Budget; reload: () => void }) {
   );
 }
 
+const NEXT = 5;
+
 function Next({ upcoming, runs, home }: { upcoming: Upcoming[]; runs: RunSummary[]; home: Data["home"] }) {
   const soon = upcoming.filter((u) => u.next_run).sort((a, b) => a.next_run!.localeCompare(b.next_run!));
-  const city = (trip: string) => runs.find((r) => r.trip === trip)?.city ?? trip;
-  // The city, or the trip's own name when two of these trips go to the same one.
-  const name = (u: Upcoming) => (upcoming.some((x) => x.trip !== u.trip && city(x.trip) === city(u.trip)) ? u.trip : city(u.trip));
+  const [all, setAll] = useState(false);
+  const last = (trip: string) => runs.find((r) => r.trip === trip), city = (trip: string) => last(trip)?.city ?? trip;
+  // Where it goes, or the trip's own name when two of these trips start with the same city.
+  const name = ({ trip }: Upcoming) => { const run = last(trip); return (upcoming.some((x) => x.trip !== trip && city(x.trip) === city(trip)) ? null : run && goesTo(run)) ?? trip; };
   const waiting = upcoming.filter((u) => u.waiting_until).sort((a, b) => a.waiting_until!.localeCompare(b.waiting_until!));
-  const first = soon.filter((u) => u.next_run === soon[0].next_run), later = soon.slice(first.length);
+  const first = soon.filter((u) => u.next_run === soon[0].next_run), later = soon.slice(first.length), few = all ? later : later.slice(0, NEXT);
   const limit = (n: number) => (n ? `up to ${plural(n, "paid check")}` : "no paid checks"), sameLimit = first.every((u) => u.paid_limit === first[0].paid_limit);
   const paced = first.some((u) => u.paid_limit > 0 && u.paid_limit < u.trip_limit);
   return (
@@ -109,7 +114,8 @@ function Next({ upcoming, runs, home }: { upcoming: Upcoming[]; runs: RunSummary
       <p className="mb-0.5 mt-1.5 text-2xl font-medium tracking-tight">{soon.length ? cap(dayAndTime(soon[0].next_run!)) : "None planned"}</p>
       {soon.length ? <>
         <p className="break-words text-muted">{sameLimit ? `${list(first.map(name))}. ${cap(limit(first[0].paid_limit))}${first.length > 1 && first[0].paid_limit ? " each" : ""}` : list(first.map((u) => `${name(u)} (${limit(u.paid_limit)})`))}.{paced && ` That’s fewer than ${first.length > 1 ? "a trip’s own limit" : `the trip’s limit of ${first[0].trip_limit}`}, so the month’s checks last.`}</p>
-        {later.map((u) => <p key={u.id} className="mt-1 break-words text-sm text-muted">Then {name(u)}, {dayAndTime(u.next_run!)}</p>)}
+        {few.map((u) => <p key={u.id} className="mt-1 break-words text-sm text-muted">Then {name(u)}, {dayAndTime(u.next_run!)}</p>)}
+        {later.length > few.length && <button type="button" className="link mt-1.5 text-sm" onClick={() => setAll(true)}>Show {later.length - few.length} more</button>}
       </> : <p className="text-muted">Turn on automatic searches in a trip.</p>}
       <div className="mb-3.5 mt-4.5 border-t border-line" />
       {home.online !== null && <><p className={`home flex items-center gap-2.5 font-medium ${home.online ? "on" : ""}`}>{home.online ? "Your home computer is connected" : "Your home computer isn’t connected"}</p>
@@ -179,7 +185,7 @@ function Run({ r }: { r: RunSummary }) {
         {[...new Set(r.alerts)].map((a) => { const n = r.alerts.filter((x) => x === a).length; return <p key={a} className="mt-1.5 text-muted">Alert sent{n > 1 && ` ${n} times`}: {a.replace("airline-direct", "confirmed by the airline")}</p>; })}
         {r.alerts.some((a) => /^[✈↓]/.test(a)) && <p className="mt-1.5 text-sm text-muted">An alert is about specific flights, so its price can differ from the trip’s lowest price above.</p>}
         {r.detail && <Technical className="mt-1.5" lines={[r.detail]} />}
-        {r.city && r.trip && <Link href={`/trip?name=${encodeURIComponent(r.trip)}`} className="btn mt-3 text-sm">Open {r.trip}</Link>}
+        {r.city && r.trip && <Link href={`/trip?name=${encodeURIComponent(r.trip)}`} className="btn mt-3 max-w-full text-sm">Open {r.trip}</Link>}
         {!r.city && r.trip && <p className="mt-1.5 text-muted">This trip was deleted. Its history stays here.</p>}
       </div>
     </details>
@@ -188,7 +194,7 @@ function Run({ r }: { r: RunSummary }) {
 
 /** What one run found, as a sentence. In the past tense: an older run's price isn't today's. How many dates got no answer is in the tag beside it. */
 function Sentence({ r }: { r: RunSummary }) {
-  const city = r.city ?? (r.trip ? `${r.trip} (deleted)` : "this trip");
+  const city = goesTo(r) ?? (r.trip ? `${r.trip} (deleted)` : "this trip");
   const total = r.dates_total + r.one_way_total;
   const price = (n: number) => <b className="font-semibold">{money(n)}</b>;
   if (r.status === "running") return r.job === "verify" ? <>Confirming {city} prices with the airlines now.</> : <>Searching {city} now.</>;
@@ -206,6 +212,7 @@ function Sentence({ r }: { r: RunSummary }) {
   const found = r.confirmed_price ?? r.price, before = r.confirmed_price != null ? r.previous_confirmed : r.previous_price;
   if (found == null && r.edited) return <>Searched {city}, before you changed the trip.</>;
   if (found == null && noTotal(r)) return <>Couldn’t get a total for {city}, because some flights weren’t checked. The price is unknown.</>;
+  if (found == null && r.none_listed) return <>No flights were listed for {city}.</>;
   if (found == null) return r.dates_total ? <>Nothing for {city} fits your rules.</> : r.one_way_confirmed != null ? <>{city} was {price(r.one_way_confirmed)} one way from the airline.</> : <>Checked {plural(total, "one-way date")} for {city}.</>;
   const lowest = <>The lowest {r.confirmed_price != null && "airline "}price for {city}</>, seller = r.confirmed_price != null ? "" : ", seller not confirmed";
   const move = before == null ? 0 : Math.round(found) - Math.round(before);

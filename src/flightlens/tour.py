@@ -375,12 +375,13 @@ class Found:
     queries: dict[Hop, dict] = field(default_factory=dict)  # what was asked, with the rules it was asked with (asked.py)
 
     def state(self, hop: Hop, options: list[Flight]) -> str:
-        """ok | none (nothing fits) | failed (unknown) | limited (left out to stay within the limit) | new (never searched)"""
+        """ok | none (nothing fits) | empty (no flights listed) | failed (unknown) | limited (left out to stay within the
+        limit) | new (never searched)"""
         from flightlens.search import NOT_SEARCHED
         status, error = self.searched.get(hop, ("new", None))
         if status == "source_error":
             return "limited" if error == NOT_SEARCHED else "failed"
-        return status if status == "new" else "ok" if any(f.fits for f in options) else "none"
+        return status if status == "new" else "ok" if any(f.fits for f in options) else "none" if options else "empty"
 
 
 class TourPrices:
@@ -567,12 +568,24 @@ class TourPrices:
                 best = (c.short, c.price, n, c)
         return best and best[3]
 
+    def none_listed(self, run: Found | None) -> bool:
+        """Every plan has a flight that this run's search worked for and listed nothing. That isn't the rules' doing."""
+        if not run:
+            return False
+        found, plans = self.options(run, checked=False), self._open(date.fromisoformat(run.at[:10]))
+
+        def missing(plan: Plan) -> bool:
+            legs, both = self._every[plan]
+            ends = {0, len(legs) - 1} if found.get(both) else set()  # a round trip has these two flights
+            return any(h and n not in ends and run.state(h, found.get(h, [])) == "empty" for n, (_, h, _) in enumerate(legs))
+        return all(map(missing, plans))
+
     def counts(self) -> dict:
         """How the latest run's searches went, for the flights the trip needs now."""
         need, rules = searches(self.trip, date.today()), asked(self.trip)
         states = [self.now.state(h, self.options(self.now).get(h, [])) if self.now else "new" for h in need]
         if self.now:  # a search with stricter rules than now may have left out a cheaper flight
-            states = ["new" if s in ("ok", "none") and looser(rules, self.now.queries[h]) else s
+            states = ["new" if s in ("ok", "none", "empty") and looser(rules, self.now.queries[h]) else s
                       for h, s in zip(need, states, strict=True)]
         return {"total": len(need), "failed": states.count("failed"), "limited": states.count("limited"), "missing": states.count("new")}
 

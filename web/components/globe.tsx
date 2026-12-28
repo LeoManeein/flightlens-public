@@ -28,7 +28,7 @@ const DOTS: Vec[] = (() => {
 
 export const LINES: Record<TripState, { color: string; width: number; dash: number[] }> = {
   good: { color: "--accent", width: 2.6, dash: [] }, over: { color: "--ink", width: 1.7, dash: [] }, priced: { color: "--ink", width: 1.7, dash: [] },
-  failed: { color: "--muted", width: 1.7, dash: [8, 6] }, none: { color: "--muted", width: 1.7, dash: [12, 5, 2, 5] }, new: { color: "--muted", width: 1.7, dash: [0.1, 7] },
+  failed: { color: "--muted", width: 1.7, dash: [8, 6] }, none: { color: "--muted", width: 1.7, dash: [12, 5, 2, 5] }, empty: { color: "--muted", width: 1.7, dash: [12, 5, 2, 5, 2, 5] }, new: { color: "--muted", width: 1.7, dash: [0.1, 7] },
   past: { color: "--muted", width: 1.7, dash: [2, 9] },
 };
 
@@ -115,7 +115,7 @@ export default function Globe({ routes, selected, onSelect }: { routes: Route[];
 
   return (
     <canvas ref={canvas} role="img" aria-label="Globe with the routes you are considering. The same trips are in the list."
-      className="absolute inset-0 block h-full w-full cursor-grab touch-pan-y active:cursor-grabbing"
+      className="block h-full w-full cursor-grab touch-pan-y active:cursor-grabbing"
       onPointerDown={(e) => {
         cancelAnimationFrame(frame.current);
         drag.current = { x: e.clientX, y: e.clientY, cam: cam.current ?? [-45, 32], moved: false, trail: [] };

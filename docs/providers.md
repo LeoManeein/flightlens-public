@@ -80,3 +80,10 @@ From live testing in December 2026. The fixtures in `tests/fixtures/` follow the
 - The fare shown in Google's search row didn't match either of the airline's own fares. The airline sold a cheaper one directly.
 - Two airlines had been rejected by the carry-on rules table, but the check found fares on both that included a bag and
   together beat the best option from search alone. This is why options rejected *only* for carry-on are still checked.
+
+## Google's price calendar, and long round trips
+
+- SerpApi's `google_flights_calendar` gives the lowest price for each leaving day: one paid search covers up to 200 days at one length of stay, or one way. It has prices only, no flights, and takes stops, airlines and hours but not a carry-on. So it only helps to choose dates ([`flexible.py`](../src/flightlens/flexible.py)).
+- A list of airports gets no prices, so the calendar is asked for the main airport of a trip that has several. New York is the exception: its city code covers all three.
+- The free round-trip search lists few departures once the stay is over 31 nights. The full search through SerpApi takes 2 paid searches, so longer trips use that and say so.
+- Return fares are looked up for only the five cheapest departures. Leaving after work saves a day off but is rarely among them, so one of the five is always an evening departure, if there is one.

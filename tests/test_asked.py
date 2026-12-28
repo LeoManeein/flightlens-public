@@ -23,6 +23,8 @@ class Told(FakeProvider):
     ({"max_stops": 0}, {"max_stops": 1}, True), ({"max_stops": 1}, {"max_stops": 0}, False),
     ({"max_duration_hours": 6}, {"max_duration_hours": 8}, True), ({"max_duration_hours": 6}, {"max_duration_hours": None}, True),
     ({"max_duration_hours": None}, {"max_duration_hours": 6}, False), ({"exclude_carriers": ["NK"]}, {"exclude_carriers": []}, True),
+    ({"only_carriers": ["DL"]}, {"only_carriers": []}, True), ({"only_carriers": ["DL"]}, {"only_carriers": ["DL", "UA"]}, True),
+    ({"only_carriers": []}, {"only_carriers": ["DL"]}, False), ({"only_carriers": ["DL", "UA"]}, {"only_carriers": ["UA"]}, False),
     ({"min_hours_at_destination": 24}, {"min_hours_at_destination": None}, False)])
 def test_looser_rules_ask_for_a_new_search(app, monkeypatch, before, after, needed):  # noqa: F811
     paths, c = app

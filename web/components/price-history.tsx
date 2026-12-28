@@ -1,6 +1,6 @@
 "use client";
 import { History } from "@/lib/api";
-import { day, money, monthDay, onMyClock, plural, when } from "@/lib/format";
+import { day, money, onMyClock, pastDay, plural, when } from "@/lib/format";
 
 const SHOWN = 60;
 
@@ -12,7 +12,7 @@ export function PriceHistory({ runs: all, target, flights }: { runs: History["ru
   const latest = priced[priced.length - 1], dayOf = (r: History["runs"][number]) => r.started_at.slice(0, 10);
   const missed = runs.slice(runs.indexOf(latest) + 1).filter((r) => r.failed || r.dates_failed).length;
   if (priced.every((r) => dayOf(r) === dayOf(latest))) return (
-    <p>{latest.best_verified != null ? `The airline price was ${money(latest.best_verified)}` : `The ${flights ? "search" : "lowest"} price was ${money(latest.best_price)}, seller not confirmed,`} on {monthDay(latest.started_at)}.
+    <p>{latest.best_verified != null ? `The airline price was ${money(latest.best_verified)}` : `The ${flights ? "search" : "lowest"} price was ${money(latest.best_price)}, seller not confirmed,`} on {pastDay(latest.started_at)}.
       {missed > 0 && ` ${missed === 1 ? "A later search" : `${missed} later searches`} couldn’t check, so the price now is unknown.`}
       <span className="text-muted"> A chart appears once prices are found on a second day.</span></p>
   );
@@ -36,11 +36,11 @@ export function PriceHistory({ runs: all, target, flights }: { runs: History["ru
   const end = runs.indexOf(last), low = Math.min(...told.map((r) => r[key]!)), high = Math.max(...told.map((r) => r[key]!));
   return (
     <figure>
-      <p>{told.length === 1 ? `The ${what} was ${money(b)} on ${monthDay(last.started_at)}.`
-        : a === b ? <>The {what} is back at {money(b)}, the same as on {monthDay(first.started_at)}.</>
-          : <>The {what} {isToday ? "" : "had "}{b < a ? isToday ? "fell" : "fallen" : isToday ? "rose" : "risen"} from {money(a)} to <b className={target != null && b <= target ? "text-hot" : ""}>{money(b)}</b> between {monthDay(first.started_at)} and {isToday ? "today" : monthDay(last.started_at)}.</>}</p>
+      <p>{told.length === 1 ? `The ${what} was ${money(b)} on ${pastDay(last.started_at)}.`
+        : a === b ? <>The {what} is back at {money(b)}, the same as on {pastDay(first.started_at)}.</>
+          : <>The {what} {isToday ? "" : "had "}{b < a ? isToday ? "fell" : "fallen" : isToday ? "rose" : "risen"} from {money(a)} to <b className={target != null && b <= target ? "text-hot" : ""}>{money(b)}</b> between {pastDay(first.started_at)} and {isToday ? "today" : pastDay(last.started_at)}.</>}</p>
       <svg viewBox={`0 0 ${W} ${H}`} className="mt-2.5 h-auto w-full text-[11px]" role="img"
-        aria-label={`${flights ? `Price of ${flights}` : "Best price"} by search, from ${money(a)} on ${monthDay(first.started_at)} to ${money(b)} on ${monthDay(last.started_at)}.${near ? ` Target ${money(target)}.` : ""}`}>
+        aria-label={`${flights ? `Price of ${flights}` : "Best price"} by search, from ${money(a)} on ${pastDay(first.started_at)} to ${money(b)} on ${pastDay(last.started_at)}.${near ? ` Target ${money(target)}.` : ""}`}>
         {near && <path d={`M${L} ${y(target)}H${W - R}`} stroke="var(--muted)" strokeDasharray="4 4" />}
         <path d={path("best_price")} fill="none" stroke="var(--muted)" strokeWidth="1.5" />
         <path d={path("best_verified")} fill="none" stroke="var(--ink)" strokeWidth="2.4" strokeLinejoin="round" />
@@ -56,8 +56,8 @@ export function PriceHistory({ runs: all, target, flights }: { runs: History["ru
         ))}
         <text x="0" y={y(high) + 4} fill="var(--muted)">{money(high)}</text>
         {y(low) - y(high) > 14 && <text x="0" y={y(low) + 4} fill="var(--ink)">{money(low)}</text>}
-        <text x={L} y={H - 2} fill="var(--muted)">{monthDay(runs[0].started_at)}</text>
-        {runs.length > 1 && <text x={W - R} y={H - 2} textAnchor="end" fill="var(--muted)">{monthDay(runs[runs.length - 1].started_at)}</text>}
+        <text x={L} y={H - 2} fill="var(--muted)">{pastDay(runs[0].started_at)}</text>
+        {runs.length > 1 && <text x={W - R} y={H - 2} textAnchor="end" fill="var(--muted)">{pastDay(runs[runs.length - 1].started_at)}</text>}
       </svg>
       <figcaption className="text-sm text-muted">
         {!confirmed.length ? "Search prices, seller not confirmed." : <>Thick line: confirmed by the airline. Thin line: {flights ? "the search price" : "lowest search price"}, seller not confirmed.</>}{runs.some((r) => r.failed) && " ? means that search got no answer."}

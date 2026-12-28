@@ -1,11 +1,22 @@
 /** Airlines the form knows by name. Any other airline works by its 2-character code. */
 const AIRLINES: Record<string, string> = {
-  AA: "American", AC: "Air Canada", AF: "Air France", AM: "Aeromexico", AS: "Alaska", AV: "Avianca", AY: "Finnair", B6: "JetBlue",
-  BA: "British Airways", CM: "Copa", DD: "Nok Air", DL: "Delta", EI: "Aer Lingus", EK: "Emirates", F8: "Flair", FD: "Thai AirAsia", F9: "Frontier", FI: "Icelandair",
-  G4: "Allegiant", HA: "Hawaiian", IB: "Iberia", JL: "Japan Airlines", KE: "Korean Air", KL: "KLM", LA: "LATAM", LH: "Lufthansa",
-  LX: "Swiss", MX: "Breeze", NH: "ANA", NK: "Spirit", PD: "Porter", PG: "Bangkok Airways", QF: "Qantas", QR: "Qatar Airways", SL: "Thai Lion Air", SQ: "Singapore Airlines",
-  SY: "Sun Country", TG: "Thai Airways", TK: "Turkish Airlines", TP: "TAP Portugal", TS: "Air Transat", UA: "United", VS: "Virgin Atlantic", VZ: "Thai Vietjet", WN: "Southwest",
-  WS: "WestJet", XP: "Avelo", Y4: "Volaris",
+  "5J": "Cebu Pacific", "6E": "IndiGo", "7C": "Jeju Air", A3: "Aegean", AA: "American", AC: "Air Canada", AD: "Azul",
+  AE: "Mandarin Airlines", AF: "Air France", AI: "Air India", AK: "AirAsia", AM: "Aeromexico", AR: "Aerolíneas Argentinas",
+  AS: "Alaska", AT: "Royal Air Maroc", AV: "Avianca", AY: "Finnair", AZ: "ITA Airways", B6: "JetBlue", BA: "British Airways",
+  BC: "Skymark", BR: "EVA Air", BT: "airBaltic", BW: "Caribbean Airlines", BX: "Air Busan", CA: "Air China", CM: "Copa",
+  CZ: "China Southern", DD: "Nok Air", DE: "Condor", DL: "Delta", EI: "Aer Lingus", EK: "Emirates", ET: "Ethiopian", EW: "Eurowings",
+  EY: "Etihad", F8: "Flair", F9: "Frontier", FD: "Thai AirAsia", FI: "Icelandair", FR: "Ryanair", FZ: "flydubai", G3: "GOL",
+  G4: "Allegiant", G9: "Air Arabia", GA: "Garuda Indonesia", GF: "Gulf Air", H2: "Sky Airline", HA: "Hawaiian", HU: "Hainan Airlines",
+  IB: "Iberia", IT: "Tigerair Taiwan", JA: "JetSMART", JL: "Japan Airlines", JQ: "Jetstar", JU: "Air Serbia", KE: "Korean Air",
+  KL: "KLM", KQ: "Kenya Airways", LA: "LATAM", LH: "Lufthansa", LJ: "Jin Air", LO: "LOT", LX: "Swiss", MH: "Malaysia Airlines",
+  MM: "Peach", MS: "EgyptAir", MU: "China Eastern", MX: "Breeze", NH: "ANA", NK: "Spirit", NZ: "Air New Zealand", OS: "Austrian",
+  OU: "Croatia Airlines", OZ: "Asiana", PC: "Pegasus", PD: "Porter", PG: "Bangkok Airways", PK: "Pakistan International",
+  PR: "Philippine Airlines", QF: "Qantas", QH: "Bamboo Airways", QR: "Qatar Airways", RJ: "Royal Jordanian", RO: "TAROM",
+  SA: "South African Airways", SK: "SAS", SL: "Thai Lion Air", SM: "Air Cairo", SN: "Brussels Airlines", SQ: "Singapore Airlines",
+  SV: "Saudia", SY: "Sun Country", TG: "Thai Airways", TK: "Turkish Airlines", TP: "TAP Portugal", TR: "Scoot", TS: "Air Transat",
+  TW: "T’way Air", U2: "easyJet", UA: "United", UL: "SriLankan", UO: "HK Express", UP: "Bahamasair", UX: "Air Europa",
+  VA: "Virgin Australia", VB: "Viva", VN: "Vietnam Airlines", VS: "Virgin Atlantic", VY: "Vueling", VZ: "Thai Vietjet", W6: "Wizz Air",
+  WM: "Winair", WN: "Southwest", WS: "WestJet", WY: "Oman Air", XP: "Avelo", XY: "flynas", Y4: "Volaris",
 };
 export const AIRLINE_NAMES = Object.values(AIRLINES).sort();
 export const airlineName = (code: string) => AIRLINES[code] ?? code;

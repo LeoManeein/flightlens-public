@@ -14,7 +14,8 @@ from flightlens.carry_on import CarryOnRules
 from flightlens.combine import combine_one_ways
 from flightlens.config import TripConfig, TripPrefs
 from flightlens.dates import expand_date_pairs
-from flightlens.filters import Evaluation, evaluate_itinerary, evaluate_offer
+from flightlens.filters import Evaluation, airlines_allowed, evaluate_itinerary, evaluate_offer
+from flightlens.flexible import is_long
 from flightlens.models import CarryOn, CashOffer, SearchOutcome, SearchStatus, Ticketing
 from flightlens.providers.base import CashProvider
 from flightlens.ruled_out import variants
@@ -26,6 +27,8 @@ from flightlens.workdays import WorkCalendar
 RETRY_AFTER_S = 60.0
 
 
+# Saved with a round trip over 31 nights that only the free search priced (docs/providers.md): it lists few of the departures.
+PARTLY = "the free search lists only some round trips this long; checking them all takes 2 paid searches"
 NOT_SEARCHED = "not searched, to stay within this run's limit of paid searches"
 
 
@@ -60,6 +63,7 @@ class TripSearchResult(BaseModel):
     pairs: list[PairResult]
     outbound_only: list[tuple[date, SearchOutcome]] = Field(default_factory=list)
     inbound_only: list[tuple[date, SearchOutcome]] = Field(default_factory=list)
+    one_way_price: float | None = None  # the lowest that fits the rules, for a trip that only goes there
 
 
 class PaidPlan(BaseModel):
@@ -125,7 +129,7 @@ def _dedupe(evals: list[Evaluation]) -> list[Evaluation]:
 
 
 def _can_pass(offer: CashOffer, prefs: TripPrefs, rules: CarryOnRules) -> bool:
-    return not set(offer.carriers) & set(prefs.exclude_carriers) and not (
+    return all(airlines_allowed(it, prefs) for it in offer.itineraries) and not (
         prefs.carry_on_required and rules.for_offer(offer) == CarryOn.EXCLUDED)
 
 
@@ -183,6 +187,19 @@ def _fill_from_backup(backup: CashProvider, jobs, done: dict[tuple, SearchOutcom
         done[key] = got
 
 
+def _in_full(call, full: CashProvider | None):
+    """A round trip over 31 nights: from `full` (paid), or else from the free search, marked as PARTLY priced. A friend's search
+    and the backup are paid already."""
+    def ask(src: CashProvider) -> SearchOutcome:
+        if src.name == "serpapi":
+            return call(src)
+        if full and (got := call(full)).status != SearchStatus.SOURCE_ERROR:
+            return got
+        free = call(src)
+        return free if free.status == SearchStatus.SOURCE_ERROR else free.model_copy(update={"error": PARTLY})
+    return ask
+
+
 def _run_all(jobs, provider: CashProvider, backup: CashProvider | None, pairs, retry_after: float | None, sleep, tick) -> dict:
     """Every search as {key: outcome}. Google throttles bursts; a failure often clears after a pause. One retry pass, then the
     backup, then it stays unknown."""
@@ -210,7 +227,8 @@ def _with_rules(o: SearchOutcome, trip: TripConfig, query: dict | None = None) -
     return o.model_copy(update={"query": {**(o.query if query is None else query), **stops, **rules}})
 
 
-def _run_tour_search(trip: TripConfig, provider: CashProvider, today: date, plan: PaidPlan | None, run) -> TripSearchResult:
+def _run_tour_search(trip: TripConfig, provider: CashProvider, today: date, plan: PaidPlan | None, run,
+                     full: CashProvider | None = None) -> TripSearchResult:
     """A trip with several stops: one search for each flight and day it could need, and the round trips from home. The plans
     are compared later, from the stored prices (tour.py)."""
     started, need, stops, t = datetime.now(), searches(trip, today), trip.prefs.max_stops, trip.tour
@@ -219,7 +237,10 @@ def _run_tour_search(trip: TripConfig, provider: CashProvider, today: date, plan
         return src.search_round_trip(h.frm, h.to, h.day, h.back, max_stops=stops, out_leg=t.there, ret_leg=t.home,
                                      prefs=trip.prefs) if h.back \
             else src.search_one_way(h.frm, h.to, h.day, max_stops=stops)
-    jobs = [(h, f"{'round trip' if h.back else 'one-way'} {h.frm}→{h.to} {h.day}", lambda src, h=h: ask(src, h))
+    def call(h: Hop):
+        plain = lambda src: ask(src, h)  # noqa: E731
+        return _in_full(plain, full) if h.back and is_long((h.day, h.back)) else plain
+    jobs = [(h, f"{'round trip' if h.back else 'one-way'} {h.frm}→{h.to} {h.day}", call(h))
             for h in need if plan is None or h in plan.keys]
     done = run(jobs)
     # Named here, not by the provider, so a stored search can always be matched to its flight.
@@ -234,15 +255,15 @@ def run_trip_search(trip: TripConfig, provider: CashProvider, rules: CarryOnRule
                     include_round_trip: bool = True, top_n: int = 5, today: date | None = None,
                     progress=None, cal: WorkCalendar | None = None, retry_after: float | None = None,
                     sleep: Callable[[float], None] = time.sleep, backup: CashProvider | None = None,
-                    plan: PaidPlan | None = None) -> TripSearchResult:
+                    plan: PaidPlan | None = None, full: CashProvider | None = None) -> TripSearchResult:
     """Search every date pair. With `retry_after`, searches that failed are re-run once after that many seconds.
     Any that still fail go to `backup` (paid, so it has its own limit). With a `plan`, only its searches run, and the
-    other dates are unknown."""
+    other dates are unknown. `full`: a paid source for the round trips the free one can't price in full."""
     started = datetime.now()
     cal = cal or WorkCalendar()
     if trip.tour:
         return _run_tour_search(trip, provider, today or date.today(), plan,
-                                lambda jobs: _run_all(jobs, provider, backup, [], retry_after, sleep, progress or (lambda msg: None)))
+                                lambda jobs: _run_all(jobs, provider, backup, [], retry_after, sleep, progress or (lambda msg: None)), full)
     pairs, extra_dates, inbound_dates = _dates_to_search(trip, today, cal)
     legs, prefs = [trip.outbound, trip.return_], trip.prefs
     home, away = trip.route  # each may be several airports, which one search covers
@@ -258,10 +279,10 @@ def run_trip_search(trip: TripConfig, provider: CashProvider, rules: CarryOnRule
                      lambda src, d=d: src.search_one_way(away, home, d, max_stops=prefs.max_stops)))
     if include_round_trip:
         for p in pairs:
-            jobs.append((("rt", p), f"round trip {p[0]} – {p[1]}",
-                         lambda src, p=p: src.search_round_trip(home, away, p[0], p[1],
-                                                                max_stops=prefs.max_stops, out_leg=trip.outbound,
-                                                                ret_leg=trip.return_, top_n=top_n, prefs=prefs)))
+            def both(src, p=p):
+                return src.search_round_trip(home, away, p[0], p[1], max_stops=prefs.max_stops, out_leg=trip.outbound,
+                                             ret_leg=trip.return_, top_n=top_n, prefs=prefs)
+            jobs.append((("rt", p), f"round trip {p[0]} – {p[1]}", _in_full(both, full) if is_long(p) else both))
     done: dict[tuple, SearchOutcome] = {}
     if plan:
         for key, _, _ in jobs:
@@ -314,7 +335,9 @@ def run_trip_search(trip: TripConfig, provider: CashProvider, rules: CarryOnRule
             status = PairStatus.NO_MATCH if candidates else PairStatus.NO_RESULTS
         results.append(PairResult(dates=p, status=status, passing=passing, rejected=rejected, errors=errors))
 
+    going = [evaluate_offer(o, legs[:1], prefs, rules) for d in extra_dates for o in outs[d].offers] if trip.one_way else []
     outcomes = [_with_rules(o, trip) for o in (*outs.values(), *rets.values(), *rts.values())]
     return TripSearchResult(trip=trip, started_at=started, finished_at=datetime.now(), outcomes=outcomes, pairs=results,
                             outbound_only=[(d, outs[d]) for d in extra_dates],
-                            inbound_only=[(d, rets[d]) for d in inbound_dates])
+                            inbound_only=[(d, rets[d]) for d in inbound_dates],
+                            one_way_price=min((e.offer.price for e in going if e.passes), default=None))

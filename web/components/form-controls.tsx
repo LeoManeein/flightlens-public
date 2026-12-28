@@ -82,7 +82,7 @@ export function Remove({ label, onClick }: { label: string; onClick: () => void 
 }
 
 /** Airlines by name or code, stored as the 2-character codes the search compares. */
-export function SkipAirlines({ label, codes, onChange }: { label: string; codes: string[]; onChange: (codes: string[]) => void }) {
+export function AirlineChips({ label, codes, placeholder, hint, onChange }: { label: string; codes: string[]; placeholder: string; hint: string; onChange: (codes: string[]) => void }) {
   const [text, setText] = useState("");
   const [unknown, setUnknown] = useState<string | null>(null);
   const id = useId();
@@ -98,14 +98,15 @@ export function SkipAirlines({ label, codes, onChange }: { label: string; codes:
       <label htmlFor={id} className="label">{label}</label>
       <div className="flex flex-wrap items-center gap-2">
         {codes.map((c) => (
-          <span key={c} className="chip">{airlineName(c)}<Remove label={`Stop skipping ${airlineName(c)}`} onClick={() => onChange(codes.filter((x) => x !== c))} /></span>
+          <span key={c} className="chip">{airlineName(c)}<Remove label={`${label}: remove ${airlineName(c)}`} onClick={() => onChange(codes.filter((x) => x !== c))} /></span>
         ))}
-        <input id={id} list={`${id}-names`} className="input !w-auto min-w-32 flex-1" placeholder="e.g. Frontier, Allegiant" value={text}
+        <input id={id} list={`${id}-names`} className="input !w-auto min-w-32 flex-1" placeholder={codes.length ? "Add another" : placeholder} value={text}
           onChange={(e) => { setUnknown(null); if (AIRLINE_NAMES.includes(e.target.value)) add(e.target.value); else setText(e.target.value); }}
           onKeyDown={(e) => { if (e.key === "Enter" || e.key === ",") { e.preventDefault(); add(text); } }}
           onBlur={() => text && add(text)} />
         <datalist id={`${id}-names`}>{AIRLINE_NAMES.map((n) => <option key={n} value={n} />)}</datalist>
       </div>
+      <p className="hint">{hint}</p>
       {unknown && <p role="alert" className="mt-1.5 text-sm font-medium">Not added: {unknown}. Try the airline’s 2-character code.</p>}
     </div>
   );

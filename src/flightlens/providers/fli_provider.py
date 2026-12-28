@@ -24,7 +24,7 @@ from fli.search import SearchFlights, SearchParseError, _tfs, flights
 from fli.search.client import Client
 
 from flightlens.config import LegPrefs, TimeWindow, TripPrefs, split_airports
-from flightlens.filters import evaluate_itinerary
+from flightlens.filters import airlines_allowed, evaluate_itinerary
 from flightlens.home import HomeOffline, never_on_server
 from flightlens.models import CashOffer, Freshness, Itinerary, SearchOutcome, Segment, Ticketing
 
@@ -38,6 +38,7 @@ MIN_GAP_S, MAX_GAP_S = 2.0, 4.0
 EVERY_FLIGHT = "tfu=EgYIABABGAA"
 # Even then Google stops at 300, keeping the cheapest. A list this long gets the nonstops and other shorter flights added.
 FULL_LIST = 290
+AFTER_WORK = 18  # the hour from which leaving takes no day off, unless someone's work calendar says otherwise
 # Returns kept for each departure of a round trip: those that fit the rules, and a few that show why others don't.
 KEEP_FITTING, KEEP_OTHERS = 40, 5
 
@@ -184,7 +185,8 @@ def _leg_restrictions(leg: LegPrefs | None) -> TimeRestrictions | None:
 
 class _Search(SearchFlights):
     """Fli asks for the return flights of the cheapest few departures. These are the cheapest that fit the trip's rules, so a full
-    list doesn't spend them on long flights nobody can take. If none fits, they are the cheapest, to show why."""
+    list doesn't spend them on long flights nobody can take, with one after work
+    (`_with_an_evening`). If none fits, they are the cheapest, to show why."""
 
     def __init__(self):
         super().__init__()
@@ -206,14 +208,25 @@ class _Search(SearchFlights):
         every = {_itinerary(f).key: f for f in [*(more or []), *(found or [])]}
         return sorted(every.values(), key=lambda f: (f.price is None, f.price or 0)) or None
 
-    def _expand_multi_leg(self, flights, filters, **kw):
+    def _expand_multi_leg(self, flights, filters, *, top_n, **kw):
         fitting = [f for f in flights if self.fits(_itinerary(f))] if self.fits else flights
-        return super()._expand_multi_leg(fitting or flights, filters, **kw)
+        return super()._expand_multi_leg(_with_an_evening(fitting, top_n) or flights, filters, top_n=top_n, **kw)
+
+
+def _with_an_evening(fitting: list[FlightResult], top_n: int) -> list[FlightResult]:
+    """Leaving after work saves a day off, so it can be the best trip without being among the cheapest departures. When none of those
+    does, the cheapest that leaves then takes the last place. It takes no request more."""
+    def after_work(f: FlightResult) -> bool:
+        leaves = f.legs[0].departure_datetime
+        return leaves.weekday() < 5 and leaves.hour >= AFTER_WORK
+    first, rest = fitting[:top_n], fitting[top_n:]
+    late = next((f for f in rest if after_work(f) and f.price is not None), None)
+    return fitting if late is None or top_n < 2 or any(map(after_work, first)) else [*first[:-1], late]
 
 
 def _fits(leg: LegPrefs | None, max_stops: int, prefs: TripPrefs | None) -> Callable[[Itinerary], bool]:
     prefs = prefs or TripPrefs(max_stops=max_stops)
-    return lambda it: not evaluate_itinerary(it, leg or LegPrefs(), prefs) and not set(prefs.exclude_carriers) & set(it.carriers)
+    return lambda it: not evaluate_itinerary(it, leg or LegPrefs(), prefs) and airlines_allowed(it, prefs)
 
 
 def _worth_keeping(offers: list[CashOffer], fits: Callable[[Itinerary], bool]) -> list[CashOffer]:

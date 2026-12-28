@@ -216,6 +216,26 @@ def test_a_plan_that_cuts_a_stay_short_never_beats_one_that_does_not(app):
     assert r["chosen"]["price"] == 400 and all(s["nights"] >= s["asked"] for p in r["plans"] for s in p["stops"])
 
 
+def test_plans_left_out_for_cutting_a_stay_short_are_counted(app):
+    """They have prices, so "2 of 6 plans" alone would read as if the others had none."""
+    c, search = app
+    search(Fares(slow="BOS"), body(*LOOP))
+    r = c.get(URL).json()
+    assert r["n_short"] > 0 and r["n_priced"] + r["n_short"] == r["n_plans"]
+    search(Fares())
+    assert c.get(URL).json()["n_short"] == 0
+
+
+def test_a_trip_leaving_from_many_airports_is_priced_once(app, monkeypatch):
+    from flightlens.web import api
+    c, search = app
+    search(Fares(), body(*LOOP) | {"origin": "JFK,LGA,EWR"})
+    made, real = [], api.tour_overview
+    monkeypatch.setattr(api, "tour_overview", lambda prices: made.append(1) or real(prices))
+    assert [a["code"] for a in c.get(f"/api/trips/{NAME}/results").json()["leave_from"]] == ["JFK", "LGA", "EWR"]
+    assert len(made) == 1
+
+
 def test_the_best_plan_in_each_order_is_offered(app):
     c, search = app
     search(Fares({("DEN", "SEA", f"2038-02-{d:02}"): 40 for d in range(9, 18)}), body(("DEN", 5), ("SEA", 5), any_order=True))
@@ -282,6 +302,26 @@ def test_no_flight_that_fits_is_not_a_failure(app):
     r = c.get(URL).json()["chosen"]
     assert r["price"] is None and {f["state"] for f in r["flights"]} == {"none"}
     assert r["flights"][0]["options"][0]["reasons"] == ["excluded carrier DL"]
+    assert overview(c)["none_listed"] is False and run_of(c)["none_listed"] is False
+
+
+def test_a_flight_nobody_lists_is_not_blamed_on_the_rules(app):
+    c, search = app
+    fares = Fares()
+    listed = fares.search_one_way
+    fares.search_one_way = lambda origin, dest, day, **kw: listed(origin, dest, day, **kw) if origin != "SEA" else \
+        SearchOutcome.success("fake", "one_way", {"origin": origin, "dest": dest, "date": day.isoformat()}, [])
+    search(fares, body(*FIXED))
+    assert [f["state"] for f in c.get(URL).json()["chosen"]["flights"]] == ["ok", "ok", "empty", "ok"]
+    assert overview(c)["none_listed"] is True and run_of(c)["none_listed"] is True
+
+
+def overview(c):
+    return next(t for t in c.get("/api/trips").json() if t["trip"]["name"] == NAME)
+
+
+def run_of(c):
+    return c.get("/api/jobs", params={"trip": NAME}).json()["runs"][0]
 
 
 def test_editing_the_nights_keeps_what_is_known_and_says_what_is_not(app):
@@ -403,6 +443,7 @@ def test_the_activity_page_tells_what_the_run_found(app):
     search(Fares(), body(*LOOP))
     run = c.get("/api/jobs", params={"trip": NAME}).json()["runs"][0]
     assert (run["dates_total"], run["dates_failed"], run["price"]) == (9, 0, 400)
+    assert run["cities"] == ["Denver", "Seattle"]  # its name there: the first city alone would be another trip
 
 
 def test_searches_before_the_stops_were_added_stay_out(app):

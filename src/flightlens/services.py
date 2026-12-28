@@ -19,19 +19,19 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
-from flightlens import accounts, keys
+from flightlens import accounts, flexible, keys
 from flightlens.alerts import NullNotifier, money
 from flightlens.budget import BudgetSettings, BudgetStatus, budget_status
 from flightlens.carry_on import CarryOnRules
 from flightlens.config import WINDOWS, TripConfig
-from flightlens.dates import expand_date_pairs
+from flightlens.dates import expand_date_pairs, possible
 from flightlens.filters import Evaluation, evaluate_offer
 from flightlens.models import CashOffer, Itinerary
 from flightlens.providers.serpapi_provider import SerpApiProvider
-from flightlens.search import NOT_SEARCHED, RETRY_AFTER_S, PairStatus, TripSearchResult, plan_paid, run_trip_search
+from flightlens.search import NOT_SEARCHED, PARTLY, RETRY_AFTER_S, PairStatus, TripSearchResult, plan_paid, run_trip_search
 from flightlens.storage import Store
-from flightlens.tour import TourPrices
-from flightlens.verify.serpapi import KeyRejected, SerpApiClient, SerpApiError
+from flightlens.tour import TourPrices, searches
+from flightlens.verify.serpapi import KeyRejected, SerpApiClient, SerpApiError, asked_at
 from flightlens.verify.verifier import Verification, VerifyStatus, select_candidates, select_categories, verify_offer
 from flightlens.workdays import WorkCalendar
 
@@ -134,7 +134,7 @@ def current_budget(store: Store, paths: Paths, now: datetime | None = None, plan
 
 def scheduled_limit(store: Store, paths: Paths, trip: TripConfig, at: datetime) -> int:
     """The most paid calls this trip's automatic run at `at` may use, by run_job's own rules. For display only."""
-    if (trip.monitor.verify_top <= 0 and not paths.person) or not serpapi_key(paths):
+    if (trip.monitor.verify_top <= 0 and not paths.person and not flexible.needs_paid(trip)) or not serpapi_key(paths):
         return 0
     return min(trip.monitor.max_calls_per_run, current_budget(store, paths, at, planned=True).per_run_allowance)
 
@@ -147,16 +147,165 @@ def search_share(limit: int, kind: str, top: int) -> int:
 
 def search_cost(store: Store, paths: Paths, trip: TripConfig) -> dict | None:
     """What a friend's search started now would use, by run_job's own rules, for each kind and for an automatic run. None
-    for the owner, whose searches are free."""
+    for the owner, whose searches are free but for `extra_cost`."""
     if not paths.person:
         return None
     b, m, cal = current_budget(store, paths), trip.monitor, work_calendar(store)
 
+    # Dates still to be chosen by price estimate: about the same number of trips, whichever they turn out to be.
+    asked, first = _guessed(trip, cal), estimates_needed(store, trip, cal, date.today())
+
     def cost(kind: str, left: int) -> dict:
         limit = min(m.max_calls_per_run, left)
-        return {"limit": limit, **plan_paid(trip, search_share(limit, kind, m.verify_top), cal=cal).model_dump(exclude={"keys"})}
+        plan = plan_paid(asked, search_share(max(limit - first, 0), kind, m.verify_top), cal=cal)
+        return {"limit": limit, **plan.model_dump(exclude={"keys"}), "uses": plan.uses + first, "needs": plan.needs + first}
     return {"search": cost("search", b.manual_available), "track": cost("track", b.manual_available),
             "scheduled": cost("track", b.per_run_allowance)}
+
+
+def _guessed(trip: TripConfig, cal: WorkCalendar) -> TripConfig:
+    f, today = trip.dates.flex, date.today()
+    if not (f and f.estimate) or flexible.upcoming(trip, today):
+        return trip
+    found = flexible.best(trip, [(*c, 0.0) for c in possible(trip.dates, today, cal)], flexible.automatic(trip.dates, True), cal)
+    return _with_choices(trip, found)
+
+
+def run_cost(store: Store, paths: Paths, trip: TripConfig) -> dict | None:
+    """What a search started now takes, for its button: `search_cost` for a friend, only the paid extras for the owner, or None
+    when it is free."""
+    if paths.person:
+        return search_cost(store, paths, trip)
+    extra = extra_cost(store, paths, trip)
+    return {"owner": extra} if any(extra.values()) else None
+
+
+def extra_cost(store: Store, paths: Paths, trip: TripConfig) -> dict:
+    """What the owner's search of this trip pays for: choosing its dates by price estimate, and round trips over 31 nights."""
+    if paths.person or not flexible.needs_paid(trip):
+        return {"estimates": 0, "long": 0}
+    cal, today = work_calendar(store), date.today()
+    if trip.tour:
+        long = sum(h.back is not None and flexible.is_long((h.day, h.back)) for h in searches(trip, today))
+    else:
+        long = sum(map(flexible.is_long, expand_date_pairs(_guessed(trip, cal).dates, today=today, cal=cal)))
+    return {"estimates": estimates_needed(store, trip, cal, today), "long": 2 * long}
+
+
+# ---- price estimates (flexible.py) --------------------------------------------------------------
+
+class EstimatesFailed(Exception):
+    pass
+
+
+def _asked_for(trip: TripConfig) -> str:
+    """What estimates depend on. Not which trips were chosen from them, nor the day they were asked for."""
+    import json
+    d, f = trip.dates, trip.dates.flex
+    flex = f.model_dump(mode="json", exclude={"estimate", "all"})
+    dates = d.model_dump(mode="json", by_alias=True, include={"start", "end", "patterns", "exclude_dates", "extend_through_holidays"})
+    rules = trip.prefs.model_dump(mode="json", include={"max_stops", "exclude_carriers", "only_carriers"})
+    legs = [leg.model_dump(mode="json") for leg in (trip.outbound, trip.return_)]
+    return json.dumps([trip.route, flex, dates, rules, *legs], sort_keys=True)
+
+
+def estimates_needed(store: Store, trip: TripConfig, cal: WorkCalendar, today: date) -> int:
+    """Paid calls a run needs before it can search, because no trip was chosen yet and no estimates are fresh enough to choose by."""
+    f = trip.dates.flex
+    if trip.tour or not (f and f.estimate) or flexible.upcoming(trip, today) \
+            or _fresh_estimates(store, trip, datetime.combine(today, datetime.now().time())):
+        return 0
+    return len(flexible.calendar_asks(trip.dates, today, cal))
+
+
+def saved_estimates(store: Store, trip: TripConfig) -> dict | None:
+    return store.estimates(trip.name, _asked_for(trip)) if trip.dates.flex and trip.dates.flex.estimate and not trip.tour else None
+
+
+def _fresh_estimates(store: Store, trip: TripConfig, now: datetime | None = None) -> dict | None:
+    """Estimates new enough to choose by, with a day still ahead: when only days that have passed got one, nothing could be chosen."""
+    got, now = store.estimates(trip.name, _asked_for(trip)), now or datetime.now()
+    if not got or now - datetime.fromisoformat(got["at"]) >= flexible.FRESH_FOR:
+        return None
+    return got if any(p[0] >= now.date().isoformat() for p in got["prices"]) else None
+
+
+def get_estimates(trip: TripConfig, client: SerpApiClient, cal: WorkCalendar, today: date, paid: bool = True) -> dict | None:
+    """What Google's calendar says each trip costs. An answer that failed leaves its trips without an estimate, which isn't "no
+    flights". `paid` off: only answers already paid for, or None."""
+    allowed, prices, bad, when = set(possible(trip.dates, today, cal)), [], [], []
+    for ask in flexible.calendar_asks(trip.dates, today, cal):
+        params = flexible.calendar_params(trip, ask)
+        try:
+            data = client.flights(**params) if paid else client.cached(**params)
+            found = flexible.read_calendar(data or {})
+        except SerpApiError as e:
+            found, bad = [], [*bad, str(e)]
+        except (KeyError, TypeError, ValueError):
+            found, bad = [], [*bad, "the answer couldn't be read"]
+        else:
+            if found:
+                when.append(asked_at(data) or datetime.now())
+            else:
+                bad.append("no prices returned")
+        prices += [[d.isoformat(), r and r.isoformat(), p] for d, r, p in found if (d, r) in allowed]
+    if not prices:
+        if paid:
+            raise EstimatesFailed("; ".join(dict.fromkeys(bad)) or "no prices returned")
+        return None
+    only = [flexible.calendar_place(x)[1] for x in (trip.origin, trip.destination)]
+    return {"at": min(when).isoformat(timespec="seconds"), "prices": prices, "failed": len(bad),
+            "origin": only[0], "destination": only[1]}  # the one airport covered, when the trip has more
+
+
+def save_estimates(store: Store, trip: TripConfig, got: dict) -> None:
+    store.save_estimates(trip.name, got["at"], _asked_for(trip), {k: v for k, v in got.items() if k != "at"})
+
+
+def keep_estimates(store: Store, trip: TripConfig) -> None:
+    """After saving a trip: the estimates the form showed, from the answers already paid for."""
+    if trip.dates.flex and trip.dates.flex.estimate and not store.estimates(trip.name, _asked_for(trip)):
+        client = SerpApiClient("cache only", max_calls=0, cache=store.serp_cache(CACHE_TTL))
+        if got := get_estimates(trip, client, work_calendar(store), date.today(), paid=False):
+            save_estimates(store, trip, got)
+
+
+def other_estimates(store: Store, trip: TripConfig, today: date, most: int = 5) -> dict | None:
+    """The best estimates among trips that aren't searched, for the Trip page: one for each leaving day. A night more or less from
+    a day that is already searched is hardly another trip, except on a weekend."""
+    if not (got := saved_estimates(store, trip)):
+        return None
+    mine = {(d.isoformat(), r and r.isoformat()) for d, r in flexible.upcoming(trip, today)}
+    days = {d for d, _ in mine} if trip.dates.flex.nights else set()
+    best, cal = {}, work_calendar(store)
+    choice = {(d, r): (date.fromisoformat(d), r and date.fromisoformat(r)) for d, r, _ in got["prices"]}
+    for p in sorted(got["prices"], key=lambda p: (flexible.value(trip, choice[p[0], p[1]], p[2], cal), p[0])):
+        if (p[0], p[1]) not in mine and p[0] not in days and p[0] >= today.isoformat():
+            best.setdefault(p[0], p)
+    rest = list(best.values())
+    return {**{k: got.get(k) for k in ("at", "origin", "destination", "failed")},
+            "prices": [{"depart": d, "ret": r, "price": p, "days_off": flexible.days_off(trip, choice[d, r], cal) if r else None}
+                       for d, r, p in rest[:most]]}
+
+
+def _with_choices(trip: TripConfig, found: list) -> TripConfig:
+    if trip.dates.flex.one_way:
+        return trip.model_copy(update={"outbound_dates": [d for d, _ in found]})
+    return trip.model_copy(update={"dates": trip.dates.model_copy(update={"pairs": found})})
+
+
+def choose_dates(store: Store, paths: Paths, trip: TripConfig, client: SerpApiClient | None, now: datetime) -> TripConfig:
+    """The trip with the best of its dates chosen by estimate, and saved like that. Raises EstimatesFailed."""
+    cal = work_calendar(store)
+    got = _fresh_estimates(store, trip, now)
+    if not got:
+        got = get_estimates(trip, client, cal, now.date())
+        save_estimates(store, trip, got)
+    prices = [(date.fromisoformat(d), r and date.fromisoformat(r), p) for d, r, p in got["prices"] if d >= now.date().isoformat()]
+    chosen = _with_choices(trip, flexible.best(trip, prices, flexible.automatic(trip.dates, bool(paths.person)), cal))
+    if all_trips(store, paths).get(trip.name) == trip:  # not edited in the meantime
+        store.save_trip(chosen)
+    return chosen
 
 
 def reconcile_provider_usage(store: Store, paths: Paths) -> dict | None:
@@ -397,14 +546,15 @@ def on_route(offer: CashOffer, trip: TripConfig) -> bool:
             and all(it.origin in trip.destinations and it.destination in trip.origins for it in back))
 
 
-def check_rows(store: Store, trip: str, now: TripConfig | None = None) -> list[dict]:
+def check_rows(store: Store, trip: str, now: TripConfig | None = None, one_way: bool = False) -> list[dict]:
     """Every seller check for a trip with its offer, oldest first (also used by the API). `now`: the trip as it is, to
     leave out checks on flights from airports it no longer uses, and on round trips nobody can fly."""
     import json as _json
 
     from flightlens.watch import flights_text
     out = []
-    for r in store.db.execute("SELECT * FROM verifications WHERE trip = ? ORDER BY id", (trip,)):
+    table = "oneway_verifications" if one_way else "verifications"
+    for r in store.db.execute(f"SELECT * FROM {table} WHERE trip = ? ORDER BY id", (trip,)):  # noqa: S608 — fixed table names
         d = _json.loads(r["detail"])
         o = CashOffer.model_validate(d["offer"])
         if now and not (on_route(o, now) and o.flyable):
@@ -425,9 +575,16 @@ def best_known(store: Store, trip: TripConfig, now: datetime, rows: list[dict] |
     """The trip's price to beat, for its page and its alerts alike. Airline prices count only for dates it still searches:
     a flight that has left can't be beaten."""
     from flightlens.watch import price_to_beat
-    rows = check_rows(store, trip.name, trip) if rows is None else rows
-    ahead = {(a.isoformat(), b.isoformat()) for a, b in expand_date_pairs(trip.dates, today=now.date(), cal=work_calendar(store))}
-    return price_to_beat(store.quotes(trip.name), [r for r in rows if (r["depart"], r["ret"]) in ahead], now,
+    rows = check_rows(store, trip.name, trip, trip.one_way) if rows is None else rows
+    quotes = store.quotes(trip.name)
+    if trip.one_way:  # one way never compares with a round trip, such as a price recorded when the trip was one
+        ahead = {(d.isoformat(), d.isoformat()) for d in trip.outbound_dates if d >= now.date()}
+        quotes = [q for q in quotes if q["ret"] == q["depart"]]
+    else:
+        ahead = {(a.isoformat(), b.isoformat()) for a, b in expand_date_pairs(trip.dates, today=now.date(), cal=work_calendar(store))}
+        # A one-way price is kept as leaving and returning on one day. No round trip can beat it, so its deals would go silent.
+        quotes = [q for q in quotes if q["ret"] != q["depart"] or (q["depart"], q["ret"]) in ahead]
+    return price_to_beat(quotes, [r for r in rows if (r["depart"], r["ret"]) in ahead], now,
                          weekly=trip.monitor.enabled and trip.monitor.weekday is not None,
                          reused_days=trip.monitor.recheck_after_days)
 
@@ -435,7 +592,7 @@ def best_known(store: Store, trip: TripConfig, now: datetime, rows: list[dict] |
 def alert_baseline(store: Store, trip: TripConfig, now: datetime) -> tuple[float | None, dict[str, float]]:
     """(price to beat, last airline-direct price per `option_key`) as they stood *before* a run."""
     from flightlens.watch import option_key
-    rows = check_rows(store, trip.name, trip)
+    rows = check_rows(store, trip.name, trip, trip.one_way)
     beat = best_known(store, trip, now, rows)
     previous = {option_key(r["depart"], r["ret"], r["flights"]): r["verified_price"] for r in rows if r["verified_price"] is not None}
     return (beat["price"] if beat else None), previous
@@ -660,7 +817,7 @@ def price_history(store: Store, trip: TripConfig, total: dict | None, now: datet
         rows = [(r["at"], r["price"]) for r in store.tour_totals(trip.name) if r["needs"] == total["needs"]]
         rows.append((now.isoformat(), total["price"]))
     else:
-        runs = run_prices(store.db, trip.name, trip.monitor.recheck_after_days, store.runs_for(trip))
+        runs = run_prices(store.db, trip.name, trip.monitor.recheck_after_days, store.runs_for(trip), trip.one_way)
         kind, rows = "Lowest price the airlines confirmed, by day", [(r["at"], r["confirmed"]) for r in runs]
         if len({at[:10] for at, price in rows if price is not None}) < 2:
             kind = "Lowest price in each day's search, before the airline confirms it"
@@ -859,24 +1016,51 @@ def _run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: i
                 pass  # the last count and our own calls since stand
         elif paid and client is None:
             refresh_usage(store, paths)
-        limit = allowance() if paid or own_key else 0
-        if (paid or own_key) and client is None:
+        # Estimates to choose dates by, and round trips the free search can't price in full.
+        spends = kind in ("search", "track") and not own_key and flexible.needs_paid(trip, now().date()) \
+            and bool(client or serpapi_key(paths))
+        if spends and not paid and client is None:
+            refresh_usage(store, paths)
+        limit = allowance() if paid or own_key or spends else 0
+        if (paid or own_key or spends) and client is None:
             client = serp_client(store, paths, limit, f"{trigger}:{trip.name}")
         if kind in ("search", "track"):
-            cal, backup, plan = work_calendar(store), None, None
+            cal, backup, plan, full = work_calendar(store), None, None, None
+            flex = None if trip.tour else trip.dates.flex
+            if flex and flex.estimate and not flexible.upcoming(trip, now().date()) and possible(trip.dates, now().date(), cal):
+                need = estimates_needed(store, trip, cal, now().date())
+                if need > (limit if client else 0):
+                    why = f"not enough paid searches: choosing the best dates takes {need}, and this run may use {limit if client else 0}"
+                    if trigger == "schedule" and trip.monitor.alerts:  # nobody is watching, and nothing was searched
+                        run_alerts(store, trip, [], None, {}, [why], notifier or alerts_for(paths), now())
+                    store.finish_job(job_id, "skipped", why)
+                    return job_id
+                try:
+                    trip = choose_dates(store, paths, trip, client, now())
+                except EstimatesFailed as e:
+                    why = f"price estimates to choose dates by couldn't be checked: {e}"
+                    if trip.monitor.alerts:
+                        run_alerts(store, trip, [], None, {}, [why], notifier or alerts_for(paths), now())
+                    store.finish_job(job_id, "failed", why, client.calls, None, without_trip(trip, why))
+                    return job_id
+                beat, previous = alert_baseline(store, trip, now())
+                parts.append("chose the best dates by price estimate")
+            estimated = client.calls if client else 0
             if own_key:
-                share = search_share(limit, kind, top)
+                share = search_share(limit - estimated, kind, top)
                 plan = plan_paid(trip, share, cal=cal)
                 if plan.dates and not plan.covered:
-                    store.finish_job(job_id, "skipped", f"not enough paid searches: this run may use {share}")
+                    store.finish_job(job_id, "skipped", f"not enough paid searches: this run may use {share}", client.calls)
                     return job_id
-                source = SerpApiProvider(client, share, trip.prefs.exclude_carriers)
+                source = SerpApiProvider(client, share)
             else:
                 source = provider or default_provider()
+                if spends and limit > 0:
+                    full = SerpApiProvider(client, limit)
                 if paid and limit > 0:
-                    backup = SerpApiProvider(client, min(BACKUP_MAX_SEARCHES, limit), trip.prefs.exclude_carriers)
+                    backup = SerpApiProvider(client, min(BACKUP_MAX_SEARCHES, limit))
             res = run_trip_search(trip, source, rules(paths), cal=cal, retry_after=None if own_key else RETRY_AFTER_S,
-                                  backup=backup, plan=plan)
+                                  backup=backup, plan=plan, full=full)
             calls = client.calls if client else 0
             run_id = store.save_run(res)
             evals = [e for p in res.pairs for e in p.passing + p.rejected]
@@ -888,8 +1072,12 @@ def _run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: i
                 parts.append(f"searched {plan.covered} of {plan.dates} {what} to stay within the limit of {share} paid searches")
             elif plan and not plan.round_trips and (res.pairs or trip.tour):
                 parts.append(f"round-trip fares left out to stay within the limit of {share} paid searches")
-            if backup and (filled := sum(o.provider == SerpApiProvider.name for o in res.outcomes)):
-                parts.append(f"free search failed, so SerpApi backup filled in {filled} search(es) for {calls} paid call(s)")
+            if backup and (filled := sum(o.provider == SerpApiProvider.name for o in res.outcomes
+                                         if not (o.kind == "round_trip" and _long_query(o.query)))):
+                parts.append(f"free search failed, so SerpApi backup filled in {filled} search(es)"
+                             + ("" if spends else f" for {calls} paid call(s)"))
+            if partly := sum(o.error == PARTLY for o in res.outcomes):
+                parts.append(f"{partly} round trip(s) over 31 nights only partly priced")
             problems += [o.error for o in res.outcomes if o.status == "source_error" and o.error and o.error != NOT_SEARCHED]
             failures += [e for p in res.pairs for e in p.errors]
             if trip.tour and (unknown := [o for o in res.outcomes if o.status == "source_error"]):
@@ -923,7 +1111,7 @@ def _run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: i
             elif allowed < MIN_VERIFY_CALLS:
                 parts.append(f"seller check skipped: budget allows {allowed} call(s) "
                              f"({b.used}/{b.cap} used this month, {b.reserve} reserved"
-                             + (f"; the backup used {calls} of this run's {limit})" if calls else ")"))
+                             + (f"; the {'search' if spends else 'backup'} used {calls} of this run's {limit})" if calls else ")"))
             else:
                 gate = make_gate(store, trip, now()) if trigger == "schedule" else None
                 oneway_gate = make_gate(store, trip, now(), oneway=True) if trigger == "schedule" else None
@@ -946,13 +1134,22 @@ def _run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: i
                     pass
                 if any(v.status == VerifyStatus.SOURCE_ERROR for v in vs):
                     status = "partial"
+        if trigger == "schedule" and client and not trip.tour and trip.dates.flex and trip.dates.flex.estimate \
+                and not _fresh_estimates(store, trip, now()):  # last, so it never takes from the search or the airline checks
+            cal = work_calendar(store)
+            if client.calls + len(flexible.calendar_asks(trip.dates, now().date(), cal)) <= limit:
+                try:
+                    save_estimates(store, trip, get_estimates(trip, client, cal, now().date()))
+                except EstimatesFailed as e:
+                    parts.append(f"price estimates for other dates couldn't be updated: {e}")
+                calls = client.calls
         total = confirmed_total(store, trip, paths, now()) if trip.tour and kind in ("verify", "track") else None
         if trip.tour:
             beat = tour_beat(store, trip, total, now()) if total else None
         n = None
         if trip.monitor.alerts:
             n = notifier or alerts_for(paths)
-            deals = [] if trip.tour else [v for v in vs if len(v.offer.itineraries) == 2]
+            deals = [] if trip.tour else [v for v in vs if len(v.offer.itineraries) == (1 if trip.one_way else 2)]
             sent = run_alerts(store, trip, deals, beat, previous, failures, n, now(), total)
             if sent:
                 parts.append("alert sent: " + "; ".join(a.title for a in sent))
@@ -969,6 +1166,11 @@ def _run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: i
     finally:
         lock.release()
     return job_id
+
+
+def _long_query(q: dict) -> bool:
+    out, back = q.get("out") or q.get("date"), q.get("ret")
+    return bool(out and back) and flexible.is_long((date.fromisoformat(out), date.fromisoformat(back)))
 
 
 def _search_summary(res: TripSearchResult) -> str:

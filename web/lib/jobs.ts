@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, problems, api, Job, RunCost, RunSummary, SearchCost, startJob, waitForJob } from "@/lib/api";
-import { money, plural } from "@/lib/format";
+import { grouped, money, plural } from "@/lib/format";
 
 export type JobKind = "search" | "verify" | "track";
 
@@ -49,12 +49,14 @@ export function useTripJob(onDone?: () => void) {
   return { job, done, error, run, follow, busy: starting || job != null };
 }
 
-export const paidSearches = (n: number) => `${n} paid ${n === 1 ? "search" : "searches"}`;
+export const paidSearches = (n: number) => `${grouped(n)} paid ${n === 1 ? "search" : "searches"}`;
 
 /** A search button's words with what it costs: "Search now, free". Undefined: the cost isn't known yet, so nothing is claimed
  *  and the button must be off, because a friend's search is paid. */
 export const withCost = (words: string, cost: SearchCost | null | undefined) =>
-  cost === undefined ? words : `${words}, ${cost ? paidSearches(cost.search.uses) : "free"}`;
+  cost === undefined ? words : `${words}, ${cost ? paidSearches(cost.owner ? ownerPays(cost) : cost.search.uses) : "free"}`;
+/** What the owner's search pays for. */
+export const ownerPays = (cost: SearchCost) => (cost.owner ? cost.owner.estimates + cost.owner.long : 0);
 
 /** What a friend's limit leaves out of a run, or null if it covers everything. */
 export function leftOut(c: RunCost, what = "date choice"): string | null {
@@ -119,7 +121,7 @@ export function runText(r: RunSummary): string {
   if (price == null && r.edited) return `Made ${searchCount(r, total)}, before you changed the trip${missed}`;
   // A plan needs every flight, so one search without an answer can hide the only plan there is.
   if (price == null && noTotal(r)) return `The total is unknown${missed}`;
-  if (price == null) return (r.dates_total ? "Nothing fits your rules" : `Checked ${plural(total, "one-way date")}${r.one_way_confirmed != null ? `, airline price ${money(r.one_way_confirmed)}` : ""}`) + missed;
+  if (price == null) return (r.none_listed ? "No flights were listed" : r.dates_total ? "Nothing fits your rules" : `Checked ${plural(total, "one-way date")}${r.one_way_confirmed != null ? `, airline price ${money(r.one_way_confirmed)}` : ""}`) + missed;
   const move = before == null || Math.round(before) === Math.round(price) ? "" : `, ${price < before ? "down" : "up"} ${money(Math.abs(Math.round(price) - Math.round(before)))}`;
   return `${r.confirmed_price != null ? "Airline price" : "Lowest price"} ${money(price)}${move}${missed}`;
 }

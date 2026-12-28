@@ -1,12 +1,13 @@
 // Plain words for what is known about a trip. A failed search always means "couldn't check, price unknown".
 import { Itinerary, Offer, Pair, Trip, TripSummary, Watch } from "@/lib/api";
 import { airlineName, sellersOf } from "@/lib/airlines";
+import { isOneWay } from "@/lib/trip-fields";
 import { ago, clock, day, list, money, plural, windowText } from "@/lib/format";
 
-/** good: at or under target. over: above it. priced: no target. failed: couldn't check. none: checked, nothing fits. new: these dates were never searched. past: no dates left. */
-export type TripState = "good" | "over" | "priced" | "failed" | "none" | "new" | "past";
+/** good: at or under target. over: above it. priced: no target. failed: couldn't check. none: checked, nothing fits. empty: checked, no flights listed at all. new: these dates were never searched. past: no dates left. */
+export type TripState = "good" | "over" | "priced" | "failed" | "none" | "empty" | "new" | "past";
 export const STATE_NAMES: Record<TripState, string> = {
-  good: "At or under target", over: "Above target", priced: "Price found", failed: "Couldn’t check", none: "Nothing fits your rules", new: "Not searched", past: "No dates left",
+  good: "At or under target", over: "Above target", priced: "Price found", failed: "Couldn’t check", none: "Nothing fits your rules", empty: "No flights listed", new: "Not searched", past: "No dates left",
 };
 
 /** The best round trip, or the lowest one-way when there are no round trips to look for. */
@@ -14,10 +15,10 @@ export const tripPrice = (t: TripSummary) => t.best?.price ?? (t.dates.total ? n
 
 export function tripState(t: TripSummary): TripState {
   const price = tripPrice(t);
-  // The target is for a round trip, so a one-way price is never compared with it.
-  if (price != null) return !t.best || t.trip.target_price == null ? "priced" : price <= t.trip.target_price ? "good" : "over";
+  // The target is for the whole trip, so beside round trips a one-way price is never compared with it.
+  if (price != null) return !(t.best || isOneWay(t.trip)) || t.trip.target_price == null ? "priced" : price <= t.trip.target_price ? "good" : "over";
   if (!t.dates.total && !t.one_way.total) return t.dates_left ? "new" : "past";
-  return t.dates.failed || t.one_way.failed ? "failed" : "none";
+  return t.dates.failed || t.one_way.failed ? "failed" : t.none_listed ? "empty" : "none";
 }
 
 export function targetText(price: number, target: number | null): string | null {
@@ -28,17 +29,20 @@ export function targetText(price: number, target: number | null): string | null 
 
 export function stateText(t: TripSummary): string {
   const state = tripState(t), price = tripPrice(t);
-  if (price != null) return t.best ? targetText(price, t.trip.target_price) ?? "No target price set" : "Lowest one-way price";
+  if (price != null) return t.best || isOneWay(t.trip) ? targetText(price, t.trip.target_price) ?? (t.best ? "No target price set" : "Lowest one-way price") : "Lowest one-way price";
   if (state === "past") return "No dates left to search";
-  return state === "new" ? "Not searched yet" : state === "failed" ? "Couldn’t check. Price unknown" : "Nothing fits your rules";
+  return state === "new" ? "Not searched yet" : state === "failed" ? "Couldn’t check. Price unknown" : STATE_NAMES[state];
 }
 
 /** Best finds first: furthest under target, then closest above it, then everything without a price. */
 export function byBestFind(a: TripSummary, b: TripSummary): number {
-  const group = { good: 0, over: 1, priced: 2, failed: 3, none: 4, new: 5, past: 6 };
-  const share = (t: TripSummary) => (t.best && t.trip.target_price ? t.best.price / t.trip.target_price : 0);
+  const group = { good: 0, over: 1, priced: 2, failed: 3, none: 4, empty: 5, new: 6, past: 7 };
+  const share = (t: TripSummary) => ((t.best || isOneWay(t.trip)) && t.trip.target_price ? tripPrice(t)! / t.trip.target_price : 0);
   return group[tripState(a)] - group[tripState(b)] || share(a) - share(b) || a.trip.name.localeCompare(b.trip.name);
 }
+
+/** A trip with several stops, by its cities. More than two are counted, so the name stays one line in a sentence. */
+export const stopsName = (cities: string[]) => (cities.length > 2 ? `${cities[0]} and ${cities.length - 1} more stops` : list(cities));
 
 export const stopsRule = (max: number) => (max === 0 ? "Nonstop" : `Up to ${plural(max, "stop")}`);
 
@@ -50,14 +54,14 @@ export function rulesText(t: Trip): string {
     return parts.length ? `${name}: ${parts.join(", ")}` : null;
   };
   const first = [stopsRule(p.max_stops), p.max_duration_hours && `at most ${plural(p.max_duration_hours, "hour")} each way`, p.carry_on_required && "carry-on included",
-    p.min_hours_at_destination && `at least ${plural(p.min_hours_at_destination, "hour")} there`, p.same_home_airport && "home to the airport you left from", p.exclude_carriers.length && `not ${list(p.exclude_carriers.map(airlineName))}`];
+    p.min_hours_at_destination && `at least ${plural(p.min_hours_at_destination, "hour")} there`, p.same_home_airport && "home to the airport you left from", p.only_carriers?.length && `only ${list(p.only_carriers.map(airlineName))}`, p.exclude_carriers.length && `not ${list(p.exclude_carriers.map(airlineName))}`];
   return [first.filter(Boolean).join(", "), leg("Going", t.outbound), leg("Coming back", t.return)].filter(Boolean).join(". ") + ".";
 }
 
 export const daysOff = (n: number) => (n ? plural(n, "day") + " off" : "No days off");
 export const airlinesOf = (codes: string[]) => list(sellersOf(codes).map(airlineName));
 export const pairKey = (p: { depart: string; ret: string }) => `${p.depart}|${p.ret}`;
-export const range = (p: { depart: string; ret: string }) => `${day(p.depart)} to ${day(p.ret)}`;
+export const range = (p: { depart: string; ret: string }) => (p.ret === p.depart ? day(p.depart) : `${day(p.depart)} to ${day(p.ret)}`);
 
 /** "LGA to DEN and back", or where it differs on the way home. */
 export function routeText([out, back]: [string, string][]): string {
@@ -139,7 +143,8 @@ export function plainReason(reason: string): string {
     [/^leaves from (\w+) but lands back at (\w+)$/, (_, a, b) => `Leaves from ${a} and lands back at ${b}, you want the same airport`],
     [/^lands at (\w+) but flies home from (\w+), another city$/, (_, a, b) => `Lands at ${a} and flies home from ${b}, you want the same city`],
     [/^flies home from (\w+) before landing (there|in \w+)$/, (_, a, where) => `Flies home from ${a} before landing ${where}`],
-    [/^excluded carrier (\w+)$/, (_, c) => `You skip ${airlineName(c)}`],
+    [/^excluded carrier (\w+)$/, (_, c) => `You never fly ${airlineName(c)}`],
+    [/^(\w+) isn't one of your airlines \((.+)\)$/, (_, c, mine) => `On ${airlineName(c)}, you only fly ${list(mine.split(", ").map(airlineName))}`],
   ];
   for (const [pattern, say] of swap) if (pattern.test(reason)) return reason.replace(pattern, say as (...m: string[]) => string);
   return reason.replace(/→/g, " to ");

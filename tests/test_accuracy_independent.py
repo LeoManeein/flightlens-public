@@ -9,8 +9,10 @@ from test_api import env  # noqa: F401
 from test_tour import app, body  # noqa: F401
 
 from flightlens.carry_on import CarryOnRules
-from flightlens.config import TripConfig
+from flightlens.config import DateSpec, TripConfig
+from flightlens.dates import possible
 from flightlens.filters import evaluate_offer
+from flightlens.flexible import days_off
 from flightlens.models import CarryOn, CashOffer, Itinerary, SearchOutcome, Segment
 from flightlens.scoring import value_of
 from flightlens.search import run_trip_search
@@ -46,7 +48,8 @@ def rules(rng) -> dict:
         return {"depart_between": window(rng), "arrive_between": window(rng), "arrive_same_day": rng.random() < .3}
     return {"outbound": leg(), "return": leg(), "prefs": {
         "max_stops": rng.choice([0, 1, 1, 2]), "max_duration_hours": rng.choice([None, None, 6, 9]),
-        "exclude_carriers": rng.sample(AIRLINES, rng.choice([0, 0, 1])), "carry_on_required": rng.random() < .4,
+        "exclude_carriers": rng.sample(AIRLINES, rng.choice([0, 0, 1])),
+        "only_carriers": rng.sample(AIRLINES, rng.choice([0, 0, 0, 3])), "carry_on_required": rng.random() < .4,
         "min_hours_at_destination": rng.choice([None, None, 60, 72]), "same_home_airport": rng.random() < .4,
         "other_city_home": rng.random() < .4, "extra_day_value": rng.choice([0, 100]), "pto_day_cost": rng.choice([0, 150])}}
 
@@ -65,6 +68,8 @@ def allowed(there: Itinerary, home: Itinerary, r: dict) -> bool:
         if len(it.segments) > p["max_stops"] + 1 or p["max_duration_hours"] and it.duration_min > 60 * p["max_duration_hours"]:
             return False
         flown = {s.carrier for s in it.segments} | {s.operating_carrier for s in it.segments}
+        if p["only_carriers"] and any(s.carrier not in p["only_carriers"] for s in it.segments):
+            return False
         if flown & set(p["exclude_carriers"]) or p["carry_on_required"] and "NK" in flown:
             return False
     landed, leaves = there.segments[-1], home.segments[0]
@@ -162,3 +167,58 @@ def test_the_cheapest_several_stop_trip_agrees_with_trying_everything(app, seed)
     assert totals
     chosen = c.get("/api/trips/west-loop/tour").json()["chosen"]
     assert chosen["price"] == min(totals)
+
+
+DAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+
+def test_flexible_dates_are_the_ones_the_form_describes():
+    """Every pair of days in a year, kept if it is what was asked for: the months, the nights, the days of the week, the days to skip."""
+    rng, today = random.Random(5), date(2038, 3, 10)
+    year = [date(2038, 1, 1) + timedelta(days=n) for n in range(365)]
+    for _ in range(60):
+        months = sorted(rng.sample(["2038-02", "2038-03", "2038-06", "2038-08", "2038-10"], rng.choice([1, 2])))
+        least = rng.choice([1, 7, 14, 28])
+        most = least + rng.choice([0, 0, 3])
+        leave, home = rng.sample(DAY_NAMES, rng.choice([0, 0, 2])), rng.sample(DAY_NAMES, rng.choice([0, 0, 3]))
+        skip = rng.sample(year, 20)
+        one_way = rng.random() < .3
+        flex = {"one_way": one_way, "nights": None if one_way else [least, most], "months": months, "leave_on": leave,
+                "home_on": [] if one_way else home}
+        got = possible(DateSpec.model_validate({"flex": flex, "exclude_dates": skip}), today)
+        fits = [d for d in year if d >= today and f"{d:%Y-%m}" in months and d not in skip
+                and (not leave or DAY_NAMES[d.weekday()] in leave)]
+        want = {(d, None) for d in fits} if one_way else {
+            (d, r) for d in fits for r in year if least <= (r - d).days <= most and r not in skip
+            and (not home or DAY_NAMES[r.weekday()] in home)}
+        assert set(got) == want and len(got) == len(want)
+
+
+def test_days_off_around_a_holiday_agree_with_counting_them():
+    """Presidents' Day 2038 is Monday, February 15. A travel day counts, except a departure after 6 PM."""
+    t = TripConfig.model_validate({"name": "t", "origin": "BOS", "destination": "DEN",
+                                   "dates": {"flex": {"nights": [3, 10], "around": "2038-02-15"}}})
+    holiday, seen = date(2038, 2, 15), 0
+    for d, r in possible(t.dates, date(2038, 1, 4)):
+        away = [d + timedelta(days=n) for n in range((r - d).days + 1)]
+        assert holiday in away[1:]
+        work = [x for x in away if DAY_NAMES[x.weekday()] not in ("sat", "sun") and x != holiday]
+        assert days_off(t, (d, r), WorkCalendar(country="US")) == (len(work) - (d in work), len(work))
+        seen += 1
+    assert seen == sum(range(3, 11))
+
+
+def test_trips_around_a_holiday_are_the_ones_the_form_describes():
+    """Before a day off, the holiday starts a long weekend: leave by it and come home after it. Else leave before it and come home on it or
+    later. Counted over every holiday on a workday of two years."""
+    cal, year = WorkCalendar(country="US"), [date(2037, 1, 1) + timedelta(days=n) for n in range(730)]
+    starts = 0
+    for h in (d for d in year if d.weekday() < 5 and cal.public_holiday(d)):
+        t = DateSpec.model_validate({"flex": {"nights": [4, 9], "around": h.isoformat()}})
+        after = h + timedelta(days=1)
+        first = DAY_NAMES[after.weekday()] in ("sat", "sun") or bool(cal.public_holiday(after))
+        near = [h + timedelta(days=n) for n in range(-12, 13)]
+        want = {(d, r) for d in near for r in near if 4 <= (r - d).days <= 9 and (d <= h < r if first else d < h <= r)}
+        assert set(possible(t, date(2036, 1, 1), cal)) == want and len(want) == 39
+        starts += first
+    assert starts > 3

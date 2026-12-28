@@ -10,7 +10,7 @@ from test_serpapi import SEARCH, client
 
 from flightlens import services
 from flightlens.carry_on import CarryOnRules
-from flightlens.config import LegPrefs, MonitorConfig, TimeWindow
+from flightlens.config import LegPrefs, MonitorConfig, TimeWindow, TripPrefs
 from flightlens.models import Freshness, SearchStatus, SellerConfidence
 from flightlens.providers.serpapi_provider import SerpApiProvider
 from flightlens.search import PairStatus, run_trip_search
@@ -98,8 +98,9 @@ def test_round_trip_follows_the_cheapest_outbound_that_fits_the_rules():
         return httpx.Response(200, json={"best_flights": rows})
 
     c = client(handler)
-    out = SerpApiProvider(c, 10, exclude_carriers=["NK"]).search_round_trip("BOS", "DEN", date(2038, 1, 8), date(2038, 1, 10), max_stops=1,
-                                                   out_leg=LegPrefs(depart_between=TimeWindow(start="05:00", end="09:00")))
+    out = SerpApiProvider(c, 10).search_round_trip("BOS", "DEN", date(2038, 1, 8), date(2038, 1, 10), max_stops=1,
+                                                   out_leg=LegPrefs(depart_between=TimeWindow(start="05:00", end="09:00")),
+                                                   prefs=TripPrefs(exclude_carriers=["NK"]))
     assert asked == ["fits"] and c.calls == 2
     assert out.offers[0].price == 280 and [i.origin for i in out.offers[0].itineraries] == ["BOS", "DEN"]
 

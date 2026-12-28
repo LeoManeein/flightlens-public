@@ -5,7 +5,7 @@ import { Check, Dollars, fullTime, ValueChips } from "@/components/form-controls
 import { useTheme } from "@/components/header";
 import { Button, Choices, Field, Pill, Row, Technical } from "@/components/kit";
 import { api, Budget, EmailAlerts, problems, Trip, WorkCalendar } from "@/lib/api";
-import { monthDay, plural } from "@/lib/format";
+import { exactMoney, monthDay, grouped, plural } from "@/lib/format";
 import { forgetMe, useMe } from "@/lib/me";
 import { chooseTheme, THEMES } from "@/lib/theme";
 import { HowOften } from "@/components/how-often";
@@ -89,6 +89,7 @@ export default function SettingsPage() {
     <div className="page">
       <h1>Settings</h1>
       <p className="text-muted">Each row shows what’s set now. Open one to change it, then press Save, which appears at the bottom.</p>
+      {me?.email && <p className="hint [overflow-wrap:anywhere]">Signed in as {me.email}.</p>}
       <div className="rows mt-4.5">
         <Row id="days-off" title="Days off" open value={`${cal.country} holidays, ${cal.extra_days_off.length ? plural(cal.extra_days_off.length, "extra day") : "no extra days"}, ${worked || "none"} worked`}>
           <p className="mb-4 text-sm text-muted">Decides how many days off work a trip costs you.</p>
@@ -136,7 +137,7 @@ export default function SettingsPage() {
             </div>
           </div>
         </Row>
-        <Row title="How trips are ranked" value={`Day off $${d.prefs.pto_day_cost}, extra day there $${d.prefs.extra_day_value}`}>
+        <Row title="How trips are ranked" value={`Day off ${exactMoney(d.prefs.pto_day_cost)}, extra day there ${exactMoney(d.prefs.extra_day_value)}`}>
           <div className="pair-grid">
             <Field label="A day off work costs me"><Dollars value={d.prefs.pto_day_cost} onChange={(v) => setPrefs({ pto_day_cost: v ?? 0 })} /></Field>
             <Field label="An extra day there is worth"><Dollars value={d.prefs.extra_day_value} onChange={(v) => setPrefs({ extra_day_value: v ?? 0 })} /></Field>
@@ -144,10 +145,10 @@ export default function SettingsPage() {
           <p className="hint !mt-3">Used for new trips. Each trip can have its own.</p>
         </Row>
         {me?.role === "friend" && <Row title="SerpApi key" value={me.needs_key ? "Not added" : "Saved"}><p className="text-muted">Your own key pays for your searches. <Link href="/setup" className="underline">{me.needs_key ? "Add your key" : "Replace or delete it"}</Link></p></Row>}
-        <Row title="Paid checks" value={`${Math.min(budget.own_limit ?? Infinity, plan ?? (budget.own_limit == null ? 250 : Infinity))} a month, ${budget.reserve} kept for you`}>
+        <Row title="Paid checks" value={`${grouped(Math.min(budget.own_limit ?? Infinity, plan ?? (budget.own_limit == null ? 250 : Infinity)))} a month, ${grouped(budget.reserve)} kept for you`}>
           <p className="mb-4 text-sm text-muted">{me?.role === "friend" ? "Every search uses your SerpApi plan. A flight search takes 1 each way or 2 for a round trip, and confirming a price with the airline takes 2 to 4." : "Searching is free. Confirming a price with the airline uses paid checks, because a paid service looks up who sells the flight. Each option takes 2 to 4."}</p>
           <div className="pair-grid">
-            <Field label="Most paid checks a month" hint={plan != null ? `Your SerpApi plan allows ${plan}. Leave blank to use all of it.` : "SerpApi hasn’t said what your plan allows yet. Until then, blank means 250, the free plan."}><input type="number" min={0} className="input" placeholder={`${plan ?? 250}`} value={budget.own_limit ?? ""} onChange={(e) => setBudget({ own_limit: e.target.value === "" ? null : Number(e.target.value) })} /></Field>
+            <Field label="Most paid checks a month" hint={plan != null ? `Your SerpApi plan allows ${grouped(plan)}. Leave blank to use all of it.` : "SerpApi hasn’t said what your plan allows yet. Until then, blank means 250, the free plan."}><input type="number" min={0} className="input" placeholder={`${plan ?? 250}`} value={budget.own_limit ?? ""} onChange={(e) => setBudget({ own_limit: e.target.value === "" ? null : Number(e.target.value) })} /></Field>
             <Field label="Kept for searches you start" hint="Automatic searches never use these."><input type="number" min={0} className="input" value={budget.reserve} onChange={(e) => setBudget({ reserve: Number(e.target.value) })} /></Field>
           </div>
         </Row>

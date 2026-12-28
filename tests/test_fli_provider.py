@@ -226,6 +226,20 @@ def test_return_flights_are_looked_up_for_departures_that_fit_the_rules(monkeypa
     assert numbers(TripPrefs(max_duration_hours=2)) == {"1", "2", "3", "4", "5"}  # none fits: the cheapest show why
 
 
+@pytest.mark.parametrize("day, hour, looked_up", [
+    ("2038-01-08", 18, {"1", "2", "3", "4", "77"}),        # Friday, after work
+    ("2038-01-08", 17, {"1", "2", "3", "4", "5"}),
+    ("2038-01-09", 18, {"1", "2", "3", "4", "5"})])        # Saturday: no day off to save
+def test_a_departure_after_work_is_always_priced_as_a_round_trip(monkeypatch, day, hour, looked_up):
+    """It saves a day off, but is rarely one of the five cheapest, so its round-trip fare was never asked for."""
+    early = [_row("BOS", "DEN", f"{day}T0{n}:00", 4, 100 + n, str(n)) for n in range(1, 7)]
+    late = [_row("BOS", "DEN", f"{day}T{hour}:30", 4, 200, "77"), _row("BOS", "DEN", f"{day}T{hour}:45", 4, 210, "78")]
+    home = _row("DEN", "BOS", "2038-01-12T08:00", 4, 300, "88")
+    p, _ = _pages(monkeypatch, lambda f: [home] if f.flight_segments[0].selected_flight else [*early, *late])
+    out = p.search_round_trip("BOS", "DEN", date.fromisoformat(day), date(2038, 1, 12), max_stops=1)
+    assert {o.itineraries[0].segments[0].flight_number for o in out.offers} == looked_up
+
+
 def test_a_flight_that_was_not_asked_for_is_never_shown(monkeypatch):
     good = _row("BOS", "DEN", "2038-01-08T08:00", 4, 200)
     wrong = [_row("BOS", "COS", "2038-01-08T08:00", 4, 90), _row("BOS", "DEN", "2038-01-09T08:00", 4, 80),

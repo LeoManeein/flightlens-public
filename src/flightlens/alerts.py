@@ -107,7 +107,7 @@ def _details(c: dict) -> list[str]:
     if "lines" in c:  # a trip with several stops: every ticket has its own
         return c["lines"]
     links = [f"[{lk['label']}]({lk['url']})" for lk in c.get("links", [])]
-    return [f"{c['fares']}", f"{c['depart']} → {c['ret']}  ·  `{c['key']}`", *links]
+    return [f"{c['fares']}", f"{c['depart']}{f" → {c['ret']}" if ' / ' in c['key'] else ''}  ·  `{c['key']}`", *links]
 
 
 class AlertEngine:

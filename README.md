@@ -10,10 +10,12 @@ Flight search that ranks trips by what they really cost: the fare, the vacation 
 
 ## What it does
 
-- **Searches every date pair** of a flexible trip, as round trips and as two separate one-ways.
+- **Searches every date pair** of a flexible trip, as round trips and as two separate one-ways. A trip can be a weekend, any length from 1 to 90 nights, or one way, in the months you choose.
+- **Makes the most of a holiday.** Pick one and it compares every trip of 4 to 9 nights around it, including leaving after work.
+- **Shows a price calendar when there are too many dates to search.** Google's price estimates help you choose which to search in full. They have no flights, so they are never shown as a price to book or used in an alert.
 - **Searches by city.** Pick New York and it covers JFK, LaGuardia and Newark in one search. Leave out airports you don't want, or add another city. A trip may fly home to a different airport if that's better, unless you say no.
 - **Plans trips with several stops.** Say where you want to stay and the fewest nights in each place. It searches every flight from home and back, then finds the cheapest days, and the cheapest order if you allow any. Each flight is its own ticket, except that the first and last can be a round trip. Open any flight to see that day's other choices and what it cost in each search. Flights from home, between stops and home can each have their own times.
-- **Applies your rules:** departure and arrival windows, stops, duration, carry-on, and minimum time at the destination. Rejected options stay visible with the reason.
+- **Applies your rules:** departure and arrival windows, stops, duration, carry-on, the airlines you'll fly, and minimum time at the destination. Rejected options stay visible with the reason.
 - **Ranks by value**, not only price:
 
   ```
@@ -74,7 +76,7 @@ uv run flightlens import config/trips.example.yaml
 uv run flightlens serve          # http://127.0.0.1:8000
 ```
 
-Searching needs no key. For seller checks and alerts, copy `.env.example` to `.env` and add a [SerpApi](https://serpapi.com) key, a Discord webhook URL, or a Resend key for email.
+Most searches need no key. For seller checks, the price calendar and alerts, copy `.env.example` to `.env` and add a [SerpApi](https://serpapi.com) key, a Discord webhook URL, or a Resend key for email.
 
 Or with Docker, which also needs a `.env` file:
 
@@ -110,12 +112,12 @@ Install and start it as shown in [Run it](#run-it). Skip the `import` line if yo
 
 | Key | What it adds | Where to get it |
 |---|---|---|
-| `SERPAPI_API_KEY` | Seller checks (the airline's own price and what the fare includes) and backup searches | Create an account at [serpapi.com](https://serpapi.com), then copy the key from [Manage API key](https://serpapi.com/manage-api-key) |
+| `SERPAPI_API_KEY` | Seller checks (the airline's own price and what the fare includes), the price calendar, round trips over 31 nights, and backup searches | Create an account at [serpapi.com](https://serpapi.com), then copy the key from [Manage API key](https://serpapi.com/manage-api-key) |
 | `OPENAI_API_KEY` | The trip assistant. Your messages, the form and your trip names go to OpenAI | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) |
 | `DISCORD_WEBHOOK_URL` | Price alerts | In Discord: channel settings → Integrations → Webhooks → New Webhook → Copy Webhook URL |
 | `RESEND_API_KEY` and `FLIGHTLENS_EMAIL_FROM` | Price alerts by email, once you turn them on under **Settings → Flight alerts** | [resend.com](https://resend.com): verify a domain you own, create a key that can only send, and use an address on that domain as the sender |
 
-Without them, search and ranking still work. The monthly limit comes from your SerpApi plan. To use less, set your own under **Settings → SerpApi budget**. Use **Send test alert** to check Discord.
+Without them, most searches and the ranking still work. The monthly limit comes from your SerpApi plan. To use less, set your own under **Settings → SerpApi budget**. Use **Send test alert** to check Discord.
 
 **3. Set your preferences** on the Settings page:
 

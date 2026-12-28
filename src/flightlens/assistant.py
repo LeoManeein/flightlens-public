@@ -15,10 +15,10 @@ from typing import Any, Literal
 import openai
 from pydantic import BaseModel, Field, ValidationError
 
-from flightlens import tour
+from flightlens import flexible, tour
 from flightlens.airports import place
-from flightlens.config import WINDOWS, DateSpec, TourConfig, TripConfig, split_airports
-from flightlens.dates import expand_date_pairs
+from flightlens.config import NAME_MAX, WINDOWS, DateSpec, TourConfig, TripConfig, TripPrefs, split_airports
+from flightlens.dates import expand_date_pairs, possible
 from flightlens.workdays import WorkCalendar
 
 MODEL = "gpt-6-luna"  # as good as GPT-6.1 Terra at filling this form, for a tenth of the price (docs/providers.md)
@@ -56,16 +56,30 @@ FIELDS = {
     "tour.home.arrive_between": "several stops: when the flight home may land, same shape",
     "tour.home.arrive_same_day": "several stops: true/false: the flight home must land the day it leaves",
     "target_price": "target price in USD for all flights together, or null",
-    "date_mode": "\"patterns\" (repeating weekdays in a range) or \"pairs\" (specific dates). Only the active mode's dates are saved",
-    "dates.start": "patterns mode: first possible departure date, YYYY-MM-DD or null",
-    "dates.end": "patterns mode: last possible departure date (not return date), YYYY-MM-DD or null",
-    "dates.patterns": "patterns mode: list of {\"depart\": \"fri\", \"return\": \"sun\"}; "
-                      "the return is the next such weekday, so a trip is 1-7 days",
-    "dates.pairs": "pairs mode: list of [departure, return] dates, e.g. [[\"2030-03-01\", \"2030-03-12\"]]; use for trips over 7 days",
+    "date_mode": "\"patterns\" (flexible: weekends, or a length of stay, in some months or between two days) or \"pairs\" (they know "
+                 "their exact dates). Only the active mode's dates are saved",
+    "dates.flex.one_way": "true/false: the trip only goes there, with no flight home",
+    "dates.flex.nights": "flexible round trip: [fewest, most] nights away, 1-90, e.g. [7, 7] for a week, [14, 14], [28, 31] for about a "
+                         "month, [55, 65] for about two; null = weekends, or other sets of days, in dates.patterns",
+    "dates.flex.months": "flexible: the months they could leave in, at most 6, not always in a row: [\"2030-06\", \"2030-08\"]. "
+                         "[] = between dates.start and dates.end",
+    "dates.flex.around": "flexible with a length of stay, in place of months: a day, usually a public holiday, YYYY-MM-DD or null. Finds "
+                         "trips that are away on it or fly home that day, or leave that day when it "
+                         "starts a long weekend, to get the most from days off. Use wide nights, e.g. [4, 9]",
+    "dates.flex.leave_on": "flexible, one way or with a length of stay: only leave on these days, e.g. [\"wed\"]. [] = any day. "
+                           "Wednesday to Wednesday is [\"wed\"] with nights [7, 7]",
+    "dates.flex.home_on": "flexible with a length of stay: only come home on these days. [] = any day. It must be possible with the nights",
+    "dates.flex.skip_weeks": "flexible weekends: the ones to leave out, each as the date they would leave, e.g. [\"2030-03-08\"]. The form "
+                             "shows the Monday of that week. This replaces the list, so keep those already in it. [] = every weekend",
+    "dates.start": "flexible: first possible departure date, YYYY-MM-DD or null, when whole months are too wide",
+    "dates.end": "flexible: last possible departure date (not return date), YYYY-MM-DD or null, at most 6 months after the first",
+    "dates.patterns": "flexible weekends: list of {\"depart\": \"fri\", \"return\": \"sun\"}; "
+                      "the return is the next such weekday, so a trip is 1-7 days. For any longer trip use dates.flex.nights",
+    "dates.pairs": "exact dates: list of [departure, return] dates, e.g. [[\"2030-03-01\", \"2030-03-12\"]]",
     "dates.exclude_dates": "list of dates never to depart or return on",
-    "dates.extend_through_holidays": "true/false: when a return day runs into a holiday, also search "
+    "dates.extend_through_holidays": "true/false, weekends only: when a return day runs into a holiday, also search "
                                      "returning at the end of the long weekend",
-    "outbound_dates": "list of dates to track as outbound-only one-way fares, separate from round trips",
+    "outbound_dates": "one way with exact dates: the days to fly. For a round trip: days to also track as one-way fares there",
     "inbound_dates": "list of dates to track as return-only one-way fares, separate from round trips",
     "outbound.depart_between": "outbound departure window, airport-local: {\"start\": \"17:00\", \"end\": null}; "
                                "either end may be null; null = any time",
@@ -76,13 +90,16 @@ FIELDS = {
     "return.arrive_same_day": "true/false: return must land the day it leaves",
     "prefs.max_stops": "most stops each way: 0, 1 or 2 (hard filter)",
     "prefs.max_duration_hours": "most hours each way, or null for no limit (hard filter)",
-    "prefs.min_hours_at_destination": "fewest hours between landing and leaving, or null (hard filter)",
+    "prefs.min_hours_at_destination": "fewest hours between landing and leaving, or null (hard filter). Not with dates.flex.nights, "
+                                      "which already says how long they stay",
     "prefs.same_home_airport": "true/false: must fly home to the airport the trip left from. Off lets it land at another "
                                "of the departure airports when that is better",
     "prefs.other_city_home": "true/false: may land in one destination city and fly home from another, e.g. into Lisbon and "
                              "home from Porto. Getting between them isn't in the price. Off keeps both in the same city. "
                              "Turn it on only if the user asks for it",
     "prefs.exclude_carriers": "list of 2-character airline codes to leave out, e.g. [\"F9\", \"G4\"]",
+    "prefs.only_carriers": "list of 2-character airline codes: every flight must be sold by one of these, e.g. [\"DL\"]. Flights a partner "
+                           "operates for them count. [] = any airline. On several stops it can rule out short flights between stops",
     "prefs.carry_on_required": "true/false: the fare must include a full-size carry-on",
     "prefs.pto_day_cost": "ranking only: dollars one day of PTO is worth",
     "prefs.extra_day_value": "ranking only: dollars an extra day at the destination is worth",
@@ -103,6 +120,8 @@ ONE_STAY = {f for f in FIELDS if f in ("destination", "date_mode", "outbound_dat
                                        "prefs.other_city_home", "prefs.pto_day_cost", "prefs.extra_day_value")
             or f.startswith(("dates.", "outbound.", "return."))}
 NEW_TOUR = {"leave": "", "back": "", "flex_days": 0, "places": [], "any_order": False, "home_by": "fly"}
+FLEXIBLE = ("dates.flex.nights", "dates.flex.months", "dates.flex.leave_on", "dates.flex.home_on", "dates.flex.skip_weeks",
+            "dates.flex.around")
 FieldName = Literal[tuple(FIELDS)]  # type: ignore[valid-type]
 
 SYSTEM = """You help the user fill in the trip form of FlightLens, a personal flight search app. You sit in a side \
@@ -147,6 +166,9 @@ asks for both.
 - A latest landing time is only a time of day, so a flight that lands at 6 AM the next morning passes "by 10 PM". When they \
 mean the day it leaves ("home by 10 PM"), also set that flight's arrive_same_day to true. Don't for a flight that normally \
 lands the next day, such as overnight to Europe. When they drop the time limits, set arrive_same_day to false too.
+- "Two weeks in August" and "about two months this summer, whenever it's cheapest" are flexible: a length of stay and the months. \
+When that allows more trips than can be searched in full, the form offers price estimates to choose from, and without a choice the \
+best value ones are searched. So never ask them to narrow the dates down for that reason.
 - Turn on automatic searches only if they ask for them.
 - If they ask about the form, answer from the field guide below. Often there is nothing to change; then return no changes.
 - They may ask anything else about the trip, such as when to go or which airport is closer. Answer briefly from general \
@@ -243,6 +265,8 @@ def _check(field: str, raw: str, taken: set[str]) -> Any:
         value = re.sub(r"\s+", "-", str(value or "").strip().lower())
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", value):
             raise ValueError("use letters, numbers and dashes")
+        if len(value) > NAME_MAX:
+            raise ValueError(f"use at most {NAME_MAX} characters")
         if value in taken:
             raise ValueError(f"another trip is already called {value!r}; saving would overwrite it")
     if field in ("origin", "destination"):
@@ -260,7 +284,8 @@ def _check(field: str, raw: str, taken: set[str]) -> Any:
                              **{k: {} for k in ("dates", "outbound", "return", "prefs", "monitor")}}
     _put(probe, field, value)
     try:
-        value = _get(TripConfig.model_validate(probe).to_json(), field)
+        t = TripConfig.model_validate(probe)
+        value = t.prefs.only_carriers if field == "prefs.only_carriers" else _get(t.to_json(), field)  # left out of the JSON while empty
     except ValidationError as e:
         raise ValueError(e.errors()[0]["msg"]) from None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -268,7 +293,7 @@ def _check(field: str, raw: str, taken: set[str]) -> Any:
             raise ValueError("must be a finite number")
         if value < 0:
             raise ValueError("can't be negative")
-    if field == "prefs.exclude_carriers":  # the filter compares exact codes, so a name would exclude nothing
+    if field in ("prefs.exclude_carriers", "prefs.only_carriers"):  # the filter compares exact codes, so a name would exclude nothing
         value = [c.strip().upper() for c in value]
         if not all(re.fullmatch(r"[A-Z0-9]{2}", c) for c in value):
             raise ValueError("use 2-character airline codes")
@@ -398,15 +423,28 @@ def _review_tour(changes: dict[str, Any], rejected: list[dict[str, str]], form: 
         changes["tour"] = after
 
 
-def _round_trips(form: dict[str, Any], cal: WorkCalendar, today: date) -> list[tuple[date, date]]:
-    """The date pairs this form would search once saved, which keeps only the active date mode."""
+def _one_way(form: dict[str, Any]) -> bool:
+    dates = form.get("dates")
+    return bool(isinstance(dates, dict) and isinstance(dates.get("flex"), dict) and dates["flex"].get("one_way"))
+
+
+def _dates(form: dict[str, Any]) -> DateSpec:
+    """This form's dates once saved, which keeps only the active date mode."""
     dates = form.get("dates", {})
     if isinstance(dates, dict):
-        dropped_on_save = ("start", "end", "patterns") if form.get("date_mode") == "pairs" else ("pairs",)
+        dropped_on_save = ("start", "end", "patterns", "flex") if form.get("date_mode") == "pairs" else ("pairs",)
         dates = {k: v for k, v in dates.items() if k not in dropped_on_save}
         if isinstance(dates.get("exclude_dates"), list):
             dates["exclude_dates"] = [d for d in dates["exclude_dates"] if d]  # a row not filled in yet
-    return expand_date_pairs(DateSpec.model_validate(dates), today, cal)
+    return DateSpec.model_validate(dates)
+
+
+def _trips(form: dict[str, Any], cal: WorkCalendar, today: date) -> list[flexible.Choice]:
+    """Every trip this form allows. With exact dates one way they are in `outbound_dates`, not here."""
+    dates = _dates(form)
+    if dates.flex:
+        return [] if flexible.problem(dates) else possible(dates, today, cal)
+    return [] if _one_way(form) else expand_date_pairs(dates, today, cal)
 
 
 def _reject_dead_dates(changes: dict[str, Any], rejected: list[dict[str, str]], form: dict[str, Any],
@@ -420,24 +458,69 @@ def _reject_dead_dates(changes: dict[str, Any], rejected: list[dict[str, str]], 
     for f in ("outbound_dates", "inbound_dates"):
         if changes.get(f) and not _one_way_dates(changes[f], today):
             reject([f], "every date is in the past")
-    touched = [f for f in ("dates.start", "dates.end", "dates.patterns", "dates.pairs") if f in changes]
+    touched = [f for f in changes if f in ("dates.start", "dates.end", "dates.patterns", "dates.pairs") or f.startswith("dates.flex.")]
     if not touched or not isinstance(form.get("dates"), dict):
         return
     after = deepcopy(form)
     for f, value in changes.items():
         if f == "date_mode" or f.startswith("dates."):
             _put(after, f, value)
-    needed = ("pairs",) if after.get("date_mode") == "pairs" else ("start", "end", "patterns")
-    if not all(after["dates"].get(k) for k in needed):
+    flex = after.get("date_mode") != "pairs" and after["dates"].get("flex")
+    needed = () if flex else ("pairs",) if after.get("date_mode") == "pairs" else ("start", "end", "patterns")
+    if not all(after["dates"].get(k) for k in needed) or not flex and _one_way(after):
         return  # unfinished or cleared: the next question's job, not an error
     try:
-        searched = _round_trips(after, cal, today)
+        why = flexible.problem(_dates(after)) if flex else None
+        searched = _trips(after, cal, today)
     except (ValidationError, OverflowError):
         return  # something the user is still typing
-    if not searched:
+    if why in flexible.UNFINISHED:
+        return
+    if why and why != flexible.BACKWARDS:
+        reject(touched, why)
+    elif not searched:
         reject(touched, "with these dates the trip would search nothing: they are past, reversed, skipped, "
                         "or have no departure on the chosen weekday")
         changes.pop("date_mode", None)
+
+
+def _one_kind_of_dates(changes: dict[str, Any], rejected: list[dict[str, str]], form: dict[str, Any]) -> None:
+    """Months or two days, weekends or a length of stay, one way or home again: choosing one replaces the other, as by hand."""
+    dates = form.get("dates") if isinstance(form.get("dates"), dict) else {}
+    flex = dates.get("flex") if isinstance(dates.get("flex"), dict) else {}
+    if not flex:
+        return
+    if changes.get("dates.flex.around"):
+        if flex.get("months") or changes.get("dates.flex.months"):
+            changes["dates.flex.months"] = []
+        if not changes.get("dates.flex.nights", flex.get("nights")):
+            changes["dates.flex.nights"] = [4, 9]
+    elif flex.get("around") and any(changes.get(f) for f in ("dates.flex.months", "dates.start", "dates.end", "dates.patterns",
+                                                             "dates.flex.one_way")):
+        changes["dates.flex.around"] = None
+    if changes.get("dates.flex.months") or changes.get("dates.flex.around"):
+        for f in ("start", "end"):
+            if dates.get(f) and f"dates.{f}" not in changes:
+                changes[f"dates.{f}"] = None
+    elif (changes.get("dates.start") or changes.get("dates.end")) and flex.get("months"):
+        changes["dates.flex.months"] = []
+    if changes.get("dates.patterns") and flex.get("nights"):
+        changes.setdefault("dates.flex.nights", None)
+    if (changes.get("dates.flex.nights") or changes.get("dates.patterns") or changes.get("dates.pairs")) and flex.get("one_way"):
+        changes.setdefault("dates.flex.one_way", False)
+    hours, prefs = "prefs.min_hours_at_destination", form.get("prefs")
+    if (stay := changes.get("dates.flex.nights")) and isinstance(prefs, dict):  # days off hardly decide between very long stays
+        long, was = stay[1] > flexible.WEIGHED_NIGHTS, bool(flex.get("nights")) and flex["nights"][1] > flexible.WEIGHED_NIGHTS
+        weighs = any(prefs.get(k) for k in ("pto_day_cost", "extra_day_value"))
+        if long != was and long == weighs:
+            for k in ("pto_day_cost", "extra_day_value"):
+                changes.setdefault(f"prefs.{k}", 0 if long else TripPrefs.model_fields[k].default)
+    if changes.get("date_mode", form.get("date_mode")) != "pairs" and changes.get("dates.flex.nights", flex.get("nights")):
+        if changes.get(hours):
+            del changes[hours]
+            rejected.append({"field": hours, "reason": "the length of stay already says how long: set the nights in dates.flex.nights"})
+        elif isinstance(prefs, dict) and prefs.get(hours.split(".")[1]):
+            changes[hours] = None
 
 
 def _review(answer: Answer, taken: set[str], form: dict[str, Any], cal: WorkCalendar,
@@ -452,9 +535,10 @@ def _review(answer: Answer, taken: set[str], form: dict[str, Any], cal: WorkCale
     if "date_mode" not in changes:
         if changes.get("dates.pairs"):
             changes["date_mode"] = "pairs"
-        elif changes.get("dates.patterns") or changes.get("dates.start") or changes.get("dates.end"):
+        elif any(changes.get(f) for f in ("dates.patterns", "dates.start", "dates.end", *FLEXIBLE)):
             changes["date_mode"] = "patterns"
-    inactive = {"patterns": ("dates.pairs",), "pairs": ("dates.start", "dates.end", "dates.patterns")}
+    _one_kind_of_dates(changes, rejected, form)
+    inactive = {"patterns": ("dates.pairs",), "pairs": ("dates.start", "dates.end", "dates.patterns", *FLEXIBLE)}
     for field in inactive.get(changes.get("date_mode"), ()):
         if field in changes:
             del changes[field]
@@ -524,13 +608,18 @@ def _tour_facts(form: dict[str, Any], today: date) -> tuple[str, list[str]]:
 
 def _stay_facts(form: dict[str, Any], cal: WorkCalendar, today: date) -> tuple[str, list[str]]:
     try:
-        pairs = _round_trips(form, cal, today)
-        searched = _date_summary(pairs, lambda p: f"{p[0]:%a %Y-%m-%d} to {p[1]:%a %Y-%m-%d}")
+        pairs = _trips(form, cal, today)
+        searched = _date_summary(pairs, lambda p: f"{p[0]:%a %Y-%m-%d}" + (f" to {p[1]:%a %Y-%m-%d}" if p[1] else ""))
     except (ValidationError, OverflowError):
         pairs, searched = [], "unknown (a date in the form is incomplete)"
     outbound = _one_way_dates(form.get("outbound_dates"), today)
     inbound = _one_way_dates(form.get("inbound_dates"), today)
     gaps = ["destination"] * (not form.get("destination")) + ["travel dates"] * (not (pairs or outbound or inbound))
+    if _one_way(form):
+        exact = form.get("date_mode") == "pairs"
+        days = _date_summary(outbound, lambda d: f"{d:%a %Y-%m-%d}") if exact else searched
+        return f"One way. Days this form allows: {days}", ["destination"] * (not form.get("destination")) + \
+            ["travel dates"] * (not (outbound if exact else pairs))
     return (f"Round trips this form would search: {searched}\n"
             f"Outbound-only dates this form would search: {_date_summary(outbound, lambda d: f'{d:%a %Y-%m-%d}')}\n"
             f"Inbound-only dates this form would search: {_date_summary(inbound, lambda d: f'{d:%a %Y-%m-%d}')}"), gaps

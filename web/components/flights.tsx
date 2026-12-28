@@ -4,7 +4,7 @@ import { Airlines, Button, Pill, Technical } from "@/components/kit";
 import { PriceHistory } from "@/components/price-history";
 import { operatorsOf } from "@/lib/airlines";
 import { api, FlightRow, Flights, Itinerary, Offer, OfferCheck, Pair, PairPrice, Results, Trip, Verification } from "@/lib/api";
-import { ago, clock, day, longDur, money, monthDay, nights, onMyClock, plural } from "@/lib/format";
+import { ago, clock, day, longDur, money, monthDay, nights, onMyClock, pastDay, plural } from "@/lib/format";
 import { airlinesOf, daysOff, fareText, landing, plainReason, range, sourceText, stopsText, timeZoneText, watchText } from "@/lib/trips";
 
 const optionKey = (o: Offer) => o.key + o.ticketing;
@@ -34,7 +34,7 @@ export function BookLinks({ offer, button = false }: { offer: Offer; button?: bo
 
 const Time = ({ iso, note }: { iso: string; note?: string }) => {
   const [time, half] = clock(iso.slice(0, 16)).split(" ");
-  return <p className="num">{time.includes(":") ? time : `${time}:00`}<small> {half}</small>{note ? <small> {note}</small> : null}</p>;
+  return <p className="num">{time.includes(":") ? time : `${time}:00`}<small> {half}</small>{note ? <small className="landing"> {note}</small> : null}</p>;
 };
 
 /** One direction: local times at each end, the length of the trip on the arc, stops below it. */
@@ -53,7 +53,7 @@ export function FlightArc({ it, names = {} }: { it: Itinerary; names?: Record<st
           <path d="M0 30Q50 -6 100 30" fill="none" stroke="var(--ink)" strokeWidth="1.8" vectorEffect="non-scaling-stroke" />
         </svg>
         <span className="length">{longDur(it.duration_min)}</span>
-        <span>{it.stops ? `${plural(it.stops, "stop")}${it.via.length ? `, ${it.via.join(", ")}` : ""}` : "Nonstop"}</span>
+        <span className="stops-text"><span className="phone font-medium text-ink">{longDur(it.duration_min)}, </span>{it.stops ? `${plural(it.stops, "stop")}${it.via.length ? `, ${it.via.join(", ")}` : ""}` : "Nonstop"}</span>
       </div>
       <div><Time iso={it.arrive} note={landing(it)} />{airport(it.destination)}</div>
     </div>
@@ -178,7 +178,7 @@ function FlightList({ step, title, note, rows, picked, places, onPick }: {
             <span className="text-right">
               {r.price != null ? <span className="num">{money(r.price)}</span> : <span className="text-muted">was {money(r.was?.price)}</span>}
               {r.price != null && r.price === low && !r.needs_fare && r.group !== "breaks" && <span className="pick-air">Lowest</span>}
-              {r.price == null && r.was && <span className="pick-air">{monthDay(onMyClock(r.was.at))}</span>}
+              {r.price == null && r.was && <span className="pick-air">{pastDay(onMyClock(r.was.at))}</span>}
             </span>
           </button>
         </li>
@@ -232,7 +232,7 @@ function WhyChanged({ history }: { history: PairPrice[] }) {
   const was = [...history].reverse().find((h) => h.out != null && h.back != null && Math.round(sum(h)) !== Math.round(sum(last)));
   if (!was) return null;
   const move = (name: string, a: number, b: number) => (Math.round(a) === Math.round(b) ? `the ${name} stayed at ${money(b)}` : `the ${name} went ${b > a ? "up" : "down"} from ${money(a)} to ${money(b)}`);
-  return <p className="mt-2 text-sm">Bought one by one, since {monthDay(onMyClock(was.started_at))} {move("departing flight", was.out!, last.out)} and {move("return", was.back!, last.back)}.</p>;
+  return <p className="mt-2 text-sm">Bought one by one, since {pastDay(onMyClock(was.started_at))} {move("departing flight", was.out!, last.out)} and {move("return", was.back!, last.back)}.</p>;
 }
 
 /** Pick a departing and a return flight for one choice of dates: what the two cost now, where to buy them and their price history. */
@@ -287,7 +287,7 @@ export function FlightsPanel({ pair, leave, trip, res, rank, watching, onWatch, 
         {data && !p && <p className="mt-1 text-muted">{pair.status === "no_results" ? `The search listed no flights${leave ? ` from ${leave}` : ""} on these dates.` : "There are no flights to show for these dates."}</p>}
         {p && <p className="mt-1 text-sm text-muted">{timeZoneText({ itineraries: p.flights }, name(res.from, p.flights[0].origin), name(res.to, p.flights[0].destination))}</p>}
         {data && p && before && (
-          <p className="mt-2">The best match on {monthDay(onMyClock(before.at))} was the {clock(before.depart.slice(0, 16))} flight out and the {clock(before.ret.slice(0, 16))} back{before.price != null && `, then ${money(before.price)}`}.{" "}
+          <p className="mt-2">The best match on {pastDay(onMyClock(before.at))} was the {clock(before.depart.slice(0, 16))} flight out and the {clock(before.ret.slice(0, 16))} back{before.price != null && `, then ${money(before.price)}`}.{" "}
             {both === `${before.out} || ${before.back}`
               ? main && <button type="button" className="link" onClick={() => setWant(main.key.split(" || "))}>Back to today’s best match</button>
               : <button type="button" className="link" onClick={() => setWant([before.out, before.back])}>See those flights</button>}</p>
@@ -297,7 +297,7 @@ export function FlightsPanel({ pair, leave, trip, res, rank, watching, onWatch, 
       </div>
       {p && watchable && (
         <div ref={pickedBox} aria-live="polite">
-          <div className="flex items-baseline justify-between gap-4">
+          <div className="flex items-baseline justify-between gap-2">
             <h3>{first ? rank === 1 ? "Your best match" : "Best match for these dates" : "The flights you picked"}{there > 0 && <span className="font-normal">, {plural(there, "hour")} {res.to.city ? `in ${res.to.city}` : "there"}</span>}</h3>
             {nowPrice != null ? <span className="num text-[26px]">{money(nowPrice)}</span> : <span className="text-muted">No price now</span>}
           </div>
@@ -332,7 +332,7 @@ export function FlightsPanel({ pair, leave, trip, res, rank, watching, onWatch, 
               {p.offers.map((o) => <Ticket key={o.ticketing} offer={o} all={res.verifications.find((v) => optionKey(v.offer) === optionKey(o))} />)}
               {!p.offers.length && (
                 <p>{last?.unknown ? "The latest search couldn’t check these flights, so the price now is unknown." : "The latest search has no price for these two flights together."}
-                  {seen && <span className="text-muted"> The last price was {money(seen.price)} on {monthDay(onMyClock(seen.started_at))}. It isn’t current.</span>}</p>
+                  {seen && <span className="text-muted"> The last price was {money(seen.price)} on {pastDay(onMyClock(seen.started_at))}. It isn’t current.</span>}</p>
               )}
               <Button className="mt-3" aria-pressed={watching(watchable)} onClick={() => onWatch(watchable)}>{watching(watchable) ? "Stop watching" : "Watch these flights"}</Button>
               <p className="mt-2 text-sm text-muted">Every flight’s search price is saved each time, watched or not. {watchText(trip)}</p>

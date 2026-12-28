@@ -5,7 +5,7 @@ import { AirlineLink, BookLinks, checkText, FlightArc, usualBag } from "@/compon
 import { Airlines, Button, FlipPrice } from "@/components/kit";
 import { PriceHistory } from "@/components/price-history";
 import { api, History, Itinerary, Results, TourFlight, TourOption, TourStay, TourView, Trip } from "@/lib/api";
-import { clock, day, longDur, money, monthDay, plural } from "@/lib/format";
+import { clock, day, longDur, money, monthDay, grouped, plural } from "@/lib/format";
 import { whenRuns } from "@/lib/search-times";
 import { landing, plainReason, sourceText, stopsText, targetText } from "@/lib/trips";
 
@@ -25,6 +25,7 @@ const WHY: Record<Exclude<TourFlight["state"], "ok" | "own">, string> = {
   limited: "Not searched, to stay within this trip’s limit of paid searches",
   new: "Not searched yet",
   none: "No flight that day fits your rules",
+  empty: "No flights listed that day",
 };
 
 /** A trip with several stops: the cheapest ways to spend the nights, and one flight for each leg. */
@@ -46,7 +47,7 @@ export function TourPage({ trip, res, hist, searchBox, warning }: {
   }, [name, plan, picks, res, tries]);
 
   const head = (
-    <p className="text-sm text-muted">{trip.name}. {trip.target_price != null && `Target ${money(trip.target_price)}. `}{trip.monitor.enabled ? `Searched ${whenRuns(trip.monitor)}.` : "Searched only when you ask."}</p>
+    <p className="text-sm text-muted wrap-anywhere">{trip.name}. {trip.target_price != null && `Target ${money(trip.target_price)}. `}{trip.monitor.enabled ? `Searched ${whenRuns(trip.monitor)}.` : "Searched only when you ask."}</p>
   );
   if (!data) return <div className="trip">{head}{lost ? <p role="alert" className="mt-3">Couldn’t load this trip. <button type="button" className="link" onClick={() => setTries(tries + 1)}>Try again</button></p> : <p className="mt-3 text-muted" role="status">Loading this trip…</p>}</div>;
 
@@ -90,7 +91,7 @@ export function TourPage({ trip, res, hist, searchBox, warning }: {
 
       {data.n_plans > 1 && plans.length > 0 && (
         <div className="mt-4">
-          <p className="label">Cheapest ways to spend your nights, from {data.n_priced < data.n_plans && `${data.n_priced} of `}{data.n_plans} plans{data.highest != null && data.highest > plans[0].price && `. The dearest costs ${money(data.highest)}`}</p>
+          <p className="label">Cheapest ways to spend your nights, from {data.n_priced < data.n_plans && `${grouped(data.n_priced)} of `}{grouped(data.n_plans)} plans{data.highest != null && data.highest > plans[0].price && `. The dearest costs ${money(data.highest)}`}{data.n_short > 0 && `. ${data.n_short === 1 ? "1 more has a price but cuts" : `${grouped(data.n_short)} more have prices but cut`} a stay short`}</p>
           <div className="plans" role="group" aria-label="Ways to spend your nights">
             {plans.map((p) => (
               <button key={p.id} type="button" className={`cell ${p === plans[0] ? "top" : ""}`} aria-pressed={p.id === chosen.id} onClick={() => choose(p.id)}>

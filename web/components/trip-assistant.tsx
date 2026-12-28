@@ -31,7 +31,7 @@ function prompts({ tour, destination, prefs, outbound }: FormState): string[] {
   ];
   return [...offers.filter(([, on]) => on).map(([text]) => text), "How do you pick the best flights?"];
 }
-const dateFields = ["date_mode", "dates.start", "dates.end", "dates.patterns", "dates.pairs"];
+const dateFields = ["date_mode", "dates.start", "dates.end", "dates.patterns", "dates.pairs", "dates.flex.one_way", "dates.flex.nights", "dates.flex.months", "dates.flex.leave_on", "dates.flex.home_on", "dates.flex.skip_weeks", "dates.flex.around"];
 
 const SUNSET = 240;  // ms, as in globals.css
 

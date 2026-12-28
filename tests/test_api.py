@@ -423,3 +423,28 @@ def test_trip_dates_rejects_unusable_dates(env):
     _, c = env
     assert c.post("/api/trip-dates", json={"start": "soon"}).status_code == 422
     assert c.post("/api/trip-dates", json={"start": "9999-12-01", "end": "9999-12-31"}).status_code == 422
+
+
+@pytest.mark.parametrize("bad", [{"price": -5}, {"price": 0}, {"seller": "  "}, {"ret": "2038-01-14"}, {"depart": "soon"}])
+def test_a_quote_that_cannot_be_right_is_refused(env, bad):
+    """The lowest quote is the price to beat, so a wrong one would silence the deal alerts."""
+    _, c = env
+    good = {"depart": "2038-01-15", "ret": "2038-01-15", "price": 0.5, "seller": " Portal "}
+    assert c.post("/api/trips/weekend-trip/quotes", json=good | bad).status_code == 422
+    assert c.get("/api/trips/weekend-trip/history").json()["quotes"] == []
+    assert c.post("/api/trips/weekend-trip/quotes", json=good).status_code == 200
+    assert c.get("/api/trips/weekend-trip/history").json()["quotes"][0]["seller"] == "Portal"
+
+
+def test_a_new_trip_name_has_a_limit_and_a_longer_saved_one_still_works(env):
+    paths, c = env
+    trip = c.get("/api/trips/weekend-trip").json()
+    assert c.put(f"/api/trips/{'a' * 80}", json=trip).status_code == 200
+    r = c.put(f"/api/trips/{'b' * 81}", json=trip)
+    assert r.status_code == 422 and "80 characters" in r.json()["detail"]
+    r = c.post("/api/trips/weekend-trip/rename", json={"name": "c" * 81})
+    assert r.status_code == 422 and "80 characters" in r.json()["detail"]
+    s = services.open_store(paths)
+    s.rename_trip("weekend-trip", "d" * 90)  # from before the limit
+    assert c.put(f"/api/trips/{'d' * 90}", json=trip | {"target_price": 111}).json()["target_price"] == 111
+    assert c.post(f"/api/trips/{'d' * 90}/rename", json={"name": "d" * 90}).status_code == 200

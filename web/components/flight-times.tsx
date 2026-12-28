@@ -44,7 +44,7 @@ export function FlightTime({ id, title, leg, onChange }: { id: string; title: st
   const verb = kind === "depart_between" ? "Leaves" : "Lands", none = !value;
   return (
     <Changed field={`${id}.depart_between`} className="min-w-0"><Changed field={`${id}.arrive_between`}>
-      <div className="box">
+      <div className="box times">
         <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
           <h3>{title}</h3>
           <div className="flex gap-2" role="group" aria-label={`${title}: limit when it leaves or when it lands`}>
@@ -64,7 +64,7 @@ export function FlightTime({ id, title, leg, onChange }: { id: string; title: st
             onChange={(e) => put(toWindow(start, endAt(Math.max(Number(e.target.value), Math.min(24, from + 1)))))} />
         </div>
         <div className="ticks" aria-hidden>{["12 AM", "6 AM", "Noon", "6 PM", "12 AM"].map((t, i) => <span key={i}>{t}</span>)}</div>
-        <div className="even" role="group" aria-label={`${title}: part of the day`}>
+        <div className="even four" role="group" aria-label={`${title}: part of the day`}>
           {PARTS.map(([name, hours, a, b]) => <Pill key={name} title={hours || undefined} on={from === a && to === b} onClick={() => { setTyping(false); put(toWindow(startAt(a), endAt(b))); }}>{name}{hours && <span className="sr-only">, {hours}</span>}</Pill>)}
         </div>
         {exact ? (
@@ -92,7 +92,7 @@ export function TimeThere({ where, trip, preview, onChange }: { where: string; t
   const step = Math.max(1, Math.ceil(longest / 4)), max = step * 96;  // four parts of `step` days
   return (
     <Changed field="prefs.min_hours_at_destination" className="mt-4">
-      <div className="box">
+      <div className="box times">
         <h3 className="mb-2.5">Time {where}</h3>
         <p className="text-[17px] font-medium">{hours ? `At least ${plural(hours, "hour")}` : "Any length of stay"}</p>
         <p className="text-sm text-muted">From landing there until your flight home leaves. Hours in the air don’t count.</p>
@@ -102,7 +102,7 @@ export function TimeThere({ where, trip, preview, onChange }: { where: string; t
             value={hours} onChange={(e) => onChange(Number(e.target.value) || null)} />
         </div>
         <div className="ticks" aria-hidden><span>Landing</span>{[1, 2, 3, 4].map((n) => <span key={n}>{plural(n * step, "day")}</span>)}</div>
-        <div className="even max-w-[420px]" role="group" aria-label={`Shortest time ${where}`}>
+        <div className="even four max-w-[420px]" role="group" aria-label={`Shortest time ${where}`}>
           {STAYS.map(([name, h]) => <Pill key={name} on={hours === h} onClick={() => onChange(h || null)}>{name}</Pill>)}
         </div>
         <TightStay trip={trip} preview={preview} onFix={onChange} />

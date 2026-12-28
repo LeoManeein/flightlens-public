@@ -16,11 +16,13 @@ class Asked(BaseModel):
     max_stops: int
     max_duration_hours: float | None = None
     exclude_carriers: list[str] = Field(default_factory=list)
+    only_carriers: list[str] = Field(default_factory=list)
 
 
 def asked(trip: TripConfig) -> Asked:
     p, legs = trip.prefs, [trip.tour.there, trip.tour.home] if trip.tour else [trip.outbound, trip.return_]
-    return Asked(legs=legs, max_stops=p.max_stops, max_duration_hours=p.max_duration_hours, exclude_carriers=p.exclude_carriers)
+    return Asked(legs=legs, max_stops=p.max_stops, max_duration_hours=p.max_duration_hours, exclude_carriers=p.exclude_carriers,
+                 only_carriers=p.only_carriers)
 
 
 def _wider(now: TimeWindow | None, then: TimeWindow | None) -> bool:
@@ -44,6 +46,7 @@ def looser(now: Asked, query: dict) -> bool:
     hours, limit = now.max_duration_hours, then.max_duration_hours
     return (now.max_stops > then.max_stops or limit is not None and (hours is None or hours > limit)
             or bool(set(then.exclude_carriers) - set(now.exclude_carriers))
+            or bool(then.only_carriers) and not (now.only_carriers and set(now.only_carriers) <= set(then.only_carriers))
             or any(map(_looser_leg, now.legs, then.legs)))
 
 

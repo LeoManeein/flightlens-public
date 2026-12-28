@@ -17,11 +17,14 @@ export type Trip = {
     pairs: [string, string][];
     exclude_dates: string[];
     extend_through_holidays: boolean;
+    flex?: FlexDates | null;  // flexible dates (flexible.py). Left out for exact ones, and for trips saved before there were any
   };
   outbound: LegPrefs;
   return: LegPrefs;
   prefs: {
     max_stops: number; max_duration_hours: number | null; carry_on_required: boolean; exclude_carriers: string[];
+    only_carriers?: string[];  // left out when any airline is fine
+   
     min_hours_at_destination: number | null; same_home_airport: boolean; other_city_home: boolean; pto_day_cost: number; extra_day_value: number;
   };
   target_price: number | null;
@@ -33,6 +36,23 @@ export type Trip = {
   watch: Watch[];
   tour?: Tour | null;  // several stops, instead of the dates above
 };
+/** What someone asked for in flexible dates. `nights` null: weekends, or one way. `estimate`: too many to search in full, so only
+ *  the ones chosen are (`dates.pairs`, or `outbound_dates` for one way), and until then none. */
+export type FlexDates = { one_way: boolean; nights: [number, number] | null; months: string[]; leave_on: string[]; home_on: string[]; skip_weeks: string[]; around?: string | null; all: boolean; estimate: boolean };
+/** One trip. `ret` is null one way. */
+export type FlexTrip = { depart: string; ret: string | null };
+/** What flexible dates come to (POST /api/trip-dates). `trips` is null when there are too many to search in full. */
+export type FlexPlan = {
+  problem: string | null; count: number; direct: boolean; cap: number; lengths: number[]; sampled: number[]; chosen: FlexTrip[]; automatic: number;
+  trips: (FlexTrip & { long_weekend: string | null })[] | null; weeks: { week: string; first: string; last: string; on: boolean; holiday: string | null }[];
+  paid: number; estimate_paid: number; all_paid: number | null;
+  leaves_on_holiday: boolean;  // it starts a long weekend, so trips may leave that day in place of flying home on it
+  after_work: string | null; holidays: { date: string; name: string }[];  // leaving later than this uses no day off
+};
+/** Google's price estimates. They have no flights. `price` null: no answer for that trip, which isn't "no flights". */
+export type Estimates = { at: string; failed: number; origin: string | null; destination: string | null; prices: (FlexTrip & { price: number | null; days_off: DaysOff })[] };
+/** The fewest and most days off a trip takes, before its flights are known. Null one way. */
+export type DaysOff = [number, number] | null;
 export type TourPlace = { place: string; nights: number; by: "fly" | "own"; overnight: boolean };
 /** The days the flights from and to home leave, which can move by `flex_days`. Nights are the least wanted. */
 export type Tour = { leave: string; back: string; flex_days: number; places: TourPlace[]; any_order: boolean; home_by: "fly" | "own";
@@ -59,7 +79,8 @@ export type RunSummary = Job & {
   city: string | null; dates_total: number; dates_failed: number; one_way_total: number; one_way_failed: number; backup_searches: number;
   price: number | null; previous_price: number | null; checked: number; reused: number; checks_failed: number; confirmed_price: number | null; one_way_confirmed: number | null; previous_confirmed: number | null;
   alerts: string[];
-  tour?: boolean; over_limit?: number;  // several stops: each flight and day is one search
+  none_listed: boolean;  // every search worked and listed no flights, which isn't the same as none that fit
+  tour?: boolean; cities?: string[] | null; over_limit?: number;  // several stops: each flight and day is one search
   edited?: boolean; tickets_confirmed?: number;  // `edited`: the trip has changed since, so what this run found can't be worked out
 };
 
@@ -93,17 +114,20 @@ export type Pick = {
 
 /** What a friend's search would use of their paid searches (services.search_cost). `uses` if each is answered the first time. */
 export type RunCost = { limit: number; uses: number; needs: number; dates: number; covered: number; round_trips: boolean };
-export type SearchCost = { search: RunCost; track: RunCost; scheduled: RunCost };
+type FriendCost = { search: RunCost; track: RunCost; scheduled: RunCost; owner?: undefined };
+/** The paid parts of the owner's search: price estimates to choose dates by, and round trips over 31 nights. */
+type OwnerCost = { owner: { estimates: number; long: number } };
+export type SearchCost = FriendCost | OwnerCost;
 
 export type TripSummary = {
   tour?: string[];  // the cities of a trip with several stops
   path?: (Place & { own: boolean })[];  // and every place from home and back, in the cheapest order. `own`: reached without a flight
-  from: Place; to: Place; best: (Pick & { depart: string; ret: string }) | null; dates: { total: number; failed: number }; dates_left: boolean;
+  from: Place; to: Place; best: (Pick & { depart: string; ret: string }) | null; dates: { total: number; failed: number }; dates_left: boolean; none_listed: boolean;
   one_way: { total: number; failed: number; price: number | null };
   recent: { at: string; price: number | null; confirmed: number | null }[];
   trip: Trip; last_search: string | null; best_price: number | null; best_verified_price: number | null; last_job: Job | null;
   price_to_beat: Beat | null;
-  search_cost: SearchCost | null;  // null: the owner, whose searches are free
+  search_cost: SearchCost | null;  // null: free
 };
 
 export type Itinerary = {
@@ -165,11 +189,11 @@ export type TourFlight = {
   day: string; lands: string; from: Place; to: Place; picked: string | null; price: number | null;
   history: Omit<PairPrice, "out" | "back">[];  // what the picked flight, or its round trip, cost in each search of that day
   options: TourOption[]; side: 0 | 1;  // a round trip among them is one ticket for the first and last flight: `side` is which of its two this is
-  state: "ok" | "none" | "failed" | "limited" | "new" | "own";  // own: the traveler gets there without a searched flight
+  state: "ok" | "none" | "empty" | "failed" | "limited" | "new" | "own";  // own: the traveler gets there without a searched flight
 };
 /** A trip with several stops: its cheapest plans, and the flights of one of them. A price is null when any flight in it is unknown. */
 export type TourView = {
-  run: { id: number; started_at: string } | null; confirmable: boolean; n_plans: number; n_priced: number; highest: number | null;
+  run: { id: number; started_at: string } | null; confirmable: boolean; n_plans: number; n_priced: number; n_short: number; highest: number | null;
   searches: { total: number; failed: number; limited: number; missing: number };
   plans: { id: string; price: number; leave: string; back: string; stops: TourStay[] }[];
   chosen: { id: string; price: number | null; leave: string; back: string; conflict: boolean; saves_through: number | null; stays: TourStay[]; flights: TourFlight[] };
@@ -183,6 +207,8 @@ export type Results = {
   price_to_beat: Beat | null; watched: WatchStatus[]; from: Place; to: Place;
   leave_from: { code: string; price: number | null; confirmed: boolean }[];  // for a trip with several departure airports
   airport_names: Record<string, string>;
+  partly_priced?: number;  // round trips over 31 nights that only the free search looked at, which lists few of them
+  estimates?: { at: string; origin: string | null; destination: string | null; prices: { depart: string; ret: string | null; days_off: DaysOff; price: number }[] } | null;  // the cheapest dates that aren't searched
   needs_search?: boolean;  // the rules are looser than in the last search, which left out flights that may fit now
 };
 export type History = {

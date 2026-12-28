@@ -199,6 +199,9 @@ def test_airline_codes_are_uppercased(llm):
     client, _, replies = llm
     replies.append({"reply": "ok", "changes": [change("prefs.exclude_carriers", ["nk", "F9"])]})
     assert say(client, blank(client)).json()["changes"] == {"prefs.exclude_carriers": ["NK", "F9"]}
+    for want in (["DL"], []):  # an empty list is left out of a saved trip, but the form still has to hear of it
+        replies.append({"reply": "ok", "changes": [change("prefs.only_carriers", want)]})
+        assert say(client, blank(client)).json()["changes"] == {"prefs.only_carriers": want}
 
 
 @pytest.mark.parametrize("changes", [
@@ -475,3 +478,101 @@ def test_flight_times_move_along_when_stops_become_one_stay(llm):
 @pytest.mark.parametrize("field", ["outbound.depart_between", "tour.home.arrive_between"])
 def test_an_empty_time_limit_is_no_limit(field):
     assert assistant._check(field, '{"start": null, "end": null}', set()) is None
+
+
+def test_a_proposed_name_keeps_to_the_limit():
+    from flightlens.assistant import _check
+    assert _check("name", '"' + "a" * 80 + '"', set()) == "a" * 80
+    with pytest.raises(ValueError, match="80 characters"):
+        _check("name", '"' + "a" * 81 + '"', set())
+
+
+# ---- flexible dates ------------------------------------------------------------------------------
+FLEX = {"one_way": False, "nights": None, "months": [], "leave_on": [], "home_on": [], "skip_weeks": [], "all": False, "estimate": False}
+
+
+def flexible_form(client, **flex):
+    form = blank(client)
+    form["dates"] = {**form["dates"], "flex": {**FLEX, **flex}}
+    return form
+
+
+def test_two_weeks_in_august_fills_in_a_length_and_a_month(llm):
+    client, _, replies = llm
+    replies += [{"reply": "ok", "changes": [change("dates.flex.nights", [14, 14]), change("dates.flex.months", ["2038-08"])],
+                     "suggestions": []}]
+    form = flexible_form(client, one_way=True) | {"date_mode": "pairs"}
+    form["dates"] |= {"start": "2038-01-01", "end": "2038-02-01"}
+    got = say(client, form, "two weeks in August").json()
+    assert got["rejected"] == [] and got["changes"] == {
+        "dates.flex.nights": [14, 14], "dates.flex.months": ["2038-08"], "date_mode": "patterns", "dates.start": None, "dates.end": None,
+        "dates.flex.one_way": False}
+
+
+def test_a_length_that_never_comes_home_on_the_chosen_day_is_refused(llm):
+    client, _, replies = llm
+    bad = {"reply": "ok", "changes": [change("dates.flex.nights", [7, 7]), change("dates.flex.months", ["2038-08"]),
+                                      change("dates.flex.leave_on", ["wed"]), change("dates.flex.home_on", ["sun"])], "suggestions": []}
+    replies += [bad, bad]
+    got = say(client, flexible_form(client)).json()
+    assert got["changes"] == {} and {r["field"] for r in got["rejected"]} >= {"dates.flex.nights", "dates.flex.home_on"}
+
+
+def test_the_model_is_told_the_days_of_a_one_way(llm):
+    client, sent, replies = llm
+    replies += [{"reply": "ok", "changes": [], "suggestions": []}]
+    say(client, flexible_form(client, one_way=True, months=["2038-08"], leave_on=["wed"]) | {"date_mode": "patterns"})
+    assert "One way. Days this form allows: Wed 2038-08-04" in str(sent[-1])
+
+
+FRI_SUN = [{"depart": "fri", "return": "sun"}]
+
+
+def test_weekends_can_be_left_out_and_put_back(llm):
+    client, _, replies = llm
+    form = flexible_form(client, months=["2038-02"])
+    form["dates"]["patterns"] = FRI_SUN
+    replies += [{"reply": "ok", "changes": [change("dates.flex.skip_weeks", ["2038-02-12"])], "suggestions": []},
+                {"reply": "ok", "changes": [change("dates.flex.skip_weeks", [])], "suggestions": []}]
+    got = say(client, form, "not the 12th").json()
+    assert got["rejected"] == [] and got["changes"]["dates.flex.skip_weeks"] == ["2038-02-08"]  # the Monday of that week
+    form["dates"]["flex"]["skip_weeks"] = ["2038-02-08"]
+    assert say(client, form, "put it back").json()["changes"]["dates.flex.skip_weeks"] == []
+
+
+def test_a_length_of_stay_has_no_fewest_hours_there(llm):
+    client, _, replies = llm
+    form = flexible_form(client, months=["2038-08"])
+    form["prefs"]["min_hours_at_destination"] = 48
+    replies += [{"reply": "ok", "changes": [change("dates.flex.nights", [7, 7])], "suggestions": []}]
+    assert say(client, form, "a week").json()["changes"]["prefs.min_hours_at_destination"] is None
+    form["dates"]["flex"]["nights"], form["prefs"]["min_hours_at_destination"] = [7, 7], None
+    ask = {"reply": "ok", "changes": [change("prefs.min_hours_at_destination", 100)], "suggestions": []}
+    replies += [ask, ask]
+    got = say(client, form, "at least 100 hours").json()
+    assert got["changes"] == {} and "nights" in got["rejected"][0]["reason"]
+
+
+def test_a_holiday_replaces_the_months_and_gets_a_length(llm):
+    client, _, replies = llm
+    form = flexible_form(client, months=["2038-08"])
+    form["dates"]["patterns"] = FRI_SUN
+    replies += [{"reply": "ok", "changes": [change("dates.flex.around", "2038-02-15")], "suggestions": []},
+                {"reply": "ok", "changes": [change("dates.flex.months", ["2038-08"])], "suggestions": []}]
+    got = say(client, form, "around Presidents' Day").json()
+    assert got["rejected"] == [] and got["changes"] == {
+        "dates.flex.around": "2038-02-15", "dates.flex.months": [], "dates.flex.nights": [4, 9], "date_mode": "patterns"}
+    form["dates"]["flex"] |= {"around": "2038-02-15", "months": [], "nights": [4, 9]}
+    assert say(client, form, "August instead").json()["changes"]["dates.flex.around"] is None
+
+
+def test_a_very_long_stay_is_ranked_by_price_alone(llm):
+    client, _, replies = llm
+    form = flexible_form(client, months=["2038-08"])
+    replies += [{"reply": "ok", "changes": [change("dates.flex.nights", [55, 65])], "suggestions": []},
+                {"reply": "ok", "changes": [change("dates.flex.nights", [7, 7])], "suggestions": []}]
+    got = say(client, form, "two months").json()["changes"]
+    assert got["prefs.pto_day_cost"] == got["prefs.extra_day_value"] == 0
+    form["dates"]["flex"]["nights"], form["prefs"]["pto_day_cost"], form["prefs"]["extra_day_value"] = [55, 65], 0, 0
+    got = say(client, form, "a week").json()["changes"]
+    assert (got["prefs.pto_day_cost"], got["prefs.extra_day_value"]) == (150, 100)

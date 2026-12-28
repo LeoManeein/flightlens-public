@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from flightlens.config import WEEKDAYS, TripConfig
 from flightlens.due import GRACE_SECONDS, missed_runs, starting_at
+from flightlens.flexible import needs_paid
 
 FREE_PLAN = 250  # SerpApi's free plan, assumed until SerpApi says what the plan allows
 
@@ -52,7 +53,7 @@ def at_set_time(trip: str, hhmm: str) -> time:
 
 def _spends(t: TripConfig, every: bool) -> bool:
     """Its automatic runs may use paid calls. `every`: all runs do, as friends' searches are paid."""
-    return t.monitor.enabled and (every or t.monitor.verify_top > 0)
+    return t.monitor.enabled and (every or t.monitor.verify_top > 0 or needs_paid(t))
 
 
 def scheduled_runs_left(trips: list[TripConfig], now: datetime, every: bool = False,

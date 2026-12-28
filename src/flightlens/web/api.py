@@ -6,6 +6,7 @@ Access (see web/auth.py): the API can spend SerpApi quota and edit trips.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from collections.abc import Callable
@@ -21,23 +22,25 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
-from flightlens import accounts, allowance, assistant, home, keys, offsite, services, tour
+from flightlens import accounts, allowance, assistant, flexible, home, keys, offsite, services, tour
 from flightlens.airports import airport_name, cities, place, unsearchable
 from flightlens.asked import needs_search
 from flightlens.budget import BudgetSettings
-from flightlens.config import TOUR_ROUTE, DateSpec, TourConfig, TripConfig
+from flightlens.config import NAME_MAX, TOUR_ROUTE, DateSpec, TourConfig, TripConfig
 from flightlens.dates import expand_date_pairs
 from flightlens.filters import Evaluation, evaluate_offer
 from flightlens.flights import Flights, latest_checks
 from flightlens.links import booking_links
 from flightlens.models import CarryOn, CashOffer, Itinerary, SearchOutcome, hours_there
 from flightlens.ruled_out import ruled_out
+from flightlens.search import PARTLY
 from flightlens.summary import RECENT_RUNS, job_summary, pick, run_prices, tour_job, tour_overview, trip_summary
 from flightlens.watch import matches_watch
 from flightlens.workdays import WorkCalendar
 
+log = logging.getLogger(__name__)
 HOME_ROUTES = re.compile(r"/api/home/(next|searches/[0-9a-f]{32})")  # all a service token may reach
 UI_DIR = Path(__file__).parents[3] / "web" / "out"
 
@@ -76,12 +79,18 @@ class AssistantLimitIn(BaseModel):
 
 
 class QuoteIn(BaseModel):
-    depart: str
-    ret: str
-    price: float
-    seller: str
+    depart: date
+    ret: date
+    price: float = Field(gt=0, allow_inf_nan=False)  # the lowest one is the price to beat, so a wrong one silences alerts
+    seller: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     note: str | None = None
     flights: str | None = None   # e.g. "WS100 WS200 / AC300 AC400"
+
+    @model_validator(mode="after")
+    def _back_after_leaving(self) -> QuoteIn:
+        if self.ret < self.depart:
+            raise ValueError("the return is before the departure")
+        return self
 
 
 def itinerary_json(it: Itinerary) -> dict:
@@ -117,6 +126,10 @@ def with_zone(value, key: str = ""):
 class ZonedJSON(JSONResponse):
     def render(self, content) -> bytes:
         return super().render(with_zone(content))
+
+
+def partly_priced(s, run_id: int) -> int:
+    return s.db.execute("SELECT COUNT(*) FROM searches WHERE run_id = ? AND error = ?", (run_id, PARTLY)).fetchone()[0]
 
 
 def checks_for(s, t: TripConfig) -> list[dict]:
@@ -322,13 +335,18 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
             ver = min((p["verified"]["price"] for p in res["pairs"] if p["verified"]), default=None)
             out.append({"trip": t.to_json(), "last_search": run["started_at"] if run else None, "best_price": best,
                         "price_to_beat": beat_json(s, t),
-                        "best_verified_price": ver, "last_job": latest_jobs.get(t.name), "search_cost": services.search_cost(s, paths, t),
+                        "best_verified_price": ver, "last_job": latest_jobs.get(t.name), "search_cost": services.run_cost(s, paths, t),
                         **trip_summary(s.db, t, res, among, cal)})
         return out
 
     @app.get("/api/trips/{name}")
     def get_trip(paths: Mine, name: str):
         return trip_or_404(paths, services.open_store(paths), name).to_json()
+
+    def check_length(name: str) -> None:
+        """Only for a new name: a longer one saved before the limit keeps working."""
+        if len(name) > NAME_MAX:
+            raise HTTPException(422, f"A trip name can have up to {NAME_MAX} characters.")
 
     @app.put("/api/trips/{name}")
     def put_trip(paths: Mine, name: str, body: dict, request: Request):
@@ -345,13 +363,19 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         elif both := set(trip.origins) & set(trip.destinations):
             raise HTTPException(422, f"{', '.join(sorted(both))} can't be both where you leave from and where you go")
         s = services.open_store(paths)
+        try:
+            trip = flexible.settle(trip, bool(paths.person), services.work_calendar(s))
+        except (ValueError, OverflowError) as e:
+            raise HTTPException(422, str(e) if isinstance(e, ValueError) else "a date is out of range") from None
         if name not in services.all_trips(s, paths):
             require_key(paths)
+            check_length(name)
         create_only = request.headers.get("if-none-match") == "*"
         if create_only:
             services.all_trips(s, paths)  # make seed trips visible before checking for a conflict
         if not s.save_trip(trip, create_only=create_only):
             raise HTTPException(412, f"A trip named {name!r} already exists. Choose a different name.")
+        services.keep_estimates(s, trip)
         reload_schedule()
         return trip.to_json()
 
@@ -362,6 +386,8 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
             raise HTTPException(422, "name is required")
         s = services.open_store(paths)
         trip_or_404(paths, s, name)
+        if new != name:
+            check_length(new)
         try:
             s.rename_trip(name, new)
         except ValueError as e:
@@ -377,9 +403,12 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
 
     @app.post("/api/trip-dates")
     def trip_dates(paths: Mine, dates: DateSpec):
-        """The round trips these dates would search, for the form's live list. Same code as the search."""
+        """The trips these dates would search, for the form's live list. Same code as the search. With flexible dates, also how
+        many there are, whether that is few enough to search in full, and what it costs (flexible.plan)."""
         cal = services.work_calendar(services.open_store(paths))
         try:
+            if dates.flex:
+                return flexible.plan(dates, bool(paths.person), cal)
             plain = set(expand_date_pairs(dates.model_copy(update={"extend_through_holidays": False}), cal=cal))
             pairs = expand_date_pairs(dates, cal=cal)
         except OverflowError:
@@ -387,6 +416,45 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         return {"trips": [{"depart": dep.isoformat(), "ret": ret.isoformat(),
                            "long_weekend": None if (dep, ret) in plain else cal.holiday_name(ret) or "Long weekend"}
                           for dep, ret in pairs]}
+
+    @app.post("/api/price-estimates")
+    def price_estimates(paths: Mine, body: dict):
+        """What each of a trip's flexible dates costs by Google's price calendar. Uses paid searches (the number is on the button).
+        Nothing is saved but the answers, which the trip keeps once it is saved."""
+        try:
+            trip = TripConfig.model_validate({**body, "name": body.get("name") or "new"})
+        except ValidationError as e:
+            raise HTTPException(422, json.loads(e.json(include_url=False))) from None
+        if not trip.dates.flex or trip.tour or not trip.origins or not trip.destinations:
+            raise HTTPException(422, "choose where and when first")
+        if problem := unsearchable(trip.origins) or unsearchable(trip.destinations):
+            raise HTTPException(422, problem)
+        require_key(paths)
+        s, today = services.open_store(paths), date.today()
+        cal = services.work_calendar(s)
+        if why := flexible.plan(trip.dates, bool(paths.person), cal, today)["problem"]:
+            raise HTTPException(422, why)
+        if not services.serpapi_key(paths):
+            raise HTTPException(409, "Price estimates need SerpApi, which isn't set up here.")
+        services.refresh_usage(s, paths)
+        need, left = len(flexible.calendar_asks(trip.dates, today, cal)), services.current_budget(s, paths).manual_available
+        if need > left:
+            raise HTTPException(409, f"This takes {need} paid searches, and {left} are left this month.")
+        client = services.serp_client(s, paths, need, "estimates:form")
+        try:
+            got = services.get_estimates(trip, client, cal, today)
+        except services.EstimatesFailed as e:
+            log.warning("price estimates failed: %s", e)
+            raise HTTPException(502, "Couldn't get price estimates right now. That doesn't mean there are no flights.") from None
+        return {**flexible.for_form(trip, got, cal, today), "used": client.calls}
+
+    @app.get("/api/trips/{name}/price-estimates")
+    def saved_estimates(paths: Mine, name: str):
+        """The estimates a trip already has, to open its form with. Free. Null: none for its dates and rules."""
+        s = services.open_store(paths)
+        trip = trip_or_404(paths, s, name)
+        got = services.saved_estimates(s, trip)
+        return got and flexible.for_form(trip, got, services.work_calendar(s), date.today())
 
     @app.post("/api/tour-plan")
     def tour_plan(paths: Mine, form: TourForm):
@@ -532,7 +600,7 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         out = trip_results(paths, name, rejected, full, leave if leave in origins else None)
         # The price of the best match when each airport is chosen, so the button and the page always agree.
         several = origins if len(origins) > 1 else []
-        out["leave_from"] = [{"code": c, **best_price(trip_results(paths, name, leave=c)["pairs"])} for c in several]
+        out["leave_from"] = [{"code": c, **best_price([] if trip.tour else trip_results(paths, name, leave=c)["pairs"])} for c in several]
         out["airport_names"] = {c: airport_name(c, side) for side in (origins, trip.destinations) for c in side}
         return out
 
@@ -551,6 +619,8 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
                     "run": run and dict(run), "pairs": [], "outbound_only": [], "inbound_only": [], "verifications": [],
                     "reference": [r.model_dump() for r in t.reference_observations],
                     "price_to_beat": beat_json(s, t), "watched": [], "target_price": t.target_price,
+                    "partly_priced": partly_priced(s, run["id"]) if run else 0,
+                    "estimates": services.other_estimates(s, t, date.today()),
                     "from": place(t.origin), "to": place(t.destination)}
         # Re-evaluate stored offers against the trip's CURRENT rules and calendar, so edits apply at once.
         rules, cal = services.rules(paths), services.work_calendar(s)
@@ -731,9 +801,11 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
                 # Rules loosened since the search: it left out flights that may fit now (asked.py).
                 "needs_search": needs_search(t, [json.loads(r["query"]) for r in s.db.execute(
                     "SELECT query FROM searches WHERE run_id = ? AND status != 'source_error'", (run["id"],))]),
+                # Round trips over 31 nights that only the free search priced (search.PARTLY).
+                "partly_priced": partly_priced(s, run["id"]),
                 "price_to_beat": beat_json(s, t), "watched": watched,
                 "reference": [r.model_dump() for r in t.reference_observations], "target_price": t.target_price,
-                "from": place(t.origin), "to": place(t.destination)}
+                "estimates": services.other_estimates(s, t, date.today()), "from": place(t.origin), "to": place(t.destination)}
 
     @app.get("/api/trips/{name}/flights")
     def flights(paths: Mine, name: str, depart: date, ret: date, leave: str | None = None, out: str | None = None, back: str | None = None):
@@ -803,10 +875,12 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
                             "picked": f and f.offer.key, "price": f and f.price, "options": [option(x) for x in shown],
                             "history": cost[f.offer.key] if f else []})
         priced = [c.price for c in tour.full(ranked)]
+        short = sum(c.price is not None for c in ranked) - len(priced)  # priced, but left out for cutting a stay short
         ahead = ranked[0].plan.leave >= date.today()
         return {"run": now and {"id": now.id, "started_at": now.at},
                 "confirmable": ahead and (ranked[0].price is not None or bool(services.tour_evaluations(s, t, paths))),
-                "searches": prices.counts(), "n_plans": len(ranked), "n_priced": len(priced), "highest": max(priced, default=None),
+                "searches": prices.counts(), "n_plans": len(ranked), "n_priced": len(priced), "n_short": short,
+                "highest": max(priced, default=None),
                 "plans": [{"id": c.plan.id, "price": c.price, "stops": stops(c), **ends(c)} for c in top],
                 "chosen": {"id": chosen.plan.id, "price": chosen.price, "conflict": chosen.conflict, **ends(chosen),
                            "saves_through": tour.saved_through(ranked, chosen), "stays": stops(chosen), "flights": flights}}
@@ -818,14 +892,14 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         runs = [{"id": r["id"], "started_at": r["at"], "best_price": r["price"], "best_verified": r["confirmed"],
                  "failed": bool(r["failed"]), "dates_failed": r["missed"] or 0}
                 for r in (services.tour_prices(s, trip, paths, checked=False).history() if trip.tour
-                          else run_prices(s.db, name, trip.monitor.recheck_after_days, s.runs_for(trip)))]
+                          else run_prices(s.db, name, trip.monitor.recheck_after_days, s.runs_for(trip), trip.one_way))]
         return {"runs": runs, "pairs": s.best_price_history(name), "quotes": s.quotes(name)}
 
     @app.post("/api/trips/{name}/quotes")
     def add_quote(paths: Mine, name: str, q: QuoteIn):
         s = services.open_store(paths)
         trip_or_404(paths, s, name)
-        s.add_quote(name, datetime.fromisoformat(q.depart).date(), datetime.fromisoformat(q.ret).date(), q.price, q.seller, q.note,
+        s.add_quote(name, q.depart, q.ret, q.price, q.seller, q.note,
                     q.flights)
         return {"ok": True}
 
@@ -851,11 +925,11 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
 
     @app.get("/api/trips/{name}/search-cost")
     def search_cost(paths: Mine, name: str):
-        """What a search started now would use of a friend's paid searches; null for the owner, whose searches are free."""
+        """What a search started now would use of a friend's paid searches, or the parts the owner pays for too. Null: free."""
         s = services.open_store(paths)
         trip = trip_or_404(paths, s, name)
         services.refresh_usage(s, paths)
-        return services.search_cost(s, paths, trip)
+        return services.run_cost(s, paths, trip)
 
     @app.get("/api/jobs")
     def jobs(paths: Mine, limit: int = 50, trip: str | None = None, alerts: bool = False):

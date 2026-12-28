@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS alerts (
 CREATE TABLE IF NOT EXISTS quotes (
   id INTEGER PRIMARY KEY, trip TEXT, depart TEXT, ret TEXT, price REAL, seller TEXT, note TEXT,
   freshness TEXT, created_at TEXT, flights TEXT);
+CREATE TABLE IF NOT EXISTS estimates (trip TEXT PRIMARY KEY, at TEXT NOT NULL, asked TEXT NOT NULL, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS one_way_prices (run_id INTEGER PRIMARY KEY, price REAL, failed INTEGER, missed INTEGER);
 CREATE TABLE IF NOT EXISTS tour_totals (
   id INTEGER PRIMARY KEY, trip TEXT, at TEXT, needs TEXT, depart TEXT, ret TEXT, price REAL, flights TEXT);
 CREATE INDEX IF NOT EXISTS offers_run ON offers (run_id, depart, ret);
@@ -110,6 +112,10 @@ class Store:
                 self.db.execute("INSERT INTO inbound_results VALUES (?,?,?,?,?)",
                                 (run_id, day.isoformat(), outcome.status, outcome.error,
                                  json.dumps([o.model_dump(mode="json") for o in outcome.offers])))
+            if res.trip.one_way:
+                bad = sum(o.status == "source_error" for _, o in res.outbound_only)
+                self.db.execute("INSERT INTO one_way_prices VALUES (?,?,?,?)",
+                                (run_id, res.one_way_price, int(bool(bad) and bad == len(res.outbound_only)), bad))
             for p in res.pairs:
                 b = p.best
                 self.db.execute(
@@ -244,7 +250,7 @@ class Store:
             self.db.execute("UPDATE trips SET name = ?, body = ?, updated_at = ? WHERE name = ?",
                             (new, json.dumps(body), datetime.now().isoformat(timespec="seconds"), old))
             for table in ("runs", "pair_results", "verifications", "oneway_verifications", "job_runs", "quotes", "alerts",
-                          "tour_totals"):
+                          "tour_totals", "estimates"):
                 self.db.execute(f"UPDATE {table} SET trip = ? WHERE trip = ?", (new, old))  # noqa: S608 — fixed table names
             # Alert keys (alerts.py) hold the trip's name too. Left as they were, the same deal would alert again.
             self.db.execute("UPDATE OR REPLACE alerts SET key = kind || ':' || :new || substr(key, length(kind || ':' || :old) + 1) "
@@ -254,6 +260,7 @@ class Store:
     def delete_trip(self, name: str) -> None:
         with self.db:
             self.db.execute("DELETE FROM trips WHERE name = ?", (name,))
+            self.db.execute("DELETE FROM estimates WHERE trip = ?", (name,))
 
     # ---- SerpApi cache + ledger --------------------------------------------------------------
     def serp_cache(self, ttl: timedelta) -> _SerpCache:
@@ -372,6 +379,15 @@ class Store:
     def tour_totals(self, trip: str) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM tour_totals WHERE trip = ? ORDER BY id", (trip,))]
 
+    def save_estimates(self, trip: str, at: str, asked: str, body: dict) -> None:
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO estimates VALUES (?,?,?,?)", (trip, at, asked, json.dumps(body)))
+
+    def estimates(self, trip: str, asked: str) -> dict | None:
+        """The trip's latest price estimates, unless they were for other dates, airports or rules."""
+        r = self.db.execute("SELECT at, body FROM estimates WHERE trip = ? AND asked = ?", (trip, asked)).fetchone()
+        return {"at": r["at"], **json.loads(r["body"])} if r else None
+
     def recent_alerts(self, limit: int = 30) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM alerts ORDER BY sent_at DESC LIMIT ?", (limit,))]
 
@@ -409,7 +425,7 @@ class _SerpCache:
         return json.loads(r[1])
 
     def put(self, key: str, data: dict) -> None:
-        if not data or not any(data.get(k) for k in ("best_flights", "other_flights", "booking_options")):
+        if not data or not any(data.get(k) for k in ("best_flights", "other_flights", "booking_options", "prices")):
             return  # never cache empty answers: they are usually transient
         with self.store.db:  # an answer can be half a megabyte, and an old one is never read again
             self.store.db.execute("DELETE FROM serp_cache WHERE fetched_at < ?",

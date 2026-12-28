@@ -2,7 +2,9 @@
 City names are shortened to read well in a heading, and a suburb is replaced by the city it serves.
 An airport that isn't listed has no city or location: the dashboard shows its code and leaves it off the globe.
 `region` is the continent: NA, SA, EU, AS, AF or OC. NA includes Central America, the Caribbean and, unlike in OurAirports,
-Hawaii and the US islands in the Pacific, because airlines treat those as US flights."""
+Hawaii and the US islands in the Pacific, because airlines treat those as US flights.
+`main` marks the airport most flights use, where it isn't the first of its city by code: price estimates cover only one airport,
+and a trip is drawn at its first."""
 from __future__ import annotations
 
 import csv
@@ -18,7 +20,8 @@ from flightlens.config import split_airports
 @lru_cache(maxsize=1)
 def _airports() -> dict[str, dict]:
     with (Path(__file__).parent / "airports.csv").open(encoding="utf-8", newline="") as f:
-        return {r["code"]: {"city": r["city"], "lat": float(r["lat"]), "lon": float(r["lon"]), "region": r["region"]}
+        return {r["code"]: {"city": r["city"], "lat": float(r["lat"]), "lon": float(r["lon"]), "region": r["region"],
+                            "main": bool(r["main"])}
                 for r in csv.DictReader(f)}
 
 
@@ -83,6 +86,8 @@ def cities() -> list[dict]:
             by_name.setdefault(a["city"], []).append((near, a))
             groups.append((near, a))
         near["airports"].append({"code": code, "name": " ".join(_FILLER.sub("", known[code]).split()).strip(" -/") or a["city"]})
+    for g, _ in groups:
+        g["airports"].sort(key=lambda a: not _airports()[a["code"]]["main"])
     return out + [g for g, _ in sorted(groups, key=lambda g: g[0]["name"])]
 
 
@@ -99,6 +104,12 @@ def region(code: str) -> str | None:
 def same_city(a: str, b: str) -> bool:
     """An airport in no group is only ever its own city."""
     return a == b or (a in _groups() and _groups()[a] == _groups().get(b))
+
+
+def main_airport(codes: list[str]) -> str:
+    """The one to ask about when only one can be: of those in the first one's city, the main one."""
+    city = next((c["airports"] for c in cities() if any(a["code"] == codes[0] for a in c["airports"])), [])
+    return next((a["code"] for a in city if a["code"] in codes), codes[0])
 
 
 def unsearchable(codes: list[str]) -> str | None:

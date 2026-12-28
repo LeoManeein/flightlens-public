@@ -37,7 +37,7 @@ export function WatchedRow({ watched, about, beat, onStop }: { watched: Results[
   );
 }
 
-export function QuotesRow({ trip, quotes, beat, onSaved }: { trip: string; quotes: History["quotes"]; beat: Beat | null; onSaved: () => void }) {
+export function QuotesRow({ trip, one, quotes, beat, onSaved }: { trip: string; one: boolean; quotes: History["quotes"]; beat: Beat | null; onSaved: () => void }) {
   const [form, setForm] = useState({ depart: "", ret: "", price: "", seller: "", note: "", flights: "" });
   const [message, setMessage] = useState<string | null>(null);
   useEffect(() => {
@@ -49,7 +49,7 @@ export function QuotesRow({ trip, quotes, beat, onSaved }: { trip: string; quote
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await api(path, { method: "POST", body: JSON.stringify({ ...form, price: Number(form.price) }) });
+      await api(path, { method: "POST", body: JSON.stringify({ ...form, ret: one ? form.depart : form.ret, price: Number(form.price) }) });
       setForm({ ...form, price: "", note: "", flights: "" });
       setMessage("Added.");
       onSaved();
@@ -78,7 +78,7 @@ export function QuotesRow({ trip, quotes, beat, onSaved }: { trip: string; quote
       )}
       <form className="quote-form" onSubmit={save}>
         <Field label="Leave"><input className="input" type="date" required value={form.depart} onChange={(e) => set({ depart: e.target.value })} /></Field>
-        <Field label="Return"><input className="input" type="date" required min={form.depart} value={form.ret} onChange={(e) => set({ ret: e.target.value })} /></Field>
+        {!one && <Field label="Return"><input className="input" type="date" required min={form.depart} value={form.ret} onChange={(e) => set({ ret: e.target.value })} /></Field>}
         <Field label="Price in dollars"><input className="input" type="number" min="1" step="any" required value={form.price} onChange={(e) => set({ price: e.target.value })} /></Field>
         <Field label="Seller"><input className="input" required value={form.seller} onChange={(e) => set({ seller: e.target.value })} /></Field>
         <Field label="Flights, optional"><input className="input" placeholder="WS100 WS200 / AC300" value={form.flights} onChange={(e) => set({ flights: e.target.value.toUpperCase() })} /></Field>
@@ -98,7 +98,7 @@ export function OneWayRow({ trip, res, busy, cost, onRetry }: { trip: Trip; res:
   const low = Math.min(...rows.flatMap((r) => r.options.flatMap((o) => o.fit_price ?? [])));
   const missed = rows.filter((r) => r.status === "source_error").length;
   const value = !rows.length ? `${plural(total, "date")}, not searched` : Number.isFinite(low) ? `${plural(rows.length, "date")}, from ${money(low)}${missed ? `, ${missed} not checked` : ""}`
-    : missed ? "Couldn’t check. Price unknown" : rows.some((r) => r.options.length) ? "No carry-on fare" : "Nothing fits your rules";
+    : missed ? "Couldn’t check. Price unknown" : rows.some((r) => r.options.length) ? "No carry-on fare" : rows.every((r) => r.status === "no_results") ? "No flights listed" : "Nothing fits your rules";
   const side = (title: string, results: Results["outbound_only"]) => results.map((r) => (
     <div key={title + r.depart} className="mt-4 first:mt-0">
       <h3>{title}, {day(r.depart)}</h3>
