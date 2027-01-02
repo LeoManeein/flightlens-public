@@ -65,7 +65,7 @@ export type Beat = {
   flights: string | null; note: string | null;
 };
 export type WatchStatus = Watch & {
-  flights: string; in_latest_search: boolean; search_price: number | null;
+  flights: string; key: string | null; in_latest_search: boolean; search_price: number | null;
   latest_check: { verified_price: number | null; sellers: string | null; fares: string | null; checked_at: string; status: string } | null;
   history: { at: string; price: number }[];
 };
@@ -201,6 +201,8 @@ export type TourWatch = {
 };
 /** A plan as it is on the page, to confirm or watch it. */
 export type PickedPlan = { plan: string; tickets: string[] };
+/** The flights on the page of any other trip, and how to buy them, to confirm. */
+export type PickedFlights = { flights: string; ticketing: Offer["ticketing"] };
 /** A trip with several stops: its cheapest plans, and the flights of one of them. A price is null when any flight in it is unknown. */
 export type TourView = {
   watch: TourWatch | null; run_checks: number | null;  // paid checks to confirm the cheapest plan and the watched one
@@ -257,7 +259,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-export const startJob = (trip: string, kind: "search" | "verify" | "track", extra: { verify_top?: number; max_calls?: number; selection?: PickedPlan } = {}) =>
+export const startJob = (trip: string, kind: "search" | "verify" | "track", extra: { verify_top?: number; max_calls?: number; selection?: PickedPlan | PickedFlights } = {}) =>
   api<Job>(`/api/trips/${encodeURIComponent(trip)}/jobs`, { method: "POST", body: JSON.stringify({ kind, ...extra }) });
 
 export async function waitForJob(id: number, onUpdate?: (j: Job) => void): Promise<Job> {

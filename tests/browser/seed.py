@@ -75,6 +75,9 @@ def seed(home: Path) -> None:
         for p in found.pairs:
             for e in p.passing + p.rejected:
                 e.offer.observed_at = at
+        for _, listed in found.outbound_only:
+            for o in listed.offers:
+                o.observed_at = at
         return store.save_run(found)
 
     denver, chicago = trip("denver-weekend", "DEN", date(2038, 1, 22)), trip("chicago-weekend", "ORD", date(2038, 1, 8))
@@ -84,6 +87,10 @@ def seed(home: Path) -> None:
         search(denver, Fares(extra), days_ago)
     search(chicago, Fares(), 7)
     search(chicago, Fares(fail=True), 0)
+    store.save_trip(one := TripConfig.model_validate(trip("denver-one-way", "DEN", date(2038, 1, 8)).model_dump(by_alias=True) | {
+        "target_price": 130, "dates": {}, "outbound_dates": ["2038-01-08", "2038-01-15", "2038-01-22"]}))
+    for days_ago, extra in ((7, 20), (0, 0)):
+        search(one, Fares(extra), days_ago)
     stops = trip("west-coast", "DEN", date(2038, 1, 8)).model_dump(by_alias=True) | {"target_price": None, "tour": {
         "leave": "2038-03-06", "back": "2038-03-16",
         "places": [{"place": p, "nights": 3} for p in ("DEN", "SEA", "LAX")]}}

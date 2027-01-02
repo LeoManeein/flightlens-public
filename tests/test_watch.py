@@ -1,6 +1,8 @@
 """Watched itineraries (exact flights to track) and the 'price to beat'."""
+import shutil
 import sqlite3
 from datetime import date, datetime
+from pathlib import Path
 
 from conftest import itin, offer, seg
 
@@ -68,3 +70,76 @@ def test_quotes_store_flights_and_old_databases_are_migrated(tmp_path):
     assert q["flights"] == "WS100 WS200 / AC300 AC400"
     store.delete_quote(q["id"])
     assert store.quotes("t") == []
+
+
+def _one_way_trip(tmp_path, monkeypatch, top=1):
+    """A one-way trip that was searched twice. DL1 is the cheapest; AA9 is watched."""
+    from fastapi.testclient import TestClient
+
+    from flightlens import services
+    from flightlens.config import TripConfig
+    from flightlens.models import SearchOutcome
+    from flightlens.web.api import create_app
+    fares = {"DL1": 100, "UA5": 150, "AA9": 300}
+
+    class Provider:
+        name = "test"
+
+        def search_one_way(self, origin, dest, day, *, max_stops):
+            return SearchOutcome.success("test", "one_way", {"origin": origin, "dest": dest, "date": day.isoformat()}, [
+                offer(itin(seg(c, origin, dest, f"{day}T0{n + 7}:00", f"{day}T1{n}:00")), price=p)
+                for n, (c, p) in enumerate(fares.items())])
+    monkeypatch.setattr(services, "default_provider", Provider)
+    (tmp_path / "config").mkdir()
+    shutil.copy(Path(__file__).parents[1] / "config" / "carry_on.yaml", tmp_path / "config")
+    paths = services.Paths(tmp_path)
+    store = services.open_store(paths)
+    store.save_trip(TripConfig.model_validate({
+        "name": "oneway", "origin": "BOS", "destination": "DEN", "dates": {}, "outbound_dates": ["2038-01-15"],
+        "prefs": {"carry_on_required": False}, "monitor": {"verify_top": top, "max_calls_per_run": 4},
+        "watch": [{"label": "AA", "out_date": "2038-01-15", "out_flights": ["AA9"]}]}))
+    client = TestClient(create_app(paths, submit=lambda fn, *a, **kw: fn(*a, **kw)))
+    for price in (340, 300):
+        fares["AA9"] = price
+        job = client.post("/api/trips/oneway/jobs", json={"kind": "search"}).json()
+        assert client.get(f"/api/jobs/{job['id']}").json()["status"] == "ok"
+    return client
+
+
+def test_a_watched_one_way_flight_is_confirmed_first(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from test_api import _checked
+
+    from flightlens import services
+    c, asked = _one_way_trip(tmp_path, monkeypatch), []
+    fake = SimpleNamespace(calls=0, cache_hits=0)
+
+    def verify(o, client, carry_on_required, cache):
+        client.calls += 2
+        asked.append(o.itineraries[0].segments[0].code)
+        return _checked(o, o.price + 20, "Main")
+    monkeypatch.setattr(services, "serpapi_key", lambda paths: "test-key")
+    monkeypatch.setattr(services, "serp_client", lambda *args: fake)
+    monkeypatch.setattr(services, "verify_offer", verify)
+    monkeypatch.setattr(services, "reconcile_provider_usage", lambda *args: None)
+    c.post("/api/trips/oneway/jobs", json={"kind": "verify"})
+    assert asked == ["AA9", "DL1"]
+    res = c.get("/api/trips/oneway/results").json()
+    assert res["watched"][0]["latest_check"]["verified_price"] == 320
+    assert {v["offer"]["key"]: (v["verified_price"], v["now_search_price"], v["watched"]) for v in res["verifications"]} == {
+        "AA9@2038-01-15T09:00": (320, 300, True), "DL1@2038-01-15T07:00": (120, 100, False)}
+
+
+def test_a_watched_one_way_flight_is_found_in_the_latest_search(tmp_path, monkeypatch):
+    c = _one_way_trip(tmp_path, monkeypatch)
+    w = c.get("/api/trips/oneway/results").json()["watched"][0]
+    assert (w["in_latest_search"], w["search_price"], w["key"]) == (True, 300, "AA9@2038-01-15T09:00")
+
+
+def test_the_price_history_of_each_one_way_flight(tmp_path, monkeypatch):
+    c = _one_way_trip(tmp_path, monkeypatch)
+    got = c.get("/api/trips/oneway/one-way-prices?depart=2038-01-15").json()
+    assert [h["price"] for h in got["AA9@2038-01-15T09:00"]] == [340, 300]
+    assert [h["price"] for h in got["DL1@2038-01-15T07:00"]] == [100, 100]
+    assert c.get("/api/trips/oneway/one-way-prices?depart=2038-01-16").json() == {}

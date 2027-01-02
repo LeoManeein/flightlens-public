@@ -4,16 +4,17 @@ import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { DateBoard } from "@/components/date-board";
 import { offText } from "@/components/price-calendar";
-import { OneWayDays } from "@/components/one-way-days";
-import { FlightsPanel, formulaParts, score } from "@/components/flights";
+import { OneWayDays, OneWayPick } from "@/components/one-way-days";
+import { FlightsPanel, formulaParts, score, Shown } from "@/components/flights";
 import { Button, FlipPrice, Pill, Tails, Technical } from "@/components/kit";
 import { PriceHistory } from "@/components/price-history";
 import { SearchBox } from "@/components/search-box";
 import { TourPage } from "@/components/tour-view";
-import { ChecksRow, OneWayRow, QuotesRow, WatchedRow } from "@/components/trip-extras";
+import { ChecksRow, OneWayRow, QuotesRow } from "@/components/trip-extras";
+import { WatchedFlights } from "@/components/watching";
 import { sellersOf } from "@/lib/airlines";
 import { either } from "@/lib/airports";
-import { api, ApiError, Budget, FlexTrip, History, Offer, Pair, Results, RunSummary, SearchCost, Trip } from "@/lib/api";
+import { api, ApiError, Budget, FlexTrip, History, Offer, Pair, Results, RunSummary, SearchCost, Trip, WatchStatus } from "@/lib/api";
 import { ago, day, list, money, monthDay, nights, onMyClock, pastDay, plural } from "@/lib/format";
 import { NoFlights } from "@/components/no-flights";
 import { Change, getField, isOneWay, put, Tree } from "@/lib/trip-fields";
@@ -55,6 +56,9 @@ function TripPage({ name }: { name: string }) {
   const [asked, setSort] = useState<Sort>("best");
   const [picked, setPicked] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
+  const [onDay, setOnDay] = useState<OneWayPick | null>(null), [dayOpen, setDayOpen] = useState(true);  // the same for a one-way trip
+  const [start, setStart] = useState<{ pair: string; key: string; n: number } | null>(null);  // watched flights to open the panel with
+  const [shown, setShown] = useState<Shown | null>(null);  // the flights on the page
   const [leave, setLeave] = useState<string | null>(null);  // only flights from this one of the trip's airports
   const [note, setNote] = useState<string | null>(null);
   const [loosened, setLoosened] = useState<Change | null>(null);  // the rule just changed from this page, to undo
@@ -157,6 +161,15 @@ function TripPage({ name }: { name: string }) {
     setOpen(true);
     readout.current?.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
   };
+  const isShown = (w: WatchStatus) => (oneWay ? dayOpen : open) && !!w.key && w.key === shown?.key;
+  const canShow = (w: WatchStatus) => !!w.key && (w.ret_date ? !never && !leave && pairs.some((p) => p.depart === w.out_date && p.ret === w.ret_date)
+    : oneWay && !!res.outbound_only.find((r) => r.depart === w.out_date)?.options.some((o) => o.key === w.key));
+  const showWatched = (w: WatchStatus) => {
+    if (!w.ret_date) { setOnDay({ day: w.out_date, flight: w.key! }); setDayOpen(true); return; }
+    const pair = pairKey({ depart: w.out_date, ret: w.ret_date });
+    setStart((s) => ({ pair, key: w.key!, n: (s?.n ?? 0) + 1 }));
+    showFlights(pair);
+  };
   const changeSort = (s: Sort) => { setSort(s); setPicked(null); };
 
   const track = async (p: { depart: string; ret: string | null }) => { setTooMany(false); setTooMany(!await saveTrip((t) => (p.ret ? { ...t, dates: { ...t.dates, pairs: [...t.dates.pairs, [p.depart, p.ret]] } } : { ...t, outbound_dates: [...t.outbound_dates, p.depart] }),
@@ -178,8 +191,15 @@ function TripPage({ name }: { name: string }) {
     <TourPage trip={trip} res={res} hist={hist} warning={lostTouch}
       searchBox={({ picked, ...more }) => <SearchBox {...box} {...more} onRun={(k) => { run(name, k, k === "verify" ? picked : undefined); }} />} />
   );
+  const looking = (oneWay ? dayOpen : open && !never) && shown && (oneWay || shown.key.includes(" || ")) ? shown : null;
+  const confirmShown = ({ key: flight, offer }: Shown) => {
+    if (!offer) return;
+    // Stay on these flights when the new price changes which are the best.
+    if (oneWay) setOnDay({ day: offer.itineraries[0].depart.slice(0, 10), flight }); else setPicked(key);
+    run(name, "verify", { flights: flight, ticketing: offer.ticketing });
+  };
   const searchBox = (
-    <SearchBox {...box} dates={choices}
+    <SearchBox {...box} dates={choices} looking={looking} onConfirm={confirmShown}
       hasOptions={pairs.some((p) => p.options.length || p.needs_fare.length) || [...res.outbound_only, ...res.inbound_only].some((r) => r.options.length)} />
   );
   return (
@@ -225,6 +245,8 @@ function TripPage({ name }: { name: string }) {
           <Button disabled={busy || home === false || cost === undefined} onClick={() => run(name, "search")}>{busy ? "Searching…" : withCost("Search again", cost)}</Button>
         </div>
       )}
+      <WatchedFlights watched={res.watched} trip={trip} beat={res.price_to_beat} shown={isShown} canShow={canShow} onShow={showWatched}
+        onStop={(i) => changeWatch((watch) => watch.filter((w) => JSON.stringify(w) !== JSON.stringify(trip.watch[i])))} />
       {current && key && (blank ? (
         <NoFlights ref={readout} kind={blank} trip={trip} pair={current} city={city} leave={leave} one={one} cost={cost} busy={busy} away={home === false} open={open} onToggle={() => setOpen(!open)} onFix={loosen}
           onStops={async (max) => { if (await setRule("prefs.max_stops", max)) run(name, "search"); }} onRetry={() => run(name, "search")} />
@@ -233,14 +255,14 @@ function TripPage({ name }: { name: string }) {
           target={trip.target_price} open={open} busy={busy} away={home === false} onToggle={() => setOpen(!open)} onSearch={() => run(name, "search")} />
       ))}
       {choosing && <p className="my-5">No dates chosen yet. The first search gets price estimates and picks the cheapest for you, or <Link href={`/edit?name=${q}`} className="link">choose them yourself</Link>.</p>}
-      {oneWay && (days.length > 0 || res.outbound_only.length > 0) && <OneWayDays days={days} results={res.outbound_only} busy={busy || home === false} cost={cost} onRetry={() => run(name, "search")} />}
+      {oneWay && (days.length > 0 || res.outbound_only.length > 0) && <OneWayDays trip={trip} days={days} res={res} pick={onDay} onPick={setOnDay} open={dayOpen} onToggle={() => setDayOpen(!dayOpen)} onShown={setShown} watching={watching} onWatch={toggleWatch} busy={busy || home === false} cost={cost} onRetry={() => run(name, "search")} />}
       {!!res.partly_priced && <p role="status" className="warn my-3.5"><b className="font-medium">{res.partly_priced === 1 ? "One long round trip was" : `${res.partly_priced} long round trips were`} only partly checked.</b> Over 31 nights the free search leaves out most airlines, and the full search didn’t run or got no answer. Cheaper round trips may exist.</p>}
       {!pairs.length && choices === 0 && !choosing && <p className="my-5 text-muted">This trip has no dates left to search. <Link href={`/edit?name=${q}`} className="link">Change the dates</Link></p>}
       {pairs.length > 1 && key && (
         <DateBoard pairs={pairs} current={key} top={top} never={never} hover={!open} onMove={setPicked} onPick={setPicked} />
       )}
       {open && current && !never && (
-        <FlightsPanel key={`${key} ${leave}`} leave={leave} pair={current} trip={trip} res={res} rank={best.findIndex((p) => pairKey(p) === key) + 1 || null} watching={watching} onWatch={toggleWatch} onOutdated={() => { setPicked(key); load(); }} />
+        <FlightsPanel key={`${key} ${leave} ${start?.pair === key ? start.n : ""}`} start={start?.pair === key ? start.key : undefined} onShown={setShown} leave={leave} pair={current} trip={trip} res={res} rank={best.findIndex((p) => pairKey(p) === key) + 1 || null} watching={watching} onWatch={toggleWatch} onOutdated={() => { setPicked(key); load(); }} />
       )}
       {note && <p className="mt-3" role="alert">{note}</p>}
 
@@ -283,7 +305,6 @@ function TripPage({ name }: { name: string }) {
           <details className="row-item"><summary><b>{historyName}</b><span>{roundTrips || oneWay ? lastFound(hist) ?? "Starts with your first search" : "Round trips only"}</span></summary><div>{historyBody}</div></details>
         )}
         {!oneWay && <OneWayRow trip={trip} res={res} busy={busy || home === false} cost={cost} onRetry={() => run(name, "search")} />}
-        <WatchedRow watched={res.watched} about={watchText(trip)} beat={res.price_to_beat} onStop={(i) => changeWatch((watch) => watch.filter((w) => JSON.stringify(w) !== JSON.stringify(trip.watch[i])))} />
         <QuotesRow trip={name} one={oneWay} quotes={hist.quotes} beat={res.price_to_beat} onSaved={load} />
         <ChecksRow checks={res.verifications} about={watchText(trip)} watching={watching} onWatch={toggleWatch} />
       </div>

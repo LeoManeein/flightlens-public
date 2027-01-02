@@ -31,7 +31,7 @@ from flightlens.budget import BudgetSettings
 from flightlens.config import NAME_MAX, TOUR_ROUTE, DateSpec, TourConfig, TripConfig
 from flightlens.dates import expand_date_pairs
 from flightlens.filters import Evaluation, evaluate_offer
-from flightlens.flights import Flights, latest_checks
+from flightlens.flights import Flights, latest_checks, oneway_checks
 from flightlens.links import booking_links
 from flightlens.models import CarryOn, CashOffer, Itinerary, SearchOutcome, hours_there
 from flightlens.ruled_out import ruled_out
@@ -54,11 +54,20 @@ class PlanIn(BaseModel):
         return services.PickedPlan(self.plan, tuple(self.tickets))
 
 
+class FlightsIn(BaseModel):
+    """The flights on the page of a round trip or a one-way trip, and how to buy them."""
+    flights: str = Field(max_length=800)
+    ticketing: Literal["single_ticket", "separate_tickets"]
+
+    def picked(self) -> services.PickedFlights:
+        return services.PickedFlights(self.flights, self.ticketing)
+
+
 class JobRequest(BaseModel):
     kind: Literal["search", "verify", "track"] = "track"
     verify_top: int | None = None
     max_calls: int | None = None
-    selection: PlanIn | None = None  # with "verify": confirm this plan, not the cheapest
+    selection: PlanIn | FlightsIn | None = None  # with "verify": confirm this plan or these flights, not the best ones
 
 
 class TourForm(BaseModel):
@@ -142,8 +151,8 @@ def partly_priced(s, run_id: int) -> int:
     return s.db.execute("SELECT COUNT(*) FROM searches WHERE run_id = ? AND error = ?", (run_id, PARTLY)).fetchone()[0]
 
 
-def checks_for(s, t: TripConfig) -> list[dict]:
-    return services.check_rows(s, t.name, t)
+def checks_for(s, t: TripConfig, one_way: bool = False) -> list[dict]:
+    return services.check_rows(s, t.name, t, one_way)
 
 
 def beat_json(s, t: TripConfig) -> dict | None:
@@ -683,7 +692,13 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         pairs.sort(key=lambda p: (p["options"][0]["effective_cost"] if p["options"] else float("inf")))
         latest: dict[str, dict] = {}  # newest check per option in the window; older attempts stay in the database
         since = (datetime.now() - services.CHECK_WINDOW).isoformat(timespec="seconds")
-        for r in s.db.execute("SELECT * FROM verifications WHERE trip = ? AND (checked_at >= ? OR run_id = ?) ORDER BY id",
+        going = ("outbound_results",)
+        for o in (o for d in t.outbound_dates for o in services.one_way_offers(s, run["id"], d, going)) if t.one_way else ():
+            e, k = evaluate_offer(o, legs[:1], t.prefs, rules), f"{o.key}|{o.ticketing}"
+            if k not in in_search or o.price < in_search[k].offer.price:
+                in_search[k] = e
+        table = "oneway_verifications" if t.one_way else "verifications"
+        for r in s.db.execute(f"SELECT * FROM {table} WHERE trip = ? AND (checked_at >= ? OR run_id = ?) ORDER BY id",  # noqa: S608
                               (name, since, run["id"])):
             latest[r["offer_key"] + "|" + json.loads(r["detail"])["offer"]["ticketing"]] = r
         vers = []
@@ -693,6 +708,8 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
             if not services.on_route(vo, t) or not vo.flyable or (leave and vo.itineraries[0].origin != leave):
                 continue
             if len(vo.itineraries) == 2 and (vo.itineraries[0].depart.date(), vo.itineraries[1].depart.date()) not in asked:
+                continue
+            if t.one_way and vo.itineraries[0].depart.date() not in t.outbound_dates:
                 continue
             if r["verified_price"] is not None:
                 vo = vo.model_copy(update={"price": r["verified_price"]})
@@ -704,6 +721,7 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
                          "effective_cost": ve.value.effective_cost if r["verified_price"] is not None else None,
                          "rule_reasons": [x for x in ve.reasons if "carry-on" not in x],
                          "watched": any(matches_watch(vo, w) for w in t.watch),
+                         "picked": d.get("picked", False),
                          "verified_price": r["verified_price"], "sellers": r["sellers"], "fares": r["fares"],
                          "carry_on": r["carry_on"], "error": r["error"], "offer": offer_json(CashOffer.model_validate(d["offer"])),
                          "tickets": [{"flights": tk["flights"], "found": tk["found"],
@@ -713,8 +731,20 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         vers.sort(key=lambda v: (v["effective_cost"] is None, v["effective_cost"] or 0))
         # A check is current only if the latest search still lists those flights and its price is not below their
         # lowest fare today: an airline-direct fare checked below today's lowest fare was priced before a move.
+        by_hand: dict[str, Evaluation] = {}  # pairs the search didn't save, but lists both flights of
+        for v in vers:
+            o, k = v["offer"], f"{v['offer']['key']}|{v['offer']['ticketing']}"
+            if k in in_search or len(o["itineraries"]) != 2:
+                continue
+            days = (date.fromisoformat(it["depart"][:10]) for it in o["itineraries"])
+            f = services.latest_flights(s, t, paths, cal, *days)
+            same = [x for x in f.tickets(*o["key"].split(" || ")) if x.ticketing == o["ticketing"]] if f else []
+            if same:
+                by_hand[k] = f.evaluate(same[0], cal)  # the cheapest comes first
+
         def search_eval(v):
-            return in_search.get(f"{v['offer']['key']}|{v['offer']['ticketing']}")
+            k = f"{v['offer']['key']}|{v['offer']['ticketing']}"
+            return in_search.get(k) or by_hand.get(k)
 
         def outdated(v):
             e = search_eval(v)
@@ -734,7 +764,10 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
                   and v["offer"]["itineraries"][0]["depart"][:10] == p["depart"]
                   and v["offer"]["itineraries"][-1]["depart"][:10] == p["ret"]]
             current = [v for v in ok if search_eval(v) and not outdated(v)]
-            best = min(current, key=lambda v: v["verified_price"], default=None)
+            # A dear pair confirmed by hand isn't what these dates cost, unless the airline asks less than the best search price.
+            least = p["options"][0]["effective_cost"] if p["options"] else None
+            best = min((v for v in current if not v["picked"] or least is None or (v["effective_cost"] or 0) <= least),
+                       key=lambda v: v["verified_price"], default=None)
             p["verified"] = {"price": best["verified_price"], "fares": best["fares"], "checked_at": best["checked_at"],
                              "search_price": search_eval(best).offer.price, "search_carry_on": search_eval(best).carry_on,
                              "carry_on": best["carry_on"], "offer": best["offer"], "links": best["offer"]["links"],
@@ -756,25 +789,24 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
             return min(vals, default=float("inf"))
         pairs.sort(key=pair_value)
         # Watched flights: latest airline-direct check + price history, and whether today's search still lists them.
-        checks = checks_for(s, t)
-        watched = []
+        checks = checks_for(s, t) + (checks_for(s, t, True) if any(not w.ret_flights for w in t.watch) else [])
+        watched, unsaved = [], services.watched_pairs(s, t, paths, [e.offer for e in in_search.values()], date.today())
         for w in t.watch:
             mine = [c for c in checks if matches_watch(c["offer"], w)]
-            in_search = [CashOffer.model_validate_json(r["offer"]) for r in s.db.execute(
-                "SELECT offer FROM offers WHERE run_id = ? AND depart = ? AND ret = ?",
-                (run["id"], w.out_date.isoformat(), (w.ret_date or w.out_date).isoformat()))]
-            hits = [o for o in in_search if matches_watch(o, w)]
+            listed = services.one_way_offers(s, run["id"], w.out_date) if not w.ret_flights else [
+                CashOffer.model_validate_json(r["offer"]) for r in s.db.execute(
+                    "SELECT offer FROM offers WHERE run_id = ? AND depart = ? AND ret = ?",
+                    (run["id"], w.out_date.isoformat(), (w.ret_date or w.out_date).isoformat()))]
+            hits = [o for o in listed if matches_watch(o, w)] or [e.offer for e in unsaved if matches_watch(e.offer, w)]
             latest = mine[-1] if mine else None
             keys = ("verified_price", "sellers", "fares", "status")
             watched.append({**w.model_dump(mode="json"), "flights": " / ".join(" ".join(x) for x in (w.out_flights, w.ret_flights) if x),
-                            "in_latest_search": bool(hits), "search_price": min((o.price for o in hits), default=None),
+                            "in_latest_search": bool(hits), "key": hits[0].key if hits else None,
+                            "search_price": min((o.price for o in hits), default=None),
                             "latest_check": {**{k: latest[k] for k in keys}, "checked_at": latest["priced_at"]} if latest else None,
                             "history": [{"at": c["priced_at"], "price": c["verified_price"]}
                                         for c in mine if c["verified_price"] is not None]})
-        one_way_checks = {}
-        for row in s.db.execute("SELECT * FROM oneway_verifications WHERE trip = ? AND checked_at >= ? ORDER BY id", (name, since)):
-            detail = json.loads(row["detail"])
-            one_way_checks[(row["offer_key"], detail["offer"]["ticketing"])] = row
+        one_way_checks = oneway_checks(s, name, since)
 
         def one_way_results(table, dates, leg):
             results = []
@@ -789,12 +821,8 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
                     ev = evaluate_offer(offer, [leg], t.prefs, rules)
                     if any("carry-on" not in reason for reason in ev.reasons):
                         continue
-                    checked = one_way_checks.get((offer.key, offer.ticketing))
-                    check = ({"status": checked["status"], "price": checked["verified_price"], "fares": checked["fares"],
-                              "carry_on": checked["carry_on"],
-                              "checked_at": services.priced_at(checked["checked_at"], json.loads(checked["detail"])),
-                              "outdated": checked["verified_price"] is not None and checked["verified_price"] < offer.price}
-                             if checked else None)
+                    check = one_way_checks.get(offer.key)
+                    check = check and check | {"outdated": check["price"] is not None and check["price"] < offer.price}
                     # The lowest price known to fit: the search's own, or a fare with a carry-on that the airline confirmed.
                     confirmed = check and not check["outdated"] and check["carry_on"] != CarryOn.EXCLUDED
                     fit_price = offer.price if ev.passes else check["price"] if confirmed else None
@@ -818,6 +846,15 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
                 "price_to_beat": beat_json(s, t), "watched": watched,
                 "reference": [r.model_dump() for r in t.reference_observations], "target_price": t.target_price,
                 "estimates": services.other_estimates(s, t, date.today()), "from": place(t.origin), "to": place(t.destination)}
+
+    @app.get("/api/trips/{name}/one-way-prices")
+    def one_way_prices(paths: Mine, name: str, depart: date):
+        """What each one-way flight of that day cost in every search, as {flight: prices}."""
+        s = services.open_store(paths)
+        t = trip_or_404(paths, s, name)
+        run = max(s.runs_for(t), default=None)
+        offers = {o.key: o for o in services.one_way_offers(s, run, depart)} if run and not t.tour else {}
+        return tour.price_histories(s, t, list(offers.values())) if offers else {}
 
     @app.get("/api/trips/{name}/flights")
     def flights(paths: Mine, name: str, depart: date, ret: date, leave: str | None = None, out: str | None = None, back: str | None = None):
@@ -916,8 +953,9 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
                                f.offer.key for f in w.chosen.tickets}, "price": chosen.price, "conflict": chosen.conflict, **ends(chosen),
                            "saves_through": tour.saved_through(ranked, chosen), "stays": stops(chosen), "flights": flights}}
 
-    def picked_or_409(paths: services.Paths, s, trip: TripConfig, want: PlanIn) -> tour.Chosen:
-        if found := services.picked_plan(s, trip, paths, want.picked(), date.today()):
+    def picked_or_409(paths: services.Paths, s, trip: TripConfig, want: PlanIn | FlightsIn) -> tour.Chosen | Evaluation:
+        find = services.picked_plan if isinstance(want, PlanIn) else services.picked_flights
+        if found := find(s, trip, paths, want.picked(), date.today()):
             return found
         raise HTTPException(409, "These flights aren’t in the latest search any more. Reload the page to see what it found.")
 
@@ -967,8 +1005,8 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         trip = trip_or_404(paths, s, name)
         require_key(paths)
         if req.selection:
-            if req.kind != "verify" or not trip.tour:
-                raise HTTPException(422, "Only confirming a trip with several stops takes a plan.")
+            if req.kind != "verify" or isinstance(req.selection, PlanIn) != bool(trip.tour):
+                raise HTTPException(422, "Only confirming takes a selection: a plan for a trip with several stops, flights for any other.")
             picked_or_409(paths, s, trip, req.selection)
         if req.kind == "search" and not paths.person and home.on_server() and not home.QUEUE.online():
             raise HTTPException(409, "Free searches run on your home computer, which isn’t connected. Wake it up, then try again.")

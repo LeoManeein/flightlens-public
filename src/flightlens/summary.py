@@ -63,6 +63,9 @@ def one_ways(rows: list[dict]) -> dict:
             "price": min((o["fit_price"] for r in rows for o in r["options"] if o["fit_price"] is not None), default=None)}
 
 
+# Checks a run wouldn't have made, chosen by hand (Verification.picked, .breaks).
+PICKED, BREAKS = ("COALESCE(json_extract(detail, '$.picked'), 0)", "COALESCE(json_extract(detail, '$.breaks'), 0)")
+
 # The lowest fare that fit the rules in each search. `pair_results.best_price` is another number: the fare of the
 # best-ranked flights, which can cost more.
 LOWEST = ("SELECT run_id, MIN(price) AS price FROM offers WHERE passes = 1 "
@@ -87,22 +90,23 @@ def _still_listed(db, run_id: int, check: dict, one_way: bool = False) -> bool:
 
 def airline_prices(db, trip: str, runs: list[tuple[int, str]], valid_days: float, one_way: bool = False) -> list[float | None]:
     """The lowest airline price known at each (run, time). Automatic runs don't repeat a check that is still valid, so a run's
-    own checks alone can miss the best price, and comparing them would report a rise that never happened."""
+    own checks alone can miss the best price, and comparing them would report a rise that never happened. Dear flights confirmed
+    by hand count only below another price, and those that break a rule never do: they aren't what the trip costs."""
     if not runs:
         return []
     ends = [datetime.fromisoformat(at) for _, at in runs]
     window = ((min(ends) - timedelta(days=max(valid_days, 1))).isoformat(timespec="seconds"), max(ends).isoformat(timespec="seconds"))
     checks = [dict(r) for r in db.execute(
-        "SELECT run_id, checked_at, verified_price, offer_key, json_extract(detail, '$.offer.ticketing') AS ticketing "
-        f"FROM {'oneway_verifications' if one_way else 'verifications'} WHERE trip = ? AND checked_at BETWEEN ? AND ? "  # noqa: S608
-        "ORDER BY id", (trip, *window))]
+        "SELECT run_id, checked_at, verified_price, offer_key, json_extract(detail, '$.offer.ticketing') AS ticketing, "
+        f"{PICKED} AS picked FROM {'oneway_verifications' if one_way else 'verifications'} WHERE trip = ? AND checked_at BETWEEN ? AND ? "  # noqa: S608
+        f"AND NOT {BREAKS} ORDER BY id", (trip, *window))]
     out = []
     for run_id, at in runs:
         since = (datetime.fromisoformat(at) - timedelta(days=valid_days)).isoformat(timespec="seconds")
         latest = {(c["offer_key"], c["ticketing"]): c for c in checks if c["checked_at"] <= at}
         priced = sorted((c for c in latest.values() if c["verified_price"] is not None), key=lambda c: c["verified_price"])
-        out.append(next((c["verified_price"] for c in priced if c["run_id"] == run_id
-                         or (c["checked_at"] >= since and _still_listed(db, run_id, c, one_way))), None))
+        known = [c for c in priced if c["run_id"] == run_id or (c["checked_at"] >= since and _still_listed(db, run_id, c, one_way))]
+        out.append(known[0]["verified_price"] if any(not c["picked"] for c in known) else None)
     return out
 
 
@@ -250,19 +254,22 @@ def job_summary(db, job: dict, trip, routes: dict[int, tuple[str, str] | None]) 
         before = db.execute("SELECT MIN(price) FROM offers WHERE passes = 1 AND run_id IN (SELECT value FROM json_each(?)) "
                             "GROUP BY run_id ORDER BY run_id DESC LIMIT 1", (same,)).fetchone()
         out["previous_price"] = before[0] if before else None
+    by_hand = False
     # One-way prices stay apart: they can't be compared with round trips.
     for table, key in (("verifications", "confirmed_price"), ("oneway_verifications", "one_way_confirmed")):
-        checks = db.execute(f"SELECT status, verified_price FROM {table} WHERE trip = ? AND checked_at BETWEEN ? AND ?",
+        checks = db.execute(f"SELECT status, verified_price, {PICKED} OR {BREAKS} AS by_hand FROM {table} "  # noqa: S608
+                            "WHERE trip = ? AND checked_at BETWEEN ? AND ?",
                             (job["trip"], started, finished)).fetchall()
         out["checked"] += len(checks)
         out["checks_failed"] += sum(r["status"] == "source_error" for r in checks)  # unknown, not "no airline price"
         out[key] = min((r["verified_price"] for r in checks if r["verified_price"] is not None), default=None)
+        by_hand |= any(r["by_hand"] for r in checks)
     if job["job"] != "search" and (reused := REUSED_NOTE.search(job["detail"] or "")):
         out["reused"] = int(reused[1])
-    if out["confirmed_price"] is not None or out["reused"]:
+    if (out["confirmed_price"] is not None or out["reused"]) and not by_hand:  # one chosen by hand is told at its own price
         out["confirmed_price"] = airline_prices(db, job["trip"], [(job["run_id"], finished)], valid_days)[0]
     before = db.execute("SELECT run_id, checked_at FROM verifications WHERE trip = ? AND checked_at < ? AND verified_price IS NOT NULL "
-                        "AND run_id IN (SELECT value FROM json_each(?)) ORDER BY id DESC LIMIT 1",
+                        f"AND NOT {PICKED} AND NOT {BREAKS} AND run_id IN (SELECT value FROM json_each(?)) ORDER BY id DESC LIMIT 1",
                         (job["trip"], started, json.dumps([i for i, r in routes.items() if r == route]))).fetchone()
     if before:
         out["previous_confirmed"] = airline_prices(db, job["trip"], [(before["run_id"], before["checked_at"])], valid_days)[0]

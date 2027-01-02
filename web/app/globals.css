@@ -280,7 +280,11 @@
   .cal-foot { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
   .ends-name { font-size: 19px; font-weight: 500; line-height: 40px; letter-spacing: -.01em; }
   .tour-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px; align-items: start; margin-top: 26px; }
-  .watching { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; margin-top: 16px; padding: 12px 16px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+  .watching { display: grid; gap: 8px; margin-top: 16px; padding: 12px 16px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+  .watched-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; }
+  .watched-item + .watched-item { padding-top: 8px; border-top: 1px solid var(--line); }
+  .picked-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
+  .picked-row h3 { flex: 1 1 auto; }
   .plans { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
   .plans .cell { min-height: 74px; text-align: left; }
   .flights > .booked-leg { padding-block: 11px; }

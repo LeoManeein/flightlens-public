@@ -910,6 +910,124 @@ def test_a_plan_that_is_not_the_cheapest_can_be_watched_and_found_again(page, si
     expect(watched).to_be_hidden()
 
 
+@WIDTHS
+@pytest.mark.parametrize("name, what, first, other, when, shown", [
+    ("denver-weekend", "these flights", "7 AM to 10 AM", "12 PM to 3 PM", "Fri, Jan 15 to Sun, Jan 17", "$295"),
+    ("denver-one-way", "this flight", "7 AM to 10 AM", "12 PM to 3 PM", "Fri, Jan 15", "$150")])
+def test_flights_are_watched_the_same_way_on_a_round_trip_and_one_way(page, size, name, what, first, other, when, shown):
+    page.set_viewport_size(size)
+    page.goto(f"/trip?name={name}")
+    watched, panel = page.get_by_role("region", name="The flights you watch"), page.locator("section.flights")
+    if name == "denver-weekend":
+        page.get_by_role("button", name="View flights").click()
+    expect(panel.locator(".leg .path svg").first).to_be_visible()  # the flight's arc
+    expect(panel.get_by_role("button", name=re.compile(first))).to_have_attribute("aria-pressed", "true")
+    panel.get_by_role("button", name=re.compile(other)).click()
+    expect(panel.locator(".picked-row")).to_contain_text(shown)
+    expect(panel.get_by_text(re.compile("^The search price (fell|had fallen) from"))).to_be_visible()
+    expect(watched).to_have_count(0)
+    panel.get_by_role("button", name=f"Watch {what}").click()
+    expect(watched).to_contain_text(f"You’re watching {what}")
+    expect(watched).to_contain_text("Not confirmed by the airline yet")
+    fits(page)
+    page.get_by_role("group", name="Da").get_by_role("button", name=re.compile("Jan 8")).click()
+    expect(watched).to_contain_text(f"You’re watching: {when}, ")
+    watched.get_by_role("button", name=re.compile("Show its flights")).click()
+    expect(watched).to_contain_text(f"You’re watching {what}")
+    expect(panel.get_by_role("button", name=re.compile(other))).to_have_attribute("aria-pressed", "true")
+    fits(page)
+    watched.get_by_role("button", name=re.compile("Stop watching")).click()
+    expect(watched).to_have_count(0)
+    expect(panel.get_by_role("button", name=f"Watch {what}")).to_be_visible()
+
+
+@WIDTHS
+@pytest.mark.parametrize("name, what, other, cost, sent", [
+    ("denver-weekend", "flights", "12 PM to 3 PM", 4,
+     {"flights": "UA103@2038-01-15T12:00 || UA203@2038-01-17T17:00", "ticketing": "separate_tickets"}),
+    ("denver-one-way", "flight", "12 PM to 3 PM", 2, {"flights": "UA103@2038-01-15T12:00", "ticketing": "single_ticket"})])
+def test_the_flights_on_the_page_are_the_ones_that_are_confirmed(page, server, size, name, what, other, cost, sent):
+    page.set_viewport_size(size)
+    asked, done = [], {"id": 999, "job": "verify", "trip": name, "trigger": "manual", "status": "ok", "detail": "", "serp_calls": cost,
+                       "started_at": "2038-01-01T12:00:00", "finished_at": "2038-01-01T12:01:00", "run_id": None}
+    budget = httpx.get(f"{server}/api/budget").json() | {"key_configured": True, "remaining": 100, "manual_available": 100}
+    page.route("**/api/budget*", lambda route: route.fulfill(json=budget))
+    page.route(f"**/api/trips/{name}/jobs", lambda route: (asked.append(route.request.post_data_json), route.fulfill(json=done)))
+    page.route("**/api/jobs/999", lambda route: route.fulfill(json=done))
+    page.goto(f"/trip?name={name}")
+    these = page.get_by_role("radio", name=f"Confirm the {what} you’re looking at")
+    if what == "flights":
+        expect(these).to_have_count(0)  # only while flights are open
+        page.get_by_role("button", name="View flights").click()
+    page.locator("section.flights").get_by_role("button", name=re.compile(other)).click()
+    these.check()
+    expect(page.get_by_text(f"Up to {cost} paid checks")).to_be_visible()
+    fits(page)
+    page.get_by_role("button", name="Confirm", exact=True).click()
+    expect(page.get_by_role("button", name="Confirm", exact=True)).to_be_enabled()
+    assert asked == [{"kind": "verify", "selection": sent}]
+    expect(page.locator("section.flights").get_by_role("button", name=re.compile(other))).to_have_attribute("aria-pressed", "true")
+
+
+def test_flights_still_loading_cannot_be_confirmed(page, server):
+    """The ones picked before stay on the page until the new ones load. Confirming then would pay to check the wrong flights."""
+    budget, held = httpx.get(f"{server}/api/budget").json() | {"key_configured": True, "remaining": 100, "manual_available": 100}, []
+    page.route("**/api/budget*", lambda route: route.fulfill(json=budget))
+    page.goto("/trip?name=denver-weekend")
+    page.get_by_role("button", name="View flights").click()
+    page.get_by_role("radio", name="Confirm the flights you’re looking at").check()
+    confirm = page.get_by_role("button", name="Confirm", exact=True)
+    expect(confirm).to_be_enabled()
+    page.route(re.compile(r"/flights\?.*out=UA103"), lambda route: held.append(route))
+    page.locator("section.flights").get_by_role("button", name=re.compile("12 PM to 3 PM")).click()
+    expect(page.get_by_text("Loading the flights you picked.")).to_be_visible()
+    expect(confirm).to_be_disabled()
+    held[0].continue_()
+    expect(confirm).to_be_enabled()
+    expect(page.get_by_text("UA103 on")).to_be_visible()
+
+
+def test_a_one_way_day_without_flights_has_none_to_confirm(page, server):
+    budget = httpx.get(f"{server}/api/budget").json() | {"key_configured": True, "remaining": 100, "manual_available": 100}
+    page.route("**/api/budget*", lambda route: route.fulfill(json=budget))
+    page.goto("/trip?name=denver-one-way")
+    these, days = page.get_by_role("radio", name="Confirm the flight you’re looking at"), page.get_by_role("group", name="Days")
+    these.check()
+    days.get_by_role("button", name=re.compile("Jan 22")).click()
+    expect(these).to_have_count(0)
+    days.get_by_role("button", name=re.compile("Jan 8")).click()
+    expect(these).to_have_count(1)
+
+
+def test_a_one_way_price_just_confirmed_is_in_its_history(page, server):
+    budget = httpx.get(f"{server}/api/budget").json() | {"key_configured": True, "remaining": 100, "manual_available": 100}
+    done = {"id": 999, "job": "verify", "trip": "denver-one-way", "trigger": "manual", "status": "ok", "detail": "", "serp_calls": 2,
+            "started_at": "2038-01-01T12:00:00", "finished_at": "2038-01-01T12:01:00", "run_id": None}
+    page.route("**/api/budget*", lambda route: route.fulfill(json=budget))
+    page.route("**/api/trips/denver-one-way/jobs", lambda route: route.fulfill(json=done))
+    page.route("**/api/jobs/999", lambda route: route.fulfill(json=done))
+    page.goto("/trip?name=denver-one-way")
+    page.get_by_role("radio", name="Confirm the flight you’re looking at").check()
+    with page.expect_response(re.compile("/one-way-prices")):  # asked for again, though no new search ran
+        page.get_by_role("button", name="Confirm", exact=True).click()
+
+
+def test_a_plan_still_loading_cannot_be_confirmed_or_watched(page, server):
+    budget, held = httpx.get(f"{server}/api/budget").json() | {"key_configured": True, "remaining": 100, "manual_available": 100}, []
+    page.route("**/api/budget*", lambda route: route.fulfill(json=budget))
+    page.goto("/trip?name=west-coast")
+    page.get_by_role("radio", name="Confirm the plan you’re looking at").check()
+    confirm = page.get_by_role("button", name="Confirm", exact=True)
+    expect(confirm).to_be_enabled()
+    page.route(re.compile(r"/tour\?plan="), lambda route: held.append(route))
+    page.get_by_role("group", name="Ways to spend your nights").get_by_role("button", name="Denver 3, Seattle 4, Los Angeles 3").click()
+    expect(confirm).to_be_disabled()
+    expect(page.get_by_role("button", name="Watch this plan")).to_be_disabled()
+    held[0].continue_()
+    expect(page.locator(".price")).to_contain_text("$540")
+    expect(confirm).to_be_enabled()
+
+
 def test_the_plan_on_the_page_is_the_one_that_is_confirmed(page, server):
     """Confirming is a paid check, so only what the page asks for is looked at."""
     asked, done = [], {"id": 999, "job": "verify", "trip": "west-coast", "trigger": "manual", "status": "ok", "detail": "", "serp_calls": 8,

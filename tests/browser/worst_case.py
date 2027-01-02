@@ -32,10 +32,11 @@ from flightlens.web.api import UI_DIR, create_app  # noqa: E402
 
 LONG = "aleksandra_and_tomeks_10th_anniversary_with_both_families_2038"
 TOUR = "grandparents_golden_anniversary_grand_tour_with_everyone_2038"
+ONE_WAY = "one-way-" + LONG[:60]
 EMAIL = "bartholomew.fitzgerald.northwind.industries.holdings@example.com"
 TRIPS = [("Demo", "denver-weekend"), ("Worst case", LONG), ("Empty", "empty"), ("One", "one"), ("Huge", "huge"),
          ("Nothing fits", "nothing-fits"), ("Failed", "failed"), ("Never searched", "new"),
-         ("Stops", "west-coast"), ("Stops, worst", TOUR), ("Stops, failed", "stops-failed"), ("Stops, new", "stops-new")]
+         ("One way", "denver-one-way"), ("One way, worst", ONE_WAY), ("Stops", "west-coast"), ("Stops, worst", TOUR), ("Stops, failed", "stops-failed"), ("Stops, new", "stops-new")]
 FORMS = [("New", ""), ("Demo", "denver-weekend"), ("Worst case", LONG), ("Stops", "west-coast"), ("Stops, worst", TOUR)]
 DATA = [("Demo", "demo"), ("Worst case", "worst"), ("Empty", "empty"), ("One", "one"), ("Huge", "huge"), ("Friend", "friend"), ("Friend, no key", "friend-new")]
 HOMES = "JFK,LGA,EWR,HPN,ISP,SWF"
@@ -159,6 +160,16 @@ def seed_worst(paths: services.Paths, huge: bool = True) -> None:
                                 (11020, "bartholomew.fitzgerald.northwind.industries.holdings@example.com",
                                  "https://example.com/quotes/kerala/9f8e7d6c5b4a4c3d8e2f1a0b9c8d7e6f?adults=2&children=3&cabin=economy_comfort_flex")):
         store.add_quote(LONG, date(2038, 2, 5), date(2038, 2, 9), price, seller, note, "AA4821 EY7 6E1408 AI2657 / AI2658 6E1407 EY8 AA4822")
+
+    single = config(ONE_WAY, HOMES, "TRV", {}, target_price=11999.99, outbound_dates=["2038-02-09", "2038-02-10", "2038-02-12", "2038-12-31"], prefs={"max_stops": 3})
+    store.save_trip(single)
+    for days in (30, 0):
+        run, found = search(single, Source(",".join(sorted(HOMES.split(","))), worst_flights(days * 9), bad.__contains__), days * 24 + 2)
+    listed = [o for _, day in found.outbound_only for o in day.offers]
+    for n, status in enumerate((VerifyStatus.VERIFIED, VerifyStatus.SOURCE_ERROR)):
+        store.save_verification(ONE_WAY, run, checked(listed[n], status, now - timedelta(hours=1), listed[n].price + 1337.45), oneway=True)
+    store.save_trip(TripConfig.model_validate(single.model_dump(by_alias=True) | {"watch": [
+        {"label": "watched", "out_date": o.itineraries[0].depart.date().isoformat(), "out_flights": [x.code for x in o.itineraries[0].segments]} for o in listed[::7][:3]]}))
 
     fridays = {"start": "2038-01-08", "end": "2038-01-22", "patterns": [{"depart": "fri", "return": "sun"}]}
     for name, flights, bad_days, prefs in (("empty", lambda day, out: [], lambda d: False, {}),

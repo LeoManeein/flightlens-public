@@ -33,10 +33,11 @@ from flightlens.search import NOT_SEARCHED, PARTLY, RETRY_AFTER_S, PairStatus, T
 from flightlens.storage import Store
 from flightlens.tour import Chosen, TourPrices, searches
 from flightlens.verify.serpapi import KeyRejected, SerpApiClient, SerpApiError, asked_at
-from flightlens.verify.verifier import Verification, VerifyStatus, select_candidates, select_categories, verify_offer
+from flightlens.verify.verifier import Verification, VerifyStatus, calls_needed, select_candidates, select_categories, verify_offer
 from flightlens.workdays import WorkCalendar
 
 if TYPE_CHECKING:
+    from flightlens.flights import Flights
     from flightlens.tour_watch import Watched
 
 log = logging.getLogger(__name__)
@@ -497,6 +498,64 @@ class PickedPlan:
     tickets: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class PickedFlights:
+    """The flights on the page of a round trip or a one-way trip, and how to buy them."""
+    flights: str    # CashOffer.key
+    ticketing: str
+
+
+def one_way_offers(store: Store, run_id: int, day: date,
+                   tables: Sequence[str] = ("outbound_results", "inbound_results")) -> list[CashOffer]:
+    """The flights a search listed for one day of a trip's one-way dates."""
+    import json
+    return [CashOffer.model_validate(o) for table in tables for r in store.db.execute(
+        f"SELECT offers FROM {table} WHERE run_id = ? AND depart = ?", (run_id, day.isoformat())) for o in json.loads(r["offers"])]  # noqa: S608
+
+
+def latest_flights(store: Store, trip: TripConfig, paths: Paths, cal: WorkCalendar, out: date, back: date) -> Flights | None:
+    """The flights of one choice of dates. None: the trip's latest search didn't cover them, so an earlier price isn't current."""
+    from flightlens.flights import Flights
+    f = Flights(store, trip, rules(paths), cal, out, back)
+    return f if f.now and f.now.id == max(store.runs_for(trip)) else None
+
+
+def picked_flights(store: Store, trip: TripConfig, paths: Paths, want: PickedFlights, today: date) -> Evaluation | None:
+    """Those flights at their price in the latest search. None: it doesn't list them, or the trip doesn't ask for them any more."""
+    try:
+        days = [date.fromisoformat(k.split("@")[1][:10]) for k in want.flights.split(" || ")]
+    except (IndexError, ValueError):
+        return None
+    run, cal = max(store.runs_for(trip), default=None), work_calendar(store)
+    if trip.tour or run is None or days[0] < today or len(days) != (1 if trip.one_way else 2):
+        return None
+    if trip.one_way:
+        offers = one_way_offers(store, run, days[0], ("outbound_results",)) if days[0] in trip.outbound_dates else []
+    else:
+        f = latest_flights(store, trip, paths, cal, *days) if tuple(days) in trip_dates(trip, cal) else None
+        offers = f.tickets(*want.flights.split(" || ")) if f else []
+    found = [o for o in offers if o.key == want.flights and o.ticketing == want.ticketing and o.flyable and on_route(o, trip)]
+    return evaluate_offer(min(found, key=lambda o: o.price), [trip.outbound, trip.return_][:len(days)], trip.prefs, rules(paths),
+                          None if trip.one_way else cal) if found else None
+
+
+def watched_pairs(store: Store, trip: TripConfig, paths: Paths, listed: Sequence[CashOffer], today: date) -> list[Evaluation]:
+    """Watched round trips that `listed` leaves out. A search keeps only the best pairs of flights, but the page prices any departure
+    with any return, so any of them can be watched. Flights that have left are left out."""
+    from flightlens.watch import matches_watch
+    out, cal = [], work_calendar(store)
+    asked = trip_dates(trip, cal) if trip.watch and not trip.tour else ()
+    for w in trip.watch:
+        if w.out_date < today or (w.out_date, w.ret_date) not in asked or any(matches_watch(o, w) for o in listed):
+            continue
+        if not (f := latest_flights(store, trip, paths, cal, w.out_date, w.ret_date)):
+            continue
+        going, coming = ([k for k, o in side.items() if [s.code for s in o.itineraries[0].segments] == codes]
+                         for side, codes in zip(f.singles, (w.out_flights, w.ret_flights), strict=True))
+        out += [f.evaluate(o, cal) for a in going for b in coming for o in f.tickets(a, b) if o.flyable]
+    return out
+
+
 def picked_plan(store: Store, trip: TripConfig, paths: Paths, want: PickedPlan, today: date) -> Chosen | None:
     from flightlens.tour_watch import picked
     return picked(tour_prices(store, trip, paths, recent=1), want.plan, list(want.tickets), today) if trip.tour else None
@@ -531,12 +590,22 @@ def verify_candidates(store: Store, paths: Paths, trip: TripConfig, evals: list[
                       gate: Callable[[Evaluation], tuple[bool, str]] | None = None,
                       oneway_groups: list[list[Evaluation]] | None = None,
                       oneway_gate: Callable[[Evaluation], tuple[bool, str]] | None = None,
-                      watched: Sequence[Evaluation] = (),
+                      watched: Sequence[Evaluation] = (), picked: Evaluation | None = None,
                       ) -> tuple[list[Verification], SerpApiClient, list[tuple[Evaluation, str]]]:
     """Seller-check watched options first, then the best-value ones. With `gate` (scheduled runs), options whose
     last check is still valid are skipped and returned in the third element with the reason. `watched`: the flights of a
-    plan that is watched or was picked, in the order to ask. Chosen by hand, they count even if they break a rule."""
+    plan that is watched or was picked, in the order to ask. Chosen by hand, they count even if they break a rule.
+    `picked`: the flights on the page of another trip. Only they are checked."""
     client = client or serp_client(store, paths, max_calls, purpose)
+    dearer = breaks = False
+    if picked:
+        ways = len(picked.offer.itineraries)  # a round trip's price says nothing about one way
+        alike = [[e for e in group if len(e.offer.itineraries) == ways] for group in [evals, *(oneway_groups or [])]]
+        usual = select_categories(alike, limit=max(top, 1), max_calls=10 ** 6)  # what a run would ask about
+        dearer = picked.offer.price > min((e.offer.price for e in usual), default=picked.offer.price)
+        breaks = not picked.passes and not (picked.carry_on_blocked and len(picked.reasons) == 1)
+        evals, oneway_groups, top = [], [[picked]] if len(picked.offer.itineraries) == 1 else [], 1
+        watched = ()
     cache: dict = {}
     out: list[Verification] = []
     skipped: list[tuple[Evaluation, str]] = []
@@ -555,7 +624,8 @@ def verify_candidates(store: Store, paths: Paths, trip: TripConfig, evals: list[
         evals = eligible(evals, gate)
         oneway_groups = [eligible(group, oneway_gate or gate) for group in oneway_groups]
         watched = eligible(watched, oneway_gate or gate)
-    priority = [*watched, *_first_per_watch(trip, evals)]
+    singles = [] if trip.tour else [e for group in oneway_groups or [] for e in group]  # a watched flight can be a one-way
+    priority = [*([picked] if picked else []), *watched, *_first_per_watch(trip, [*evals, *singles])]
     candidates = (select_categories([evals, *oneway_groups], limit=top, max_calls=max_calls, priority=priority)
                   if oneway_groups is not None else select_candidates(evals, limit=top, max_calls=max_calls, priority=priority))
     if gate and oneway_groups is None:
@@ -568,6 +638,7 @@ def verify_candidates(store: Store, paths: Paths, trip: TripConfig, evals: list[
         if progress:
             progress(f"verifying {n}/{len(candidates)}: ${e.offer.price:,.0f} {', '.join(e.offer.carriers)}")
         v = verify_offer(e.offer, client, trip.prefs.carry_on_required, cache=cache)
+        v.picked, v.breaks = dearer, breaks
         store.save_verification(trip.name, run_id, v, oneway=(e.offer.key, e.offer.ticketing) in oneway_keys)
         out.append(v)
     return out, client, skipped
@@ -603,7 +674,7 @@ def check_rows(store: Store, trip: str, now: TripConfig | None = None, one_way: 
             continue
         out.append({"row": r, "offer": o, "verified_price": r["verified_price"], "sellers": r["sellers"], "fares": r["fares"],
                     "checked_at": r["checked_at"], "priced_at": priced_at(r["checked_at"], d), "status": r["status"],
-                    "flights": flights_text(o),
+                    "flights": flights_text(o), "picked": d.get("picked", False), "breaks": d.get("breaks", False),
                     "depart": o.itineraries[0].depart.date().isoformat(), "ret": o.itineraries[-1].depart.date().isoformat()})
     return out
 
@@ -615,7 +686,8 @@ def priced_at(checked_at: str, detail: dict) -> str:
 
 def best_known(store: Store, trip: TripConfig, now: datetime, rows: list[dict] | None = None) -> dict | None:
     """The trip's price to beat, for its page and its alerts alike. Airline prices count only for dates it still searches:
-    a flight that has left can't be beaten."""
+    a flight that has left can't be beaten. A dear flight confirmed by hand counts only below another price: alone it would make the
+    usual price look like a deal. One that breaks a rule never counts, or no flight that fits could beat it."""
     from flightlens.watch import price_to_beat
     rows = check_rows(store, trip.name, trip, trip.one_way) if rows is None else rows
     quotes = store.quotes(trip.name)
@@ -626,9 +698,14 @@ def best_known(store: Store, trip: TripConfig, now: datetime, rows: list[dict] |
         ahead = {(a.isoformat(), b.isoformat()) for a, b in expand_date_pairs(trip.dates, today=now.date(), cal=work_calendar(store))}
         # A one-way price is kept as leaving and returning on one day. No round trip can beat it, so its deals would go silent.
         quotes = [q for q in quotes if q["ret"] != q["depart"] or (q["depart"], q["ret"]) in ahead]
-    return price_to_beat(quotes, [r for r in rows if (r["depart"], r["ret"]) in ahead], now,
-                         weekly=trip.monitor.enabled and trip.monitor.weekday is not None,
-                         reused_days=trip.monitor.recheck_after_days)
+    rows = [r for r in rows if (r["depart"], r["ret"]) in ahead and not r.get("breaks")]
+    weekly = trip.monitor.enabled and trip.monitor.weekday is not None
+
+    def lowest(quotes: list[dict], picked: bool) -> dict | None:
+        return price_to_beat(quotes, [r for r in rows if r.get("picked", False) == picked], now, weekly=weekly,
+                             reused_days=trip.monitor.recheck_after_days)
+    beat, by_hand = lowest(quotes, False), lowest([], True)
+    return by_hand if beat and by_hand and by_hand["price"] < beat["price"] else beat
 
 
 def alert_baseline(store: Store, trip: TripConfig, now: datetime) -> tuple[float | None, dict[str, float]]:
@@ -939,7 +1016,8 @@ def run_alerts(store: Store, trip: TripConfig, vs: list[Verification], beat: flo
     confirmed = [v for v in vs if v.status == VerifyStatus.VERIFIED]
     checks = [{"key": flights_text(v.offer), "price": v.price, "fares": v.fares,
                "depart": v.offer.itineraries[0].depart.date().isoformat(), "ret": v.offer.itineraries[-1].depart.date().isoformat(),
-               "watched": any(matches_watch(v.offer, w) for w in trip.watch), "links": booking_links(v.offer)}
+               "watched": any(matches_watch(v.offer, w) for w in trip.watch), "links": booking_links(v.offer),
+               "drop_only": v.breaks}
               for v in confirmed]
     if total and watched and total["plan_key"] == watched["watch"]:
         total, watched = watched | total, None
@@ -1058,12 +1136,12 @@ def run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, now: Calla
 def _run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: int | None = None,
             verify_top: int | None = None, max_calls: int | None = None, provider=None,
             client: SerpApiClient | None = None, now: Callable[[], datetime] = datetime.now, notifier=None,
-            plan: PickedPlan | None = None) -> int:
+            plan: PickedPlan | PickedFlights | None = None) -> int:
     """kind: 'search' (free for the owner), 'verify' (SerpApi on the last search) or 'track' (search, then verify).
     A friend's searches all go to SerpApi with their own key, so they are planned to fit the run's limit.
     Only 'track' may use the paid SerpApi backup for failed searches; it shares the run's limit with the seller check.
 
-    `plan`: with 'verify', the plan of a trip with several stops to confirm, instead of the cheapest.
+    `plan`: with 'verify', the plan of a trip with several stops to confirm, instead of the cheapest, or the flights of another trip.
     trigger: 'schedule' spends at most the per-run allowance; 'manual' may also use the reserve.
     Returns the job_runs id. Never raises: failures are recorded on the job.
     """
@@ -1215,6 +1293,10 @@ def _run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: i
                 gate = make_gate(store, trip, now()) if trigger == "schedule" else None
                 oneway_gate = make_gate(store, trip, now(), oneway=True) if trigger == "schedule" else None
                 watched: list[Evaluation] = []
+                flown = picked_flights(store, trip, paths, plan, now().date()) if isinstance(plan, PickedFlights) else None
+                if plan and not flown and (isinstance(plan, PickedFlights) or not trip.tour):
+                    store.finish_job(job_id, "failed", PLAN_GONE)
+                    return job_id
                 if trip.tour:  # the total is confirmed only once every flight in it is
                     want = picked_plan(store, trip, paths, plan, now().date()) if plan else None
                     if plan and not want:
@@ -1233,11 +1315,15 @@ def _run_job(paths: Paths, kind: str, trip_name: str, trigger: str, *, job_id: i
                     top = max(len(groups), 1)
                 else:
                     groups = one_way_evaluations(store, trip, paths, run_id)
+                    if not flown:
+                        evals = [*evals, *watched_pairs(store, trip, paths, [e.offer for e in evals], now().date())]
                 vs, c, skipped = verify_candidates(store, paths, trip, evals, run_id, top, allowed, f"{trigger}:{trip.name}",
                                                    client, gate=gate, oneway_groups=groups, oneway_gate=oneway_gate,
-                                                   watched=watched)
+                                                   watched=watched, picked=flown)
                 calls = c.calls
-                parts.append(_verify_summary(vs, c) if vs or skipped else "nothing to confirm with the airline")
+                parts.append(_verify_summary(vs, c) if vs or skipped else "nothing to confirm with the airline" if not flown
+                             else f"seller check skipped: these flights take {calls_needed(flown.offer)} paid calls, "
+                             f"and this run may use {allowed}")
                 if skipped:
                     parts.append(f"{len(skipped)} option(s) unchanged, last seller check reused")
                 problems += [f"seller check: {v.error}" for v in vs if v.status == VerifyStatus.SOURCE_ERROR and v.error]

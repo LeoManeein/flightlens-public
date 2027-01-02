@@ -52,6 +52,10 @@ class Verification(BaseModel):
     calls: int = 0
     error: str | None = None
     checked_at: datetime = Field(default_factory=datetime.now)
+    # Chosen by hand, and not what a run would have found: dearer than the best, or against the trip's rules. Neither says what the
+    # trip costs (services.best_known, summary.airline_prices).
+    picked: bool = False
+    breaks: bool = False
 
     @property
     def priced_at(self) -> datetime:

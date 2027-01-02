@@ -2,11 +2,16 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Airlines, Button, Pill, Technical } from "@/components/kit";
 import { PriceHistory } from "@/components/price-history";
+import { WatchButton } from "@/components/watching";
 import { operatorsOf } from "@/lib/airlines";
 import { api, FlightRow, Flights, Itinerary, Offer, OfferCheck, Pair, PairPrice, Results, Trip, Verification } from "@/lib/api";
 import { ago, clock, day, longDur, money, monthDay, nights, onMyClock, pastDay, plural } from "@/lib/format";
 import { airlinesOf, daysOff, fareText, landing, plainReason, range, sourceText, stopsText, timeZoneText, watchText } from "@/lib/trips";
 
+/** The airline's own price while it is current, else the search's. */
+export const nowPrice = (o: Offer) => (o.check?.price != null && !o.check.outdated ? o.check.price : o.price);
+/** The flights on the page, and the cheapest way to buy them now. Null: no price now. */
+export type Shown = { key: string; offer: Offer | null; loading?: boolean };  // loading: others were picked, and these are still on the page
 const optionKey = (o: Offer) => o.key + o.ticketing;
 export const ticketText = (o: Offer) => (o.itineraries.length < 2 ? "One-way ticket" : o.ticketing === "single_ticket" ? "One ticket" : "Two separate tickets");
 const BAG: Record<string, string> = { included: "Carry-on included", excluded: "No carry-on at this price", unknown: "Carry-on not confirmed" };
@@ -155,8 +160,8 @@ export function AirlineLink({ seller, token, date }: { seller: string; token: st
 const FEW = 5;
 
 /** One direction's flights in the order they leave. Beyond a few, the cheapest are listed first. */
-function FlightList({ step, title, note, rows, picked, places, onPick }: {
-  step: number; title: string; note: string; rows: FlightRow[]; picked: string; places: boolean; onPick: (key: string) => void;
+export function FlightList({ step, title, note, rows, picked, places, onPick }: {
+  step?: number; title: string; note: string; rows: FlightRow[]; picked: string; places: boolean; onPick: (key: string) => void;
 }) {
   const [all, setAll] = useState(false);
   const now = rows.filter((r) => r.price != null && r.group !== "breaks"), broken = rows.filter((r) => r.price != null && r.group === "breaks");
@@ -190,7 +195,7 @@ function FlightList({ step, title, note, rows, picked, places, onPick }: {
   );
   return (
     <section aria-label={title}>
-      <h3><span className="text-muted">{step}</span> {title}</h3>
+      <h3>{step && <span className="text-muted">{step} </span>}{title}</h3>
       <p className="text-sm text-muted">{note}</p>
       {list(shown, all)}
       {now.length > FEW + 1 && <button type="button" className="link mt-2 text-sm" aria-expanded={all} onClick={() => setAll(!all)}>{all ? "Show only the cheapest" : `Show all ${now.length}`}</button>}
@@ -201,7 +206,7 @@ function FlightList({ step, title, note, rows, picked, places, onPick }: {
 }
 
 /** One way to buy the picked flights: the price, how sure it is, and where to buy. */
-function Ticket({ offer, all }: { offer: Offer; all?: Verification }) {
+export function Ticket({ offer, all }: { offer: Offer; all?: Verification }) {
   const c = offer.check, airline = c?.price != null && !c.outdated ? c.price : null;
   return (
     <div className="ticket">
@@ -236,13 +241,14 @@ function WhyChanged({ history }: { history: PairPrice[] }) {
 }
 
 /** Pick a departing and a return flight for one choice of dates: what the two cost now, where to buy them and their price history. */
-export function FlightsPanel({ pair, leave, trip, res, rank, watching, onWatch, onOutdated }: {
+export function FlightsPanel({ pair, leave, trip, res, rank, start, watching, onWatch, onShown, onOutdated }: {
   pair: Pair; leave: string | null; trip: Trip; res: Results; rank: number | null; watching: (o: Offer) => boolean; onWatch: (o: Offer) => void; onOutdated: () => void;
+  start?: string; onShown: (s: Shown | null) => void;  // the two flights to open with, and the two on the page
 }) {
   const { pick, verified, older_check: older } = pair;
   const main: Offer | undefined = verified?.offer ?? pair.options[0];
-  const [want, setWant] = useState<string[]>(main ? main.key.split(" || ") : []);  // departing, returning
-  const [data, setData] = useState<Flights | null>(null), [lost, setLost] = useState(false), [tries, setTries] = useState(0);
+  const [want, setWant] = useState<string[]>((start ?? main?.key)?.split(" || ") ?? []);  // departing, returning
+  const [data, setData] = useState<Flights | null>(null), [loaded, setLoaded] = useState<string[] | null>(null), [lost, setLost] = useState(false), [tries, setTries] = useState(0);
   const run = res.run?.id;
   const outdated = useRef(onOutdated), details = useRef<HTMLDivElement>(null);
   const [side, setSide] = useState<"out" | "back">("out");  // a phone shows one direction at a time
@@ -261,20 +267,22 @@ export function FlightsPanel({ pair, leave, trip, res, rank, watching, onWatch, 
       if (!live) return;
       if (f.run !== run) return outdated.current();  // a newer search finished: the page has to catch up first
       setData(f);
+      setLoaded(want);
       setLost(false);
     }).catch(() => { if (live) setLost(true); });
     return () => { live = false; };
     // `res` changes with each load, and prices, rules and checks only with it.
   }, [want, res, tries, run, pair.depart, pair.ret, leave, trip.name]);
 
-  const p = data?.picked, both = p && `${p.out} || ${p.back}`, first = !!main && both === main.key;
+  const p = data?.picked, loading = loaded !== want, both = p && `${p.out} || ${p.back}`, first = !!main && both === main.key;
+  useEffect(() => { onShown(p ? { key: `${p.out} || ${p.back}`, offer: [...p.offers].sort((a, b) => nowPrice(a) - nowPrice(b))[0] ?? null, loading } : null); }, [p, loading, onShown]);
   const several = trip.origin.includes(",") || trip.destination.includes(",");
   // A side with airports in several cities is named by the airport this flight uses.
   const name = (x: Results["from"], used: string) => (x.label && x.label !== x.city ? used : x.city ?? x.code);
   const before = data?.earlier.find((e) => `${e.out} || ${e.back}` !== main?.key);
   const holiday = pair.ret_holiday ?? pair.depart_holiday;
   // The same price the ticket shows: the airline's when it is current, else the search's.
-  const nowPrice = p?.offers.length ? Math.min(...p.offers.map((o) => (o.check?.price != null && !o.check.outdated ? o.check.price : o.price))) : null;
+  const price = p?.offers.length ? Math.min(...p.offers.map(nowPrice)) : null;
   const there = p ? Math.round(p.stay_hours) : 0;
   const seen = p && [...p.history].reverse().find((h) => h.price != null), last = p?.history[p.history.length - 1];
   const watchable = p && ({ itineraries: p.flights, carriers: p.flights.flatMap((f) => f.carriers) } as Offer);
@@ -297,9 +305,10 @@ export function FlightsPanel({ pair, leave, trip, res, rank, watching, onWatch, 
       </div>
       {p && watchable && (
         <div ref={pickedBox} aria-live="polite">
-          <div className="flex items-baseline justify-between gap-2">
+          <div className="picked-row">
             <h3>{first ? rank === 1 ? "Your best match" : "Best match for these dates" : "The flights you picked"}{there > 0 && <span className="font-normal">, {plural(there, "hour")} {res.to.city ? `in ${res.to.city}` : "there"}</span>}</h3>
-            {nowPrice != null ? <span className="num text-[26px]">{money(nowPrice)}</span> : <span className="text-muted">No price now</span>}
+            {price != null ? <span className="num text-[26px]">{money(price)}</span> : <span className="text-muted">No price now</span>}
+            <WatchButton what="these flights" on={watching(watchable)} onClick={() => onWatch(watchable)} />
           </div>
           {p.flights.map((it, i) => <FlightArc key={i} it={it} names={several ? res.airport_names : {}} />)}
           <OtherAirport offer={watchable} names={res.airport_names} same={pair.same_home_price} />
@@ -309,7 +318,7 @@ export function FlightsPanel({ pair, leave, trip, res, rank, watching, onWatch, 
         <div>
           <div className="pick-bar">
             <h3>Change flights</h3>
-            <p className="text-sm">{past ? <>{p.flights.map((it) => clock(it.depart.slice(0, 16))).join(" out, ")} back{nowPrice != null ? <>, <b className="font-medium">{money(nowPrice)}</b></> : ", no price now"}.</> : "Pick another departure or return."}{" "}
+            <p className="text-sm">{past ? <>{p.flights.map((it) => clock(it.depart.slice(0, 16))).join(" out, ")} back{price != null ? <>, <b className="font-medium">{money(price)}</b></> : ", no price now"}.</> : "Pick another departure or return."}{" "}
               <button type="button" className="link" onClick={() => details.current?.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" })}>Tickets and price history</button></p>
           </div>
           <div className="pick-sides" role="group" aria-label="Which flight to change">
@@ -334,8 +343,7 @@ export function FlightsPanel({ pair, leave, trip, res, rank, watching, onWatch, 
                 <p>{last?.unknown ? "The latest search couldn’t check these flights, so the price now is unknown." : "The latest search has no price for these two flights together."}
                   {seen && <span className="text-muted"> The last price was {money(seen.price)} on {pastDay(onMyClock(seen.started_at))}. It isn’t current.</span>}</p>
               )}
-              <Button className="mt-3" aria-pressed={watching(watchable)} onClick={() => onWatch(watchable)}>{watching(watchable) ? "Stop watching" : "Watch these flights"}</Button>
-              <p className="mt-2 text-sm text-muted">Every flight’s search price is saved each time, watched or not. {watchText(trip)}</p>
+              <p className="mt-3 text-sm text-muted">Every flight’s search price is saved each time, watched or not.{!watching(watchable) && ` ${watchText(trip)}`}</p>
               <p className="mt-2 text-sm text-muted">Check the price on the seller’s site before you book.</p>
             </div>
             <div>

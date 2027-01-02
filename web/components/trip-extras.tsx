@@ -9,34 +9,6 @@ import { fareText, plainReason, range } from "@/lib/trips";
 
 const spanText = (o: Offer) => { const [a, b] = o.itineraries; return b ? `${day(a.depart)} to ${day(b.depart)}` : day(a.depart); };
 
-export function WatchedRow({ watched, about, beat, onStop }: { watched: Results["watched"]; about: string; beat: Beat | null; onStop: (index: number) => void }) {
-  return (
-    <Row title="Watched flights" value={watched.length || "None"}>
-      {watched.map((w, i) => {
-        const price = w.latest_check?.verified_price, old = (price != null ? w.history.slice(0, -1) : w.history).slice(-4).map((h) => money(h.price));
-        const gap = price != null && beat && !(beat.source === "airline_direct" && beat.price === price) ? Math.round(price - beat.price) : null;
-        return (
-          <div key={i} className="offer-row">
-            <span className="num">{price != null ? money(price) : "–"}</span>
-            <div className="min-w-0">
-              <p><Airlines codes={[...w.out_flights, ...w.ret_flights].map((f) => f.slice(0, 2))} />, {w.ret_date ? `${day(w.out_date)} to ${day(w.ret_date)}` : day(w.out_date)}</p>
-              <p className="text-sm text-muted">{w.flights}</p>
-              <p className="text-sm text-muted">
-                {!w.latest_check ? "Not confirmed yet" : price != null ? `Airline price confirmed ${ago(w.latest_check.checked_at)}` : `${CHECK_TEXT[w.latest_check.status] ?? "Seller not confirmed"}, ${ago(w.latest_check.checked_at)}`}
-                {old.length > 0 && `. Before that ${old.join(", ")}`}
-                {gap != null && `. ${gap === 0 ? "The same as" : gap < 0 ? `${money(-gap)} under` : `${money(gap)} above`} the price to beat`}
-                {". "}{w.in_latest_search ? `The latest search shows ${money(w.search_price)}` : "Not in the latest search"}.
-              </p>
-            </div>
-            <button type="button" className="link text-sm" onClick={() => onStop(i)}>Stop watching</button>
-          </div>
-        );
-      })}
-      <p className="mt-2.5 text-sm text-muted">{!watched.length && "Open the flights for a date and choose “Watch these flights”. "}{about}</p>
-    </Row>
-  );
-}
-
 export function QuotesRow({ trip, one, quotes, beat, onSaved }: { trip: string; one: boolean; quotes: History["quotes"]; beat: Beat | null; onSaved: () => void }) {
   const [form, setForm] = useState({ depart: "", ret: "", price: "", seller: "", note: "", flights: "" });
   const [message, setMessage] = useState<string | null>(null);
