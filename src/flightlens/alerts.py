@@ -49,7 +49,8 @@ class Story(BaseModel):
     route: str
     price: float
     beat: float | None = None
-    was: float | None = None       # a watched flight's last price
+    was: float | None = None       # what a watched flight, or a watched plan, cost before
+    was_when: str = "at the last check"
     target: float | None = None
     choices: list[Choice] = Field(default_factory=list)
     history: list[Past] = Field(default_factory=list)  # one a day, oldest first, all of the kind `history_of` names
@@ -149,34 +150,39 @@ class AlertEngine:
                 failures: list[str], now: datetime, previous: dict[str, float] | None = None,
                 about: dict | None = None) -> list[Alert]:
         """checks: this run's airline-direct results ({key, price, fares, depart, ret, watched, links}), or the total of a
-        trip with several stops ({key, price, depart, ret, tickets, lines}).
+        trip with several stops ({key, price, depart, ret, tickets, lines}), and of the plan it watches, which also has what to call it
+        and what to compare it with ({plan, was, was_when}, and `drop_only` and its own `about` when it isn't the cheapest).
         beat: the price to beat *before* this run. previous: last airline-direct price per `option_key`. about: the rest of an email's
         `Story`; each check then has its `choice`."""
         def story(found: list[dict], was: float | None = None) -> Story | None:
+            facts = found[0].get("about") or about
             return Story(price=found[0]["price"], beat=beat, was=was, target=target, choices=[c["choice"] for c in found[:MAX_CHOICES]],
-                         **about) if about else None
+                         **{k: found[0][k] for k in ("was_when",) if k in found[0]}, **facts) if facts else None
 
         sent: list[Alert] = []
         previous = previous or {}
         deals: dict[str, dict] = {}  # the same flights can be checked as one ticket and as two: keep the cheaper
         for c in checks:
             price, key = c["price"], option_key(c["depart"], c["ret"], c["key"])
-            is_deal = (beat is not None and price < beat) or (target is not None and price <= target)
+            is_deal = not c.get("drop_only") and ((beat is not None and price < beat) or (target is not None and price <= target))
             if is_deal and self._fresh(f"deal:{trip}:{key}", price):
                 if key not in deals or price < deals[key]["price"]:
                     deals[key] = c
                 continue
-            before = previous.get(key)
-            if c.get("watched") and before is not None and before - price >= self.min_drop \
-                    and self._fresh(f"drop:{trip}:{key}", price):
-                a = Alert(kind="drop", title=f"↓ {trip}: watched flights dropped {money(before - price)} to {money(price)}",
+            if plan := c.get("plan"):
+                key = c["watch"]  # a watched plan, whose `was` already counts the last alert
+            before = c["was"] if plan else previous.get(key)
+            if (plan or c.get("watched")) and before is not None and before - price >= self.min_drop \
+                    and (plan or self._fresh(f"drop:{trip}:{key}", price)):
+                a = Alert(kind="drop", title=f"↓ {trip}: {plan or 'watched flights'} dropped {money(before - price)} to {money(price)}",
                           lines=_details(c) + ([f"Your best is still {money(beat)}"] if beat is not None else []),
                           url=self._trip_url(trip), story=story([c], before))
                 if self._send({f"drop:{trip}:{key}": price}, trip, a, now):
                     sent.append(a)
         if deals:
             a = self._deals(trip, list(deals.values()), beat, story)
-            if self._send({f"deal:{trip}:{k}": c["price"] for k, c in deals.items()}, trip, a, now):
+            watched = {f"drop:{trip}:{c['watch']}": c["price"] for c in deals.values() if "watch" in c}  # told of this price too
+            if self._send({f"deal:{trip}:{k}": c["price"] for k, c in deals.items()} | watched, trip, a, now):
                 sent.append(a)
         if failures:
             key = f"failure:{trip}:{now.date().isoformat()}"

@@ -4,10 +4,10 @@ import { useEffect, useState } from "react";
 import { AirlineLink, BookLinks, checkText, FlightArc, usualBag } from "@/components/flights";
 import { Airlines, Button, FlipPrice } from "@/components/kit";
 import { PriceHistory } from "@/components/price-history";
-import { api, History, Itinerary, Results, TourFlight, TourOption, TourStay, TourView, Trip } from "@/lib/api";
+import { api, ApiError, problems, History, Itinerary, PickedPlan, Results, TourFlight, TourOption, TourStay, TourView, TourWatch, Trip } from "@/lib/api";
 import { clock, day, longDur, money, monthDay, grouped, plural } from "@/lib/format";
 import { whenRuns } from "@/lib/search-times";
-import { landing, plainReason, sourceText, stopsText, targetText } from "@/lib/trips";
+import { landing, plainReason, sourceText, stopsText, targetText, watchPlanText } from "@/lib/trips";
 
 const nameOf = (p: { city: string | null; code: string }) => p.city ?? p.code;
 const at = (iso: string) => clock(iso.slice(0, 16));
@@ -28,14 +28,18 @@ const WHY: Record<Exclude<TourFlight["state"], "ok" | "own">, string> = {
   empty: "No flights listed that day",
 };
 
+/** What the search box needs to know about the plan on the page. `picked`: what "verify" confirms; without it, the cheapest plan. */
+type BoxPlan = { checks: number; dates: number; hasOptions: boolean; plan: { checks: number; watching: boolean; shown: boolean }; picked?: PickedPlan };
+
 /** A trip with several stops: the cheapest ways to spend the nights, and one flight for each leg. */
 export function TourPage({ trip, res, hist, searchBox, warning }: {
-  trip: Trip; res: Results; hist: History; searchBox: (checks: number, searches: number, confirmable: boolean) => React.ReactNode; warning: React.ReactNode;
+  trip: Trip; res: Results; hist: History; searchBox: (p: BoxPlan) => React.ReactNode; warning: React.ReactNode;
 }) {
   const [data, setData] = useState<TourView | null>(null), [lost, setLost] = useState(false), [tries, setTries] = useState(0);
   const [plan, setPlan] = useState<string | null>(null);  // null: the cheapest
   const [picks, setPicks] = useState<Record<number, string>>({});  // by the number of a leg → flight
   const [open, setOpen] = useState<number | null>(null);
+  const [saving, setSaving] = useState(false), [unsaved, setUnsaved] = useState<string | null>(null);  // changing what is watched
   const name = encodeURIComponent(trip.name);
   useEffect(() => {
     let live = true;
@@ -69,8 +73,22 @@ export function TourPage({ trip, res, hist, searchBox, warning }: {
   const places = [...new Set(chosen.stays.map((s) => nameOf(s.place)))];
   const goal = chosen.price != null ? targetText(chosen.price, trip.target_price) : null;
   const unsure = bought.find((o) => !confirmedOf(o));
-  const through = chosen.stays[chosen.stays.length - 1].through ? chosen.stays[0] : null, moves = (trip.tour?.flex_days ?? 0) > 0;
+  const through = chosen.stays[chosen.stays.length - 1].through ? chosen.stays[0] : null, moves = !!(trip.tour?.flex_days || trip.tour?.leave_until || trip.tour?.back_until);
   const missed = searches.failed + searches.limited;
+  const paidFor = (some: TourOption[]) => some.reduce((n, o) => n + 2 * o.itineraries.length, 0);
+  const picked = data.run && chosen.price != null && !chosen.conflict && bought.length && chosen.leave >= new Date().toLocaleDateString("en-CA") ? { plan: chosen.id, tickets: bought.map((o) => o.key) } : undefined;
+  const change = async (to: PickedPlan | null) => {
+    setSaving(true);
+    try {
+      await api(`/api/trips/${name}/tour/watch`, to ? { method: "PUT", body: JSON.stringify(to) } : { method: "DELETE" });
+      setUnsaved(null);
+      setTries((n) => n + 1);
+    } catch (e) {
+      setUnsaved(e instanceof ApiError && e.status === 409 ? problems(e)[0] : "Couldn’t save that. Try again.");
+    }
+    setSaving(false);
+  };
+  const show = (w: TourWatch) => { setPlan(w.plan); setPicks(Object.fromEntries(w.picks.flatMap((k, i) => (k ? [[i, k]] : [])))); setOpen(null); };
   return (
     <div className="trip">
       {lost ? <div role="alert" className="warn mb-4 flex flex-wrap items-center justify-between gap-3"><p className="font-medium">Couldn’t load these flights and prices. The ones below are from before, and may be out of date.</p><Button onClick={() => setTries(tries + 1)}>Try again</Button></div> : warning}
@@ -82,12 +100,17 @@ export function TourPage({ trip, res, hist, searchBox, warning }: {
             <Link href={`/edit?name=${name}`} className="link text-sm">Edit trip</Link>
           </div>
         </div>
-        <div aria-live="polite">
+        <div>
+          <div aria-live="polite">
           <FlipPrice value={chosen.price} failed={unknown} className="price" />
           <p className="text-sm text-muted">{chosen.price != null ? `${bought.length > 1 ? `All flights, in ${plural(bought.length, "ticket")}` : plural(bought.length, "ticket")}. ${bought.length > 0 && bought.every(confirmedOf) ? "Airline prices confirmed" : "Sellers not confirmed"}` : data.run ? "One or more flights have no price" : "Not searched yet"}</p>
           {goal && <p className={`text-sm ${chosen.price! <= trip.target_price! ? "font-medium text-hot" : ""}`}>{goal}</p>}
+          </div>
+          {picked && !chosen.watched && <Button className="mt-2.5" disabled={saving} onClick={() => change(picked)}>Watch this plan{data.watch && " instead"}</Button>}
         </div>
       </div>
+      {unsaved && <p role="alert" className="warn mt-3.5">{unsaved}</p>}
+      {data.watch && <Watching w={data.watch} trip={trip} shown={chosen.watched} busy={saving} onShow={show} onStop={() => change(null)} />}
 
       {data.n_plans > 1 && plans.length > 0 && (
         <div className="mt-4">
@@ -119,7 +142,7 @@ export function TourPage({ trip, res, hist, searchBox, warning }: {
           </Leg>
         ))}
       </section>
-      {changed && !chosen.conflict && <p className="mt-2 text-sm">You changed a flight. <button type="button" className="link" onClick={() => setPicks({})}>Back to the cheapest</button></p>}
+      {changed && !chosen.conflict && !chosen.watched && <p className="mt-2 text-sm">You changed a flight. <button type="button" className="link" onClick={() => setPicks({})}>Back to the cheapest</button></p>}
 
       <div className="tour-columns">
         <section>
@@ -130,12 +153,43 @@ export function TourPage({ trip, res, hist, searchBox, warning }: {
           {bought.length > 0 && <p className="mt-2 text-sm text-muted">Separate tickets: a delay on one doesn’t protect the next. Check each price on the seller’s site before you book.</p>}
         </section>
         <div>
-          {searchBox(bought.length ? bought.reduce((n, o) => n + 2 * o.itineraries.length, 0) : 2 * legs, searches.total, data.confirmable)}
+          {searchBox({ checks: data.run_checks ?? 2 * legs, dates: searches.total, hasOptions: !!picked || data.confirmable, picked,
+            plan: { checks: paidFor(bought), watching: !!data.watch && data.watch.price != null && !data.watch.left, shown: !!picked } })}
           <h2 className="mt-7 mb-1.5">Lowest total in each search</h2>
           <PriceHistory runs={hist.runs} target={trip.target_price} />
         </div>
       </div>
     </div>
+  );
+}
+
+/** Why a watched plan has no total. */
+function noTotal(w: TourWatch): string {
+  const name = (t: TourWatch["tickets"][number]) => `${t.from} to ${t.to} on ${monthDay(t.day)}`, is = (s: string) => w.tickets.filter((t) => t.state === s).map(name).join(" and ");
+  if (w.left) return "It has started, so its price isn’t checked any more.";
+  if (!w.plan || is("left_out")) return "You changed the trip, and it no longer searches these flights.";
+  if (w.conflict) return "The flight times changed, and these flights don’t connect any more.";
+  if (is("failed")) return `Couldn’t check ${is("failed")}, so the total is unknown.`;
+  if (is("limited")) return `${is("limited")} wasn’t searched, to stay within the limit of paid searches, so the total is unknown.`;
+  if (is("new")) return `${is("new")} hasn’t been searched since you changed the trip.`;
+  return `The latest search didn’t list ${is("empty")}, so the total is unknown.`;
+}
+
+/** The plan someone watches, whichever plan the page shows. */
+function Watching({ w, trip, shown, busy, onShow, onStop }: { w: TourWatch; trip: Trip; shown: boolean; busy: boolean; onShow: (w: TourWatch) => void; onStop: () => void }) {
+  const ends = `${monthDay(w.leave)} to ${monthDay(w.back)}`, off = w.price != null && w.confirmed && w.first != null ? Math.round(w.price) - Math.round(w.first) : 0;
+  return (
+    <section className="watching" aria-label="The plan you watch">
+      <div className="min-w-0 flex-[1_1_320px]">
+        <p><b className="font-medium">{shown ? "You’re watching this plan" : "You’re watching"}</b>{!shown && `: ${w.stops.length ? `${spend(w.stops)}${wayHome(w.stops[w.stops.length - 1])}, ` : ""}${ends}`}</p>
+        <p className="text-sm">{w.price == null || w.left ? noTotal(w) : <>{money(w.price)}, {w.confirmed ? "confirmed by the airlines" : "not confirmed by the airlines yet"}{off !== 0 && `. ${off < 0 ? "Down" : "Up"} ${money(Math.abs(off))} since they first confirmed it`}.</>}</p>
+        {!w.left && <p className="text-sm text-muted">{watchPlanText(trip, w.checks)}</p>}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {!shown && w.price != null && <Button onClick={() => onShow(w)}>Show its flights</Button>}
+        <Button disabled={busy} onClick={onStop}>Stop watching</Button>
+      </div>
+    </section>
   );
 }
 

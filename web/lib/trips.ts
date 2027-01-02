@@ -99,6 +99,14 @@ export function watchText({ monitor: m }: Trip): string {
     m.alerts ? `You get an alert when the airline’s price drops by ${money(m.alert_min_drop)} or more.` : "Alerts are off for this trip."}`;
 }
 
+/** The same for a whole plan of a trip with several stops, which takes `checks` to confirm. */
+export function watchPlanText({ monitor: m }: Trip, checks: number): string {
+  if (m.verify_top < 1 || m.max_calls_per_run < 2) return "This trip is set to confirm no prices, so this plan isn’t confirmed and sends no alerts. You can change that in Edit trip.";
+  const when = !m.enabled ? "Automatic searches are off for this trip, so its price is checked only when you ask. You can turn them on in Edit trip."
+    : `Automatic searches confirm it first, using paid checks.${checks > m.max_calls_per_run ? ` It takes ${checks} and a run may use ${m.max_calls_per_run}, so confirming all of it can take several runs.` : ""}`;
+  return `${when} ${m.alerts ? `You get an alert when its confirmed total drops by ${money(m.alert_min_drop)} or more.` : "Alerts are off for this trip."}`;
+}
+
 /** How many days after leaving it lands, by the local dates. Crossing the date line can make it land the day before. */
 export function landing(it: Itinerary): string {
   const days = Math.round((Date.parse(it.arrive.slice(0, 10)) - Date.parse(it.depart.slice(0, 10))) / 864e5);

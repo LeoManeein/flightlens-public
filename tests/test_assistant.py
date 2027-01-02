@@ -330,6 +330,97 @@ def test_too_many_searches_come_back_with_what_does_fit(llm):
     assert r["changes"]["tour.any_order"] is True and r["rejected"] == []
 
 
+def test_flights_between_stops_get_their_own_days(llm):
+    client, sent, replies = llm
+    there, onward = stops("DEN", "SEA")
+    dated = [there, {**onward, "day": "2038-03-08", "day_until": "2038-03-09"}]
+    replies.append({"reply": "ok", "changes": [change("tour.places", dated), change("tour.leave_until", "2038-03-06")]})
+    changes = say(client, with_stops(client, any_order=True)).json()["changes"]
+    assert changes == {"tour.places": dated, "tour.leave_until": "2038-03-06", "tour.any_order": False}  # as in the form
+    replies.append({"reply": "ok", "changes": []})
+    say(client, with_stops(client, places=dated, leave_until="2038-03-06"))
+    assert "Nights possible at each stop: DEN 2 to 4, SEA 3 to 4" in sent[-1]["input"][-1]["content"][0]["text"]
+
+
+@pytest.mark.parametrize("field", ["leave_until", "back_until"])
+def test_a_range_can_go_back_to_one_day(llm, field):
+    client, _, replies = llm
+    until = {"leave_until": "2038-03-06", "back_until": "2038-03-13"}[field]
+    replies.append({"reply": "ok", "changes": [change(f"tour.{field}", None)]})
+    r = say(client, with_stops(client, **{field: until}))
+    assert r.status_code == 200 and r.json()["changes"] == {f"tour.{field}": None}
+
+
+@pytest.mark.parametrize("form, sent, days", [
+    # a range in place of days either side: the flight home keeps the days it had
+    ({"flex_days": 1}, {"leave": "2038-03-04", "leave_until": "2038-03-06"}, ("2038-03-04", "2038-03-06", "2038-03-11", "2038-03-13", 0)),
+    ({"flex_days": 1}, {"back_until": "2038-03-14"}, ("2038-03-04", "2038-03-06", "2038-03-11", "2038-03-14", 0)),
+    ({"flex_days": 1}, {"leave": "2038-03-04"}, ("2038-03-04", None, "2038-03-12", None, 1)),
+    # days either side in place of a range: from its middle
+    ({"leave": "2038-03-04", "leave_until": "2038-03-06"}, {"flex_days": 2}, ("2038-03-05", None, "2038-03-12", None, 2)),
+    # both at once: the range is what it says, and the other flight gets the days either side
+    ({}, {"leave": "2038-03-04", "leave_until": "2038-03-05", "flex_days": 1}, ("2038-03-04", "2038-03-05", "2038-03-11", "2038-03-13", 0)),
+])
+def test_a_range_and_days_either_side_never_add_up(llm, form, sent, days):
+    client, asked, replies = llm
+    now = with_stops(client, **form)
+    replies.append({"reply": "ok", "changes": [change(f"tour.{f}", v) for f, v in sent.items()]})
+    r = say(client, now).json()
+    after = now["tour"] | {f.removeprefix("tour."): v for f, v in r["changes"].items()}
+    assert tuple(after.get(f) for f in ("leave", "leave_until", "back", "back_until", "flex_days")) == days and len(asked) == 1
+
+
+def test_a_new_first_day_does_not_quietly_keep_the_old_last_day(llm):
+    client, sent, replies = llm
+    form = with_stops(client, leave_until="2038-03-07")
+    replies += [{"reply": "Done", "changes": [change("tour.leave", "2038-03-03")]},
+                {"reply": "Done", "changes": [change("tour.leave", "2038-03-03"), change("tour.leave_until", None)]}]
+    r = say(client, form).json()
+    assert "tour.leave_until is still 2038-03-07" in sent[1]["input"][-1]["content"]
+    assert r["changes"] == {"tour.leave": "2038-03-03", "tour.leave_until": None} and r["rejected"] == []
+
+
+def test_a_day_is_not_dropped_without_saying_so(llm):
+    client, sent, replies = llm
+    there, onward = stops("DEN", "SEA")
+    form = with_stops(client, places=[there, {**onward, "day": "2038-03-08"}])
+    longer = {"reply": "Done", "changes": [change("tour.places", [there, {**onward, "nights": 2}])]}
+    replies += [longer, {**longer, "reply": "I took the day off"}]
+    r = say(client, form).json()
+    assert "the flight to SEA would lose its day" in sent[1]["input"][-1]["content"]
+    assert r["changes"] and r["rejected"] == []  # sent again, so it was meant
+
+
+@pytest.mark.parametrize("kept", [
+    lambda there, onward: [there, {**onward, "day": "2038-03-09"}],      # moved
+    lambda there, onward: [{**onward, "day": None}, there],              # first now: it leaves on the day they leave home
+    lambda there, onward: [there, {**onward, "day": None, "by": "own"}],  # no flight any more
+    lambda there, onward: [there, {**onward, "place": "PHX", "day": None}],
+])
+def test_a_day_that_moves_or_has_no_flight_left_is_not_questioned(llm, kept):
+    client, sent, replies = llm
+    there, onward = stops("DEN", "SEA")
+    replies.append({"reply": "Done", "changes": [change("tour.places", kept(there, onward))]})
+    say(client, with_stops(client, places=[there, {**onward, "day": "2038-03-08"}]))
+    assert len(sent) == 1
+
+
+def test_any_order_is_refused_while_a_flight_has_its_own_day(llm):
+    client, sent, replies = llm
+    there, onward = stops("DEN", "SEA")
+    replies += [{"reply": "Done", "changes": [change("tour.any_order", True)]}, {"reply": "Which should give?", "changes": []}]
+    r = say(client, with_stops(client, places=[there, {**onward, "day": "2038-03-08"}])).json()
+    assert r["changes"] == {} and "has its own day" in sent[1]["input"][-1]["content"]
+
+
+def test_a_range_that_has_passed_is_in_the_past(llm):
+    client, sent, replies = llm
+    replies += [{"reply": "Done", "changes": [change("tour.leave", "2020-03-05"), change("tour.leave_until", "2020-03-06")]},
+                {"reply": "When?", "changes": []}]
+    say(client, with_stops(client, back="2020-03-20"))
+    assert "in the past" in sent[1]["input"][-1]["content"]
+
+
 def test_stops_still_wrong_after_the_second_try_stay_because_the_form_says_why(llm):
     client, _, replies = llm
     wrong = {"reply": "Too many nights. Which should give?", "changes": [change("tour.places", stops("DEN", "SEA", nights=6))]}

@@ -145,7 +145,7 @@ def _cities(trip) -> list[str]:
 
 def _tour_summary(trip, today: date) -> dict:
     return {"from": place(trip.origin), "to": place(trip.destination), "tour": _cities(trip),
-            "dates_left": trip.tour.leave + timedelta(days=trip.tour.flex_days) >= today, "one_way": one_ways([])}
+            "dates_left": trip.tour.leaves[1] >= today, "one_way": one_ways([])}
 
 
 def tour_overview(prices) -> dict:

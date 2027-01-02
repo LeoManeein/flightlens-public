@@ -176,7 +176,7 @@ function TripPage({ name }: { name: string }) {
   const box = { trip, budget, cost, home, lastSearch: res.run?.started_at ?? null, job, done, error, busy, onRun: (k: JobKind) => { run(name, k); } };
   if (trip.tour) return (
     <TourPage trip={trip} res={res} hist={hist} warning={lostTouch}
-      searchBox={(checks, searches, confirmable) => <SearchBox {...box} dates={searches} checks={checks} hasOptions={confirmable} />} />
+      searchBox={({ picked, ...more }) => <SearchBox {...box} {...more} onRun={(k) => { run(name, k, k === "verify" ? picked : undefined); }} />} />
   );
   const searchBox = (
     <SearchBox {...box} dates={choices}

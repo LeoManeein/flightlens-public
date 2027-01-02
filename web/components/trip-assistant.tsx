@@ -21,7 +21,7 @@ const EDIT = "Make it nonstop only, and leave after 5 PM on the way out";
 function prompts({ tour, destination, prefs, outbound }: FormState): string[] {
   const timed = [outbound.depart_between, outbound.arrive_between].some((w) => w?.start || w?.end);
   const offers: [string, boolean][] = tour ? [
-    ["Any order, if it’s cheaper", !tour.any_order],
+    ["Any order, if it’s cheaper", !tour.any_order && !tour.places.some((p) => p.day)],
     ["No overnight flights", ![tour.there, tour.between, tour.home].every((leg) => leg?.arrive_same_day)],
     ["Stay longer somewhere", true],
   ] : [

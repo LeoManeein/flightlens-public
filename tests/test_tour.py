@@ -18,7 +18,8 @@ URL = f"/api/trips/{NAME}/tour"
 def body(*places, origin="BOS", leave="2038-02-06", back="2038-02-18", flex_days=0, any_order=False, home_by="fly", **more) -> dict:
     return {"origin": origin, "destination": "DEN", "dates": {}, "prefs": {"carry_on_required": False},
             "tour": {"leave": leave, "back": back, "flex_days": flex_days, "any_order": any_order, "home_by": home_by, "places": [
-                {"place": p, "nights": n, **(rest[0] if rest else {})} for p, n, *rest in places]}, **more}
+                {"place": p, "nights": n, **(rest[0] if rest else {})} for p, n, *rest in places],
+                **{k: more.pop(k) for k in ("leave_until", "back_until", "there") if k in more}}, **more}
 
 
 FIXED = (("DEN", 4), ("SEA", 5), ("MIA", 3))  # exactly the 12 nights there are
@@ -162,8 +163,140 @@ def test_old_dates_and_the_first_stop_follow_the_list():
 
 
 def test_the_number_of_plans_is_known_without_listing_them():
-    for t in (make(*LOOP), make(*FAR), make(*FIXED, flex_days=2), make(("DEN", 2), ("SEA", 3), ("MIA", 3), any_order=True)):
+    for t in (make(*LOOP), make(*FAR), make(*FIXED, flex_days=2), make(("DEN", 2), ("SEA", 3), ("MIA", 3), any_order=True),
+              make(("DEN", 2), ("SEA", 2, on(9, 11)), ("MIA", 2), leave_until="2038-02-08", back_until="2038-02-20"),
+              make(("LHR", 3), ("EDI", 4, on(11, 12)))):
         assert tour._count(t) == len(tour.plans(t))
+
+
+# ---- a day of its own for each flight --------------------------------------------------------------------
+
+def on(day, until=None, **more) -> dict:
+    """The day the flight to this stop leaves, or the first and last it may."""
+    return {"day": f"2038-02-{day:02}", **({"day_until": f"2038-02-{until:02}"} if until else {}), **more}
+
+
+def days_of(t, frm, to) -> set[int]:
+    return {h.day.day for h in tour.searches(t) if (h.frm, h.to) == (frm, to) and not h.back}
+
+
+def test_flights_with_exact_days_are_searched_on_those_days_only():
+    """The days settle the nights, so the nights asked for no longer count."""
+    t = make(("DEN", 9), ("SEA", 9, on(11)), ("MIA", 9, on(14)))
+    assert [(h.frm, h.to, h.day.day) for h in tour.searches(t)] == [
+        ("BOS", "DEN", 6), ("DEN", "SEA", 11), ("SEA", "MIA", 14), ("MIA", "BOS", 18)]
+    assert [p.nights for p in tour.plans(t)] == [(5, 3, 4)]
+
+
+def test_each_flight_can_have_a_range_an_exact_day_or_any_day():
+    t = make(("DEN", 2), ("SEA", 2, on(9, 11)), ("MIA", 2), leave_until="2038-02-07")
+    assert days_of(t, "BOS", "DEN") == {6, 7} and days_of(t, "DEN", "SEA") == {9, 10, 11}
+    assert days_of(t, "SEA", "MIA") == set(range(11, 17)) and days_of(t, "MIA", "BOS") == {18}
+
+
+def test_days_of_a_range_that_leave_too_few_nights_are_not_searched():
+    t = make(("DEN", 4), ("SEA", 4, on(8, 12)), ("MIA", 3))
+    assert days_of(t, "DEN", "SEA") == {10, 11}
+    stays, left_out = tour.outlook(t)
+    assert left_out == [date(2038, 2, d) for d in (8, 9, 12)] and stays == [(4, 5), (4, 5), (3, 4)]
+
+
+def test_an_exact_day_on_one_side_keeps_the_nights_asked_for():
+    t = make(("DEN", 4), ("SEA", 3, on(11)), ("MIA", 3))
+    assert days_of(t, "SEA", "MIA") == {14, 15} and {p.nights[0] for p in tour.plans(t)} == {5}
+
+
+def test_going_home_through_the_first_city_keeps_the_days_chosen():
+    t = make(("LHR", 3), ("EDI", 4, on(12)))
+    assert days_of(t, "LHR", "EDI") == {12} and {p.nights for p in tour.plans(t) if p.through} == {(5, 6, 0)}
+
+
+def test_a_flight_with_its_own_day_keeps_the_stops_in_order():
+    assert not make(("DEN", 4), ("SEA", 4, on(11)), any_order=True).tour.any_order
+
+
+@pytest.mark.parametrize("places", [
+    (("DEN", 4, on(7)), ("SEA", 4)),                # the first flight leaves on `leave`
+    (("DEN", 4), ("SEA", 4, on(11, by="own"))),     # not a flight to search
+])
+def test_a_day_that_means_nothing_is_dropped(places):
+    assert all("day" not in p for p in make(*places).to_json()["tour"]["places"])
+
+
+def test_days_that_are_not_set_are_left_out_of_a_saved_trip():
+    """So a version from before them can still read it after a rollback."""
+    saved = make(*LOOP).to_json()["tour"]
+    assert not {"leave_until", "back_until"} & saved.keys() and set(saved["places"][1]) == {"place", "nights", "by", "overnight"}
+    t = make(("DEN", 2), ("SEA", 3, on(11, 12)), leave_until="2038-02-07", back_until="2038-02-19")
+    assert TripConfig(**t.to_json()) == t
+
+
+@pytest.mark.parametrize("places, more, why", [
+    ((("DEN", 3), ("SEA", 3, on(5))), {}, "reach Denver on Sat, Feb 6, after your flight to Seattle leaves"),
+    ((("DEN", 3), ("SEA", 3, on(20))), {}, "reach Seattle on Sat, Feb 20, after your flight home leaves"),
+    ((("DEN", 3), ("SEA", 3, on(7, 8))), {}, "leave 2 nights in Denver, and you asked for at least 3"),
+    ((("DEN", 3), ("SEA", 3, on(16, 17))), {}, "leave 2 nights in Seattle, and you asked for at least 3"),
+    ((("DEN", 3), ("SEA", 3, on(12, 10))), {}, "ends before it starts"),
+    (LOOP, {"leave_until": "2038-02-05"}, "ends before it starts"),
+    (LOOP, {"back": "2038-04-18", "back_until": "2038-06-18"}, "at most 31 days"),
+    (LOOP, {"back_until": "2039-02-18"}, "at most a year"),
+    ((("DEN", 3), ("SEA", 3, {"day": "0203-02-11"})), {}, "check the year"),
+    ((("DEN", 0), ("SEA", 0), ("DEN", 0)), {"leave_until": "2038-02-16", "back_until": "2038-02-25"}, "searches"),
+])
+def test_days_that_cannot_work_are_refused_with_the_reason(places, more, why):
+    with pytest.raises(ValidationError, match=why):
+        make(*places, **more)
+
+
+def test_days_either_side_count_toward_the_most_days_a_flight_can_have():
+    places = ("DEN", 2), ("SEA", 2)
+    assert make(*places, leave="2038-02-01", leave_until="2038-02-27", flex_days=2, back="2038-02-10", any_order=False)
+    with pytest.raises(ValidationError, match="at most 31 days"):
+        make(*places, leave="2038-02-01", leave_until="2038-02-28", flex_days=2, back="2038-02-10")
+
+
+def test_the_nights_shown_count_going_home_through_the_first_city():
+    t = make(("LHR", 3), ("EDI", 4, on(11, 12)))
+    spent = [{p.nights[n] for p in tour.plans(t)} for n in (0, 1)]
+    assert any(p.through and p.nights[2] for p in tour.plans(t))
+    assert tour.outlook(t)[0] == [(min(n), max(n)) for n in spent]
+
+
+def test_dates_far_too_short_in_any_order_are_refused_without_trying_every_pair_of_days(monkeypatch):
+    """Six stops have 720 orders, and two ranges 961 pairs of days. Together that took seconds after every edit."""
+    tried = []
+    windows = tour._Way.windows
+    monkeypatch.setattr(tour._Way, "windows", lambda *a: tried.append(1) or windows(*a))
+    with pytest.raises(ValidationError, match="asked for 72 nights, but these dates leave room for"):
+        make(*((c, 12) for c in ("DEN", "SEA", "PHX", "ORD", "MIA", "AUS")), any_order=True, leave="2038-02-01",
+             leave_until="2038-03-03", back="2038-03-04", back_until="2038-04-03")
+    assert not tried
+
+
+def test_only_the_days_chosen_are_flown_and_the_cheapest_of_them_wins(app):
+    c, search = app
+    fares = Fares({("DEN", "SEA", "2038-02-10"): 20, ("DEN", "SEA", "2038-02-13"): 40, ("DEN", "SEA", "2038-02-12"): 90})
+    search(fares, body(("DEN", 2), ("SEA", 2, on(11, 13))))
+    r = c.get(URL).json()
+    assert r["n_plans"] == 3 and r["chosen"]["price"] == 240 and [s["nights"] for s in r["chosen"]["stays"]] == [7, 5]
+    assert not any(frm == "DEN" and day == "2038-02-10" for frm, _, day, *_ in fares.asked)
+
+
+def test_a_stay_set_by_exact_days_is_never_called_short(app):
+    c, search = app
+    search(Fares(), body(("DEN", 9), ("SEA", 2, on(8))))
+    r = c.get(URL).json()
+    assert r["chosen"]["price"] == 300 and r["n_short"] == 0 and [s["asked"] for s in r["chosen"]["stays"]] == [0, 0]
+
+
+def test_times_for_the_first_flight_do_not_reach_a_flight_between_stops_on_one_of_its_days():
+    """A trip through home halfway: on February 9 both the first flight and the one from Boston to Miami could leave."""
+    t = make(("DEN", 1), ("BOS", 1, on(8)), ("MIA", 2, on(9)), leave_until="2038-02-07", back="2038-02-14",
+             there={"depart_between": {"start": "17:00", "end": None}})
+    prices = tour.TourPrices.__new__(tour.TourPrices)
+    prices.trip = t.model_copy(update={"tour": t.tour.model_copy(update={"leave_until": date(2038, 2, 9)})})
+    there, on_the_way = (itin(seg("DL1", "BOS", to, "2038-02-09T12:00", "2038-02-09T14:00")) for to in ("DEN", "MIA"))
+    assert prices._times(there) == t.tour.there and prices._times(on_the_way) == t.tour.between
 
 
 # ---- the cheapest plan -----------------------------------------------------------------------------
@@ -480,10 +613,14 @@ def test_flights_left_out_by_the_limit_are_not_failures(app):
 def test_the_form_is_told_what_a_plan_would_search(app):
     c, _ = app
     form = {k: v for k, v in body(*LOOP).items() if k in ("origin", "tour")}
-    assert c.post("/api/tour-plan", json=form).json() == {"searches": 9, "paid": 10, "plans": 6, "nights": 12, "spare": 2, "problem": None}
+    assert c.post("/api/tour-plan", json=form).json() == {"searches": 9, "paid": 10, "plans": 6, "nights": 12, "spare": 2, "problem": None,
+                                                           "stays": [[4, 6], [3, 5], [3, 5]], "left_out": []}
     form["tour"]["places"][0]["nights"] = 9
     r = c.post("/api/tour-plan", json=form).json()
-    assert r["spare"] == -3 and "asked for 15 nights" in r["problem"]
+    assert r["spare"] == -3 and "asked for 15 nights" in r["problem"] and r["stays"] is None
+    form["tour"]["places"] = [{"place": "DEN", "nights": 4}, {"place": "SEA", "nights": 2, "day": "2038-02-09", "day_until": "2038-02-10"}]
+    r = c.post("/api/tour-plan", json=form).json()
+    assert r["stays"] == [[4, 4], [8, 8]] and r["left_out"] == ["2038-02-09"] and r["problem"] is None
 
 
 def test_a_half_typed_year_is_answered_at_once(app):

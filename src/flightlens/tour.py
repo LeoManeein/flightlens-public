@@ -1,9 +1,10 @@
 """Trips with several stops: which flights to search, and the cheapest way to spend the nights, from stored prices.
 
-The trip leaves home, stays in each place at least the nights asked for, and comes back. Each flight is searched once for
-every day it could leave, as a one-way ticket. The flights from and to home are also searched as a round trip, when they use
-the same city. All the ways to order the stops and spend the nights are then compared from those prices, which costs nothing
-more. A long trip that ends in another city than it started is also compared with going home through the first one."""
+The trip leaves home, stays in each place at least the nights asked for, and comes back. Each flight can have an exact day, a
+range of days, or any day that fits. It is searched once for every day it could leave, as a one-way ticket. The flights from
+and to home are also searched as a round trip, when they use the same city. All the ways to order the stops and spend the
+nights are then compared from those prices, which costs nothing more. A long trip that ends in another city than it started is
+also compared with going home through the first one."""
 from __future__ import annotations
 
 import json
@@ -12,13 +13,13 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from functools import cached_property
 from itertools import pairwise, permutations
-from math import asin, comb, cos, radians, sin, sqrt
+from math import asin, cos, radians, sin, sqrt
 from typing import TYPE_CHECKING, NamedTuple
 
 from flightlens.airports import place, same_city
 from flightlens.asked import asked, looser
 from flightlens.carry_on import CarryOnRules
-from flightlens.config import LegPrefs, TripConfig, split_airports
+from flightlens.config import Days, LegPrefs, TripConfig, split_airports
 from flightlens.filters import Evaluation, evaluate_offer
 from flightlens.models import CarryOn, CashOffer, Freshness, Itinerary, Ticketing
 
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 GAP = timedelta(hours=3)  # least time between two separate tickets on one day: nothing protects a missed one
 MAX_SEARCHES = 60         # Google may stop answering after a big burst
 MAX_DAYS = 365
+MAX_RANGE = 31            # days one flight can choose from
 MAX_PLANS = 6000          # more take seconds to compare
 FAR_KM = 3000             # going home through the first city is worth a look only when home is this far
 SHOWN = 4
@@ -71,6 +73,26 @@ def _through(order: tuple[int, ...]) -> bool:
     return len(order) > len(set(order))
 
 
+def _one_day(days: Days | None) -> bool:
+    return bool(days) and days[0] == days[1]
+
+
+def _leg_days(trip: TripConfig, order: tuple[int, ...]) -> list[Days | None]:
+    """The days each flight may leave, in this order of the stops. None: any day that fits."""
+    t, onward = trip.tour, [trip.tour.places[i].days for i in order[1:]]
+    if _through(order):
+        onward[-1] = None  # from the last stop to the first city, close to the flight home
+    return [t.leaves, *onward, t.backs]
+
+
+def least_nights(trip: TripConfig, order: tuple[int, ...]) -> list[int]:
+    """The fewest nights at each stop. None are asked for where exact days on both sides settle them, or on the way home."""
+    days, stops = _leg_days(trip, order), len(order) - _through(order)
+    after = [*days[1:stops], days[-1]]
+    least = [0 if _one_day(a) and _one_day(b) else trip.tour.places[i].nights for i, a, b in zip(order, days, after, strict=False)]
+    return least + [0] * _through(order)
+
+
 def _nights(n: int) -> str:
     return f"{n} night{'' if n == 1 else 's'}"
 
@@ -111,15 +133,30 @@ class _Way:
             own = t.home_by == "own" if i is None else t.places[i].by == "own" and not again
             self.legs.append(None if own else (frm, to))
             self.later.append(int(t.places[i].overnight) if own and i is not None else 0 if own else _days_later(frm, to))
-        self.least = [t.places[i].nights for i in order]
-        if self.through:
-            self.least[-1] = 0
+        self.days, self.least = _leg_days(trip, order), least_nights(trip, order)
+        # Nights in the first city on the way home. None when exact days settle the last stop: one there would cut it short.
+        self.last = range(2 if self.through and not (_one_day(self.days[-3]) and _one_day(self.days[-1])) else 1)
         self.round = (at[0], ",".join(sorted({*at[1].split(","), *at[-2].split(",")}))) \
             if self.legs[0] and self.legs[-1] and _near(at[1], at[-2]) else None
 
     def room(self, leave: date, back: date) -> int:
         """Nights there are for the stops."""
         return (back - leave).days - sum(self.later[:-1])
+
+    def windows(self, leave: date, back: date, last: int) -> list[tuple[int, int]] | None:
+        """The first and last day each flight can leave (as date.toordinal) for a trip between these two days, or None if it
+        can't be done. Every day in them is possible. `last`: nights in the first city on the way home."""
+        first, end = leave.toordinal(), back.toordinal()
+        out = [(d[0].toordinal(), d[1].toordinal()) if d else (first, end) for d in self.days]
+        out[0], out[-1] = (first, first), (end, end)
+        if self.through:
+            out[-2] = (end - self.later[-2] - last,) * 2
+        gaps = [a + b for a, b in zip(self.later, self.least, strict=False)]
+        for n, gap in enumerate(gaps):
+            out[n + 1] = max(out[n + 1][0], out[n][0] + gap), out[n + 1][1]
+        for n in range(len(gaps) - 1, -1, -1):
+            out[n] = out[n][0], min(out[n][1], out[n + 1][1] - gaps[n])
+        return out if all(a <= b for a, b in out) else None
 
 
 def orders(trip: TripConfig) -> list[tuple[int, ...]]:
@@ -158,10 +195,30 @@ def _ways(trip: TripConfig) -> list[_Way]:
     return [_Way(trip, o) for o in base + more]
 
 
-def _days(trip: TripConfig) -> list[tuple[date, date]]:
-    t = trip.tour
-    moves = [timedelta(days=k) for k in range(-t.flex_days, t.flex_days + 1)]
-    return [(t.leave + a, t.back + b) for a in moves for b in moves]
+def _every_day(days: Days) -> list[date]:
+    return [days[0] + timedelta(days=k) for k in range((days[1] - days[0]).days + 1)]
+
+
+class _Fit(NamedTuple):
+    """An order of the stops between two days, with the days each flight can leave."""
+    way: _Way
+    leave: date
+    back: date
+    windows: list[tuple[int, int]]
+
+
+def _fits(trip: TripConfig) -> Iterator[_Fit]:
+    """Everything that can be flown. The searches, the plans and their number all come from here, so they always agree."""
+    leaves, backs = _every_day(trip.tour.leaves), _every_day(trip.tour.backs)
+    for w in _ways(trip):
+        least = sum(w.least)
+        if w.room(leaves[0], backs[-1]) < least:  # checked first: many orders times many days take seconds
+            continue
+        for leave in leaves:
+            for back in backs:
+                for last in w.last if w.room(leave, back) >= least else ():
+                    if windows := w.windows(leave, back, last):
+                        yield _Fit(w, leave, back, windows)
 
 
 def nights_to_spend(trip: TripConfig) -> int:
@@ -176,102 +233,118 @@ def asked_nights(trip: TripConfig) -> int:
 def searches(trip: TripConfig, today: date | None = None, most: int | None = None) -> list[Hop]:
     """Every flight any plan could use, once each, without going through the plans. `most`: stop after one more than this."""
     found = set()
-    for w in _ways(trip):
-        for leave, back in _days(trip):
-            if (today and leave < today) or (spare := w.room(leave, back) - sum(w.least)) < 0:
-                continue
-            day = leave
-            for n, leg in enumerate(w.legs):
-                if n == len(w.legs) - 1:
-                    days = [back]
-                elif w.through and n == len(w.legs) - 2:  # on the day of the flight home, or the day before
-                    days = [back - timedelta(days=w.later[n] + k) for k in range(min(spare, 1) + 1)]
-                else:
-                    days = [day + timedelta(days=k) for k in range((spare if n else 0) + 1)]
-                for d in days if leg else ():
-                    found.add(Hop(d, *leg))
-                    if most is not None and len(found) > most:
-                        return sorted(found, key=_by_day)
-                if n < len(w.least):
-                    day += timedelta(days=w.later[n] + w.least[n])
-            if w.round:
-                found.add(Hop(leave, *w.round, back))
+    for w, leave, back, windows in _fits(trip):
+        if today and leave < today:
+            continue
+        for leg, (first, last) in zip(w.legs, windows, strict=True):
+            for d in range(first, last + 1) if leg else ():
+                found.add(Hop(date.fromordinal(d), *leg))
+                if most is not None and len(found) > most:
+                    return sorted(found, key=_by_day)
+        if w.round:
+            found.add(Hop(leave, *w.round, back))
     return sorted(found, key=_by_day)
 
 
-def _parts(w: _Way) -> int:
-    return len(w.order) - w.through
-
-
 def _count(trip: TripConfig) -> int:
-    """How many plans there are, without listing them."""
+    """How many plans there are, without listing them. Stops once there are too many."""
     n = 0
-    for w in _ways(trip):
-        for leave, back in _days(trip):
-            spare = w.room(leave, back) - sum(w.least)
-            n += sum(comb(spare - k + _parts(w) - 1, _parts(w) - 1) for k in range(w.through + 1) if spare >= k)
+    for w, _, _, windows in _fits(trip):
+        ways = {windows[0][0]: 1}  # ways to have each flight leave on each day
+        for (first, last), later, least in zip(windows[1:], w.later, w.least, strict=False):
+            ways = {d: sum(k for before, k in ways.items() if before + later + least <= d) for d in range(first, last + 1)}
+        n += sum(ways.values())
+        if n > MAX_PLANS:
+            break
     return n
+
+
+def outlook(trip: TripConfig) -> tuple[list[tuple[int, int]], list[date]]:
+    """For a trip that can be searched: the fewest and most nights at each stop, and the days of a chosen range that don't fit."""
+    t = trip.tour
+    nights: list[list[int]] = [[] for _ in t.places]
+    flown: dict[int, set[int]] = {}  # by the number of a flight, or -1 for the one home
+    for w, _, _, windows in _fits(trip):
+        for n, i in enumerate(w.order[:-1] if w.through else w.order):  # not the night in the first city on the way home
+            (first, last), (a, b) = windows[n], windows[n + 1]
+            nights[i] += max(w.least[n], a - last - w.later[n]), b - first - w.later[n]
+        for n in (n for n, leg in enumerate(w.legs) if leg and w.days[n]):
+            flown.setdefault(-1 if n == len(w.order) else n, set()).update(range(windows[n][0], windows[n][1] + 1))
+    chosen = {-1: t.backs, 0: t.leaves, **{n: p.days for n, p in enumerate(t.places) if p.days}}
+    left_out = {d for n, days in flown.items() for d in _every_day(chosen[n]) if d.toordinal() not in days}
+    return [(min(some), max(some)) for some in nights], sorted(left_out)
+
+
+def _city(airports: str) -> str:
+    return (at := place(airports))["city"] or at["code"]
+
+
+def _why_not(trip: TripConfig, w: _Way) -> str:
+    """Which stop the days chosen don't work for, when nothing fits."""
+    asked = asked_nights(trip)
+    if not any(p.days for p in trip.tour.places):
+        return f"you asked for {_nights(asked)}, but these dates leave room for {max(w.room(w.days[0][0], w.days[-1][1]), 0)}"
+    earliest = w.days[0][0]
+    for n, i in enumerate(w.order):
+        here, days = earliest + timedelta(days=w.later[n]), w.days[n + 1]
+        city, home = _city(trip.tour.places[i].place), n + 1 == len(w.order)
+        if days and (most := (days[1] - here).days) < w.least[n]:
+            if most >= 0:
+                return f"these days leave {_nights(most)} in {city}, and you asked for at least {w.least[n]}"
+            onward = "you leave for home" if home and not w.legs[-1] else "your flight home leaves" if home else \
+                f"your flight to {_city(trip.tour.places[w.order[n + 1]].place)} leaves"
+            return f"you’d reach {city} on {here:%a, %b} {here.day}, after {onward}"
+        earliest = max(here + timedelta(days=w.least[n]), days[0] if days else date.min)
+    return "these days can’t all fit with the nights you asked for"
 
 
 def problem(trip: TripConfig) -> str | None:
     """Why this list of stops can't be searched, in words for the form."""
     t = trip.tour
-    if not all(2000 <= d.year <= 2100 for d in (t.leave, t.back)) and (t.back - t.leave).days <= MAX_DAYS:
+    ranges = [(t.leave, t.leave_until), *((p.day, p.day_until) for p in t.places if p.day), (t.back, t.back_until)]
+    longest = (max(t.back, t.back_until or t.back) - t.leave).days
+    if not all(2000 <= d.year <= 2100 for days in ranges for d in days if d) and longest <= MAX_DAYS:
         return "check the year you leave and fly home"
-    if t.back <= t.leave:
-        return "you fly home before you leave"
-    if (t.back - t.leave).days > MAX_DAYS:  # also a year that is still being typed, such as 0203
+    if longest > MAX_DAYS:  # also a year that is still being typed, such as 0203
         return "a trip can be at most a year long"
+    if any(until and until < day for day, until in ranges):
+        return "a range of days ends before it starts"
+    if any((last - first).days >= MAX_RANGE for first, last in (t.leaves, t.backs, *(p.days for p in t.places if p.days))):
+        return f"a flight can have at most {MAX_RANGE} days to choose from"
+    if t.backs[1] <= t.leaves[0] or not t.back_until and not t.leave_until and t.back <= t.leave:
+        return "you fly home before you leave"
     if not (ways := _ways(trip)):
         same = any(_near(a.place, b.place) for a, b in pairwise(t.places))
         return "two stops in a row are the same city" if same else \
             "your trip starts or ends with a stop in the city you leave from. Remove that stop"
-    room = max(w.room(leave, back) for w in ways for leave, back in _days(trip))
-    if (asked := asked_nights(trip)) > room:
-        return f"you asked for {_nights(asked)}, but these dates leave room for {max(room, 0)}"
+    if not any(True for _ in _fits(trip)):
+        return _why_not(trip, max(ways, key=lambda w: w.room(t.leave, t.back)))
     if len(searches(trip, most=MAX_SEARCHES)) > MAX_SEARCHES:
         return (f"this takes more than the {MAX_SEARCHES} searches allowed at once. "
-                "Ask for more nights in each place, keep the order fixed, or keep the days you leave and return fixed")
+                "Ask for more nights in each place, keep the order fixed, or choose fewer days for each flight")
     if _count(trip) > MAX_PLANS:
-        return "there are too many ways to spend these nights. Ask for more nights in each place, or keep the order fixed"
+        return ("there are too many ways to spend these nights. Ask for more nights in each place, keep the order fixed, "
+                "or choose fewer days for each flight")
     return None
 
 
-def _splits(n: int, parts: int) -> Iterator[tuple[int, ...]]:
-    if parts == 1:
-        yield (n,)
-        return
-    for first in range(n + 1):
-        for rest in _splits(n - first, parts - 1):
-            yield (first, *rest)
-
-
 Leg = tuple[date, Hop | None, int]  # the day, the flight to search unless there is none, and how many days later it lands
-
-
-def _hops(w: _Way, plan: Plan) -> list[Leg]:
-    day, out = plan.leave, []
-    for n, leg in enumerate(w.legs):
-        out.append((day, Hop(day, *leg) if leg else None, w.later[n]))
-        if n < len(plan.nights):
-            day += timedelta(days=w.later[n] + plan.nights[n])
-    return out
 
 
 def _listed(trip: TripConfig) -> dict[Plan, tuple[list[Leg], Hop | None]]:
     """Every order of the stops with every way to spend the spare nights, on each of the days it could start and end:
     its flights, and the round trip that could replace the first and last."""
     out = {}
-    for w in _ways(trip):
-        for leave, back in _days(trip):
-            spare = w.room(leave, back) - sum(w.least)
-            for last in range(w.through + 1):  # nights in the first city on the way home
-                if spare < last:
-                    continue
-                for extra in _splits(spare - last, _parts(w)):
-                    extra = (*extra, last) if w.through else extra
-                    p = Plan(w.order, tuple(a + b for a, b in zip(w.least, extra, strict=True)), leave, back)
-                    out[p] = _hops(w, p), Hop(leave, *w.round, back) if w.round else None
+    for w, leave, back, windows in _fits(trip):
+        legs = [{d: (day := date.fromordinal(d), Hop(day, *leg) if leg else None, later) for d in range(first, last + 1)}
+                for leg, later, (first, last) in zip(w.legs, w.later, windows, strict=True)]
+        chains = [(windows[0][0],)]
+        for (first, last), later, least in zip(windows[1:], w.later, w.least, strict=False):
+            chains = [(*c, d) for c in chains for d in range(max(first, c[-1] + later + least), last + 1)]
+        both = Hop(leave, *w.round, back) if w.round else None
+        for c in chains:
+            p = Plan(w.order, tuple(b - a - later for (a, b), later in zip(pairwise(c), w.later, strict=False)), leave, back)
+            out[p] = [leg[d] for leg, d in zip(legs, c, strict=True)], both
     return out
 
 
@@ -279,11 +352,11 @@ def plans(trip: TripConfig) -> list[Plan]:
     return list(_listed(trip))
 
 
-def paid_choices(trip: TripConfig, today: date) -> tuple[list[set[Hop]], set[Hop]]:
+def paid_choices(trip: TripConfig, today: date, first: set[Hop] = frozenset()) -> tuple[list[set[Hop]], set[Hop]]:
     """What a limited run should pay for first: the one-way flights of each plan. Then what may find it cheaper: round trips,
-    and going home through the first city."""
+    and going home through the first city. `first`: flights to search before others, such as a watched plan's."""
     choices = [{h for _, h, _ in legs if h} for p, (legs, _) in _listed(trip).items() if not p.through and p.leave >= today]
-    choices = [c for c in choices if c]
+    choices = sorted((c for c in choices if c), key=lambda c: len(first - c))
     return choices, set(searches(trip, today)) - set().union(*choices)
 
 
@@ -398,6 +471,7 @@ class TourPrices:
         self.now = self.runs[-1] if self.runs else None
         self._options: dict[tuple[int, bool], dict[Hop, list[Flight]]] = {}
         self._judged: dict[str, Evaluation] = {}
+        self._nights: dict[tuple[int, ...], list[int]] = {}
 
     def _load(self, s: Store, recent: int | None) -> list[Found]:
         ids = json.dumps(sorted(s.runs_for(self.trip))[-recent if recent else None:])
@@ -453,14 +527,17 @@ class TourPrices:
     def _times(self, it: Itinerary) -> LegPrefs:
         """When this flight may leave and land. Going by its airports and day, not its place in the plan: the order can change,
         and a trip can pass through home halfway."""
-        t, homes, day = self.trip.tour, self.trip.origins, it.depart.date()
-        if it.origin in homes and day in self._leave_or_back[0]:
+        t, homes, day, (first, last) = self.trip.tour, self.trip.origins, it.depart.date(), self._ends
+        if it.origin in homes and t.leaves[0] <= day <= t.leaves[1] and it.destination in first:
             return t.there
-        return t.home if it.destination in homes and day in self._leave_or_back[1] else t.between
+        return t.home if it.destination in homes and t.backs[0] <= day <= t.backs[1] and it.origin in last else t.between
 
     @cached_property
-    def _leave_or_back(self) -> tuple[set[date], ...]:
-        return tuple(set(days) for days in zip(*_days(self.trip), strict=True))
+    def _ends(self) -> tuple[set[str], set[str]]:
+        """The airports a trip can fly to first, and home from."""
+        ways = _ways(self.trip)
+        round_trip = {c for w in ways if w.round for c in w.round[1].split(",")}
+        return tuple(round_trip | {c for w in ways if w.legs[n] for c in w.legs[n][side].split(",")} for n, side in ((0, 1), (-1, 0)))
 
     def _judge(self, o: CashOffer, check: dict | None) -> Flight:
         price = o.price
@@ -483,12 +560,17 @@ class TourPrices:
         return Flight(e, price, e.passes)
 
     @cached_property
-    def _every(self) -> dict[Plan, tuple[list[Leg], Hop | None]]:
+    def every(self) -> dict[Plan, tuple[list[Leg], Hop | None]]:
         return _listed(self.trip)
+
+    def _least(self, order: tuple[int, ...]) -> list[int]:
+        if order not in self._nights:
+            self._nights[order] = least_nights(self.trip, order)
+        return self._nights[order]
 
     def _open(self, day: date) -> list[Plan]:
         """Plans that could still be flown on that day, or all of them once none could."""
-        return [p for p in self._every if p.leave >= day] or list(self._every)
+        return [p for p in self.every if p.leave >= day] or list(self.every)
 
     @cached_property
     def plans(self) -> list[Plan]:
@@ -496,12 +578,12 @@ class TourPrices:
 
     def legs(self, plan: Plan) -> tuple[list[Leg], Hop | None]:
         """Its flights, and the round trip that could replace the first and last."""
-        return self._every[plan]
+        return self.every[plan]
 
     def choose(self, run: Found | None, plan: Plan, picks: set[str] = frozenset(), checked: bool = True) -> Chosen:
         """The cheapest flights for a plan. A picked flight is kept even if it breaks a rule or a connection."""
         known = self.options(run, checked) if run else {}
-        (legs, both), options = self._every[plan], []
+        (legs, both), options = self.every[plan], []
         for _, h, _ in legs:
             some = known.get(h, []) if h else []
             options.append(picks and [f for f in some if f.offer.key in picks][:1] or [f for f in some if f.fits])
@@ -514,9 +596,7 @@ class TourPrices:
         ways = ways if picked else [*alone, *ways]
         # A price an airline confirmed isn't replaced by a cheaper one nobody has, which would hide what the check found.
         sure = [w for w in ways if any(f.confirmed for f in w[0]) and any(f.confirmed for f in w[-1])]
-        nights = [self.trip.tour.places[i].nights for i in plan.order]
-        if plan.through:
-            nights[-1] = 0
+        nights = self._least(plan.order)
         for short, least in ((False, nights), (True, [0] * len(nights))):
             for some in ([sure] if sure else []) + [ways]:
                 if found := [got for w in some if (got := self._cheapest(least, legs, w))]:
@@ -554,7 +634,7 @@ class TourPrices:
             return None
         lowest = {h: next((f.price for f in fs if f.fits), None) for h, fs in self.options(run, checked).items()}
         bounds, every = [], self._open(day) if day else self.plans
-        for n, (legs, both) in enumerate(self._every[p] for p in every):
+        for n, (legs, both) in enumerate(self.every[p] for p in every):
             prices = [lowest.get(h) if h else 0 for _, h, _ in legs]
             ends = [e for e in (None if None in (prices[0], prices[-1]) else prices[0] + prices[-1], lowest.get(both)) if e is not None]
             if ends and None not in prices[1:-1]:
@@ -575,7 +655,7 @@ class TourPrices:
         found, plans = self.options(run, checked=False), self._open(date.fromisoformat(run.at[:10]))
 
         def missing(plan: Plan) -> bool:
-            legs, both = self._every[plan]
+            legs, both = self.every[plan]
             ends = {0, len(legs) - 1} if found.get(both) else set()  # a round trip has these two flights
             return any(h and n not in ends and run.state(h, found.get(h, [])) == "empty" for n, (_, h, _) in enumerate(legs))
         return all(map(missing, plans))

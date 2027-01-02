@@ -53,9 +53,10 @@ export type FlexPlan = {
 export type Estimates = { at: string; failed: number; origin: string | null; destination: string | null; prices: (FlexTrip & { price: number | null; days_off: DaysOff })[] };
 /** The fewest and most days off a trip takes, before its flights are known. Null one way. */
 export type DaysOff = [number, number] | null;
-export type TourPlace = { place: string; nights: number; by: "fly" | "own"; overnight: boolean };
-/** The days the flights from and to home leave, which can move by `flex_days`. Nights are the least wanted. */
-export type Tour = { leave: string; back: string; flex_days: number; places: TourPlace[]; any_order: boolean; home_by: "fly" | "own";
+export type TourPlace = { place: string; nights: number; by: "fly" | "own"; overnight: boolean;
+  day?: string | null; day_until?: string | null };  // when the flight here leaves: a day, or the first and last of a range. Missing: any day that fits
+/** The days the flights from and to home leave, which can move by `flex_days`, or run to the `until` days. Nights are the least wanted. */
+export type Tour = { leave: string; back: string; flex_days: number; places: TourPlace[]; any_order: boolean; home_by: "fly" | "own"; leave_until?: string | null; back_until?: string | null;
   there?: LegPrefs; between?: LegPrefs; home?: LegPrefs };  // when flights from home, between stops and home may leave and land. Missing: any time
 
 export type Watch = { label: string; out_date: string; out_flights: string[]; ret_date: string | null; ret_flights: string[] };
@@ -181,7 +182,8 @@ export type Verification = {
   tickets: { flights: string[]; found: boolean; chosen: FareQuote | null; quotes: FareQuote[] }[];
 };
 /** What the form's stops would search (POST /api/tour-plan). `problem`: why they can't be. */
-export type TourPlan = { searches: number | null; paid: number | null; plans: number | null; nights: number; spare: number; problem: string | null };
+export type TourPlan = { searches: number | null; paid: number | null; plans: number | null; nights: number; spare: number; problem: string | null;
+  stays: [number, number][] | null; left_out: string[] };  // the fewest and most nights at each stop, and the days chosen that don't fit
 /** `through`: only on the way home, to use a round trip from the first city. */
 export type TourStay = { place: Place; nights: number; asked: number; through: boolean };
 export type TourOption = Offer & { search_price: number; fits: boolean };
@@ -191,12 +193,21 @@ export type TourFlight = {
   options: TourOption[]; side: 0 | 1;  // a round trip among them is one ticket for the first and last flight: `side` is which of its two this is
   state: "ok" | "none" | "empty" | "failed" | "limited" | "new" | "own";  // own: the traveler gets there without a searched flight
 };
+/** The plan someone watches. `first`: the first total the airlines confirmed since. `plan` and `picks` (a flight for each leg) show it. */
+export type TourWatch = {
+  since: string; price: number | null; confirmed: boolean; first: number | null; left: boolean; conflict: boolean; checks: number;
+  plan: string | null; picks: (string | null)[]; stops: TourStay[]; leave: string; back: string;
+  tickets: { from: string; to: string; day: string; state: TourFlight["state"] | "left_out" }[];  // left_out: the trip no longer searches it
+};
+/** A plan as it is on the page, to confirm or watch it. */
+export type PickedPlan = { plan: string; tickets: string[] };
 /** A trip with several stops: its cheapest plans, and the flights of one of them. A price is null when any flight in it is unknown. */
 export type TourView = {
+  watch: TourWatch | null; run_checks: number | null;  // paid checks to confirm the cheapest plan and the watched one
   run: { id: number; started_at: string } | null; confirmable: boolean; n_plans: number; n_priced: number; n_short: number; highest: number | null;
   searches: { total: number; failed: number; limited: number; missing: number };
   plans: { id: string; price: number; leave: string; back: string; stops: TourStay[] }[];
-  chosen: { id: string; price: number | null; leave: string; back: string; conflict: boolean; saves_through: number | null; stays: TourStay[]; flights: TourFlight[] };
+  chosen: { id: string; watched: boolean; price: number | null; leave: string; back: string; conflict: boolean; saves_through: number | null; stays: TourStay[]; flights: TourFlight[] };
 };
 export type Results = {
   run: { id: number; started_at: string; finished_at: string } | null;
@@ -246,7 +257,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-export const startJob = (trip: string, kind: "search" | "verify" | "track", extra: { verify_top?: number; max_calls?: number } = {}) =>
+export const startJob = (trip: string, kind: "search" | "verify" | "track", extra: { verify_top?: number; max_calls?: number; selection?: PickedPlan } = {}) =>
   api<Job>(`/api/trips/${encodeURIComponent(trip)}/jobs`, { method: "POST", body: JSON.stringify({ kind, ...extra }) });
 
 export async function waitForJob(id: number, onUpdate?: (j: Job) => void): Promise<Job> {

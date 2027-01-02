@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 from copy import deepcopy
-from datetime import date, time
+from datetime import date, time, timedelta
 from math import isfinite
 from typing import Any, Literal
 
@@ -35,15 +35,24 @@ FIELDS = {
     "destination": "arrival airports, same form. Several cities are fine (\"LIS,OPO,FAO\") when any of them would do for one trip",
     "tour": "only ever null: turns a trip with several stops back into one stay. Set `destination` too",
     "tour.places": "several stops: every city in order, without home, 2 to 6 of them: "
-                   "[{\"place\": \"DEN\", \"nights\": 3, \"by\": \"fly\", \"overnight\": false}]. "
+                   "[{\"place\": \"DEN\", \"nights\": 3, \"by\": \"fly\", \"overnight\": false, \"day\": null, \"day_until\": null}]. "
                    "place: the airports of that one city. nights: at least this many there, 0-60. "
                    "by: how they arrive at this stop, from the stop before it. For the first stop that is the trip from home. "
                    "\"fly\" finds a flight, \"own\" means they get there themselves (train, car, a ticket they have). "
-                   "overnight: only with \"own\", true when they arrive the next day",
-    "tour.leave": "several stops: the day they leave home, YYYY-MM-DD",
-    "tour.back": "several stops: the day they leave the last stop for home, YYYY-MM-DD",
-    "tour.flex_days": "several stops: both of those days can be this many days earlier or later: 0, 1 or 2",
-    "tour.any_order": "several stops: true/false: the stops can be in any order, whichever is cheapest",
+                   "overnight: only with \"own\", true when they arrive the next day. "
+                   "day: the day the flight to this stop leaves, YYYY-MM-DD, when they name one; null = any day that fits. "
+                   "day_until: the last day it may leave, when `day` is the first of a range; null = exactly `day`. "
+                   "Not for the first stop, whose flight leaves on tour.leave, nor with \"own\"",
+    "tour.leave": "several stops: the day they leave home, or the first day they could, YYYY-MM-DD",
+    "tour.leave_until": "several stops: the last day they could leave home, or null = exactly tour.leave. Send it along when you "
+                        "change tour.leave and it is set",
+    "tour.back": "several stops: the day they leave the last stop for home, or the first day they could, YYYY-MM-DD",
+    "tour.back_until": "several stops: the last day they could leave the last stop, or null = exactly tour.back. Send it along when "
+                       "you change tour.back and it is set",
+    "tour.flex_days": "several stops: both of those days can be this many days earlier or later: 0, 1 or 2. "
+                      "Leave it out when you set leave_until or back_until: the flight you don't mention then keeps its days",
+    "tour.any_order": "several stops: true/false: the stops can be in any order, whichever is cheapest. Only while no "
+                      "stop has a `day`",
     "tour.home_by": "several stops: \"fly\" finds a flight home, \"own\" means they get home themselves",
     "tour.there.depart_between": "several stops: when flights from home may leave, airport-local: {\"start\": \"17:00\", \"end\": null}; "
                                  "either end may be null; null = any time",
@@ -153,6 +162,9 @@ leave some spare, and say so. If they give the nights but not the day home, add 
 them up, with a day for each overnight flight.
 - If they must be somewhere on certain days, such as for a wedding, choose the nights of every stop so that they add up to the \
 whole trip with none to spare and that stop falls on those days. Spare nights could move it.
+- When they name the day of a flight between two stops ("Lisbon to Madrid on May 11", "between the 10th and the 12th"), put it in \
+`day` and `day_until` of the stop it goes to. Keep the days already there when you send the list again. Exact days on both sides of \
+a stop settle its nights.
 - If what they ask for doesn't fit, such as too many nights for their days or too many searches, still fill in the closest that \
 does, say what you left out, and ask which should give.
 - A trip with several stops can do nothing outside its `tour` fields. If they ask for something it can't, say so and keep the \
@@ -171,6 +183,15 @@ When that allows more trips than can be searched in full, the form offers price 
 best value ones are searched. So never ask them to narrow the dates down for that reason.
 - Turn on automatic searches only if they ask for them.
 - If they ask about the form, answer from the field guide below. Often there is nothing to change; then return no changes.
+- How the days look in the form, for several stops: every flight has a button with a calendar on it, above the stop it goes to, \
+and the flight home has one above home. One day picked is an exact day; two are a range, and the cheapest day in it wins. Flights \
+between stops can also stay on "Any day that fits". When they ask how to set a day, describe that button, never a field or an entry.
+- Whether a search costs anything depends on the person, so never call one free or paid. The button on the trip's page that \
+starts it shows what it uses first. Confirming prices with the airlines always uses paid checks.
+- After a search they can look at any plan on the trip's page and change its flights. There they can confirm the plan they are \
+looking at, and watch one plan with the button "Watch this plan". Automatic searches then confirm the watched plan first, when price \
+checks are on, and alert them when its confirmed total drops. Deal alerts still follow the cheapest plan. You can't do any of this \
+for them from the form.
 - They may ask anything else about the trip, such as when to go or which airport is closer. Answer briefly from general \
 knowledge, say when you aren't sure, and change fields only if they ask you to.
 - How flights are ranked, for the kind of trip they have: one stay goes by value, lowest first: price + PTO days used x the PTO \
@@ -330,7 +351,7 @@ def _check_tour(part: str, value: Any) -> Any:
             if rule.endswith("_between"):
                 _check_window(value)
             return value
-        value = t.model_dump(mode="json")[part]
+        value = t.model_dump(mode="json").get(part)  # left out while it isn't set
     except ValidationError as e:
         raise ValueError(f"{'.'.join(map(str, e.errors()[0]['loc'][1:]))} {e.errors()[0]['msg']}".strip()) from None
     if part == "places" and not all(re.fullmatch(r"[A-Z]{3}(,[A-Z]{3})*", p["place"]) for p in value):
@@ -352,7 +373,7 @@ def _tour_trip(form: dict[str, Any]) -> TripConfig | None:
 def _tour_problem(form: dict[str, Any], today: date) -> str | None:
     if not (trip := _tour_trip(form)):
         return None
-    if (trip.tour.leave - today).days + trip.tour.flex_days < 0:
+    if ((trip.tour.leave_until or trip.tour.leave) - today).days + trip.tour.flex_days < 0:
         return "the day they leave is in the past"
     return tour.problem(trip)
 
@@ -381,6 +402,48 @@ def _flights_left_out(now: dict[str, Any] | None, after: dict[str, Any]) -> list
                 "tour.home_by": bool(t) and t.get("home_by") == "own"}
     before = own(now)
     return [f for f, is_own in own(after).items() if is_own and not before[f]]
+
+
+def _days_lost(now: dict[str, Any] | None, after: dict[str, Any]) -> list[str]:
+    """Stops whose flight had its own day and now has none, though it is still flown. The model drops one now and then to make
+    something else fit."""
+    dated = {p["place"] for p in (now or {}).get("places", []) if p.get("day")}
+    return [p["place"] for p in after["places"][1:] if p["place"] in dated and not p.get("day") and p.get("by") != "own"]
+
+
+def _old_last_days(now: dict[str, Any] | None, changes: dict[str, Any]) -> list[str]:
+    """Flights from or to home that get a new first day and would quietly keep the last day of their old range."""
+    return [] if changes.get("tour.flex_days") else [
+        part for part in ("leave", "back") if (now or {}).get(f"{part}_until") and f"tour.{part}_until" not in changes
+        and changes.get(f"tour.{part}", now[part]) != now[part]]
+
+
+def _one_kind_of_range(after: dict[str, Any], changes: dict[str, Any]) -> list[str]:
+    """Days either side and a range never add up, as in the form: a range set here keeps the days the other flight could
+    leave, and days either side count from the middle of a range. Returns the fields this changes."""
+    flex, ends = after.get("flex_days"), ("leave_until", "back_until")
+    if not flex or not any(after.get(f) for f in ends):
+        return []
+    try:
+        days = {p: (date.fromisoformat(after[p]), date.fromisoformat(after.get(f"{p}_until") or after[p])) for p in ("leave", "back")}
+    except (KeyError, TypeError, ValueError):
+        return []  # a day that isn't filled in yet
+    new: dict[str, Any] = {}
+    if changes.get("tour.flex_days") and not any(changes.get(f"tour.{f}") for f in ends):
+        for p, (first, last) in days.items():
+            new |= {p: (first + (last - first) // 2).isoformat(), f"{p}_until": None}
+    else:
+        new["flex_days"] = 0
+        for p, (first, last) in days.items():
+            if f"tour.{p}" not in changes or f"tour.{p}_until" not in changes:
+                first -= timedelta(days=flex)
+            if f"tour.{p}_until" not in changes:
+                last += timedelta(days=flex)
+            new |= {p: first.isoformat(), f"{p}_until": last.isoformat() if last != first else None}
+    new = {f: v for f, v in new.items() if after.get(f) != v}
+    after.update(new)
+    changes.update({f"tour.{f}": v for f, v in new.items()})
+    return [f"tour.{f}" for f in new]
 
 
 def _review_tour(changes: dict[str, Any], rejected: list[dict[str, str]], form: dict[str, Any], today: date, final: bool) -> None:
@@ -413,10 +476,24 @@ def _review_tour(changes: dict[str, Any], rejected: list[dict[str, str]], form: 
     if not final and (gone := _flights_left_out(now, after)):
         return reject(gone, "this means they get there without a flight, so no flight from or to home would be searched. Use \"fly\" "
                             "unless they said they don't need that flight. If they did, send it again and say so in the reply")
+    if after.get("any_order") and any(p.get("day") for p in after["places"]):  # as in the form, where one turns the other off
+        if changes.get("tour.any_order") and not final:
+            return reject(["tour.any_order"], "a flight between stops has its own day, so the order is fixed. "
+                                               "Clear `day` in tour.places first")
+        after["any_order"] = changes["tour.any_order"] = False
+        parts = [*dict.fromkeys([*parts, "tour.any_order"])]
+    stale = _old_last_days(now, changes)
+    parts = [*dict.fromkeys([*parts, *_one_kind_of_range(after, changes)])]
     if (parts or "origin" in changes) and not final:
         whole = {"origin": changes.get("origin", form.get("origin")), "tour": after}
-        if why := _tour_problem(whole, today):
-            return reject(parts or ["origin"], why + _what_fits(whole, today))
+        whys = [why + _what_fits(whole, today)] if (why := _tour_problem(whole, today)) else []
+        if "tour.places" in parts and not changes.get("tour.any_order") and (lost := _days_lost(now, after)):
+            whys.append(f"the flight to {' and '.join(lost)} would lose its day. Keep it unless they asked for that or nothing else "
+                        "fits. If so, send it again and say so in the reply")
+        whys += [f"tour.{p}_until is still {now[f'{p}_until']}, from the days before. Send it too: null for exactly tour.{p}, or the "
+                 "last day they can leave" for p in stale]
+        if whys:
+            return reject(parts or ["origin"], ". Also, ".join(whys))
     if not now:
         for f in parts:
             del changes[f]
@@ -601,7 +678,12 @@ def _tour_facts(form: dict[str, Any], today: date) -> tuple[str, list[str]]:
         return "Flights this form would search: unknown until it is filled in", gaps
     if why := _tour_problem(form, today):
         return f"This form can't be searched or saved: {why}", gaps
-    total = tour.nights_to_spend(trip)
+    t, total = trip.tour, tour.nights_to_spend(trip)
+    if t.leave_until or t.back_until or any(p.day for p in t.places):
+        stays, left_out = tour.outlook(trip)
+        nights = ", ".join(f"{p.place} {a if a == b else f'{a} to {b}'}" for p, (a, b) in zip(t.places, stays, strict=True))
+        unused = f" Chosen days that can't fit: {', '.join(map(str, left_out))}." if left_out else ""
+        return f"Nights possible at each stop: {nights}.{unused} Searches needed: {len(tour.searches(trip, today))}", gaps
     return (f"Leaves {trip.tour.leave:%a %Y-%m-%d}, starts home {trip.tour.back:%a %Y-%m-%d}: {total} nights for the stops, "
             f"{total - tour.asked_nights(trip)} of them spare. Searches needed: {len(tour.searches(trip, today))}"), gaps
 

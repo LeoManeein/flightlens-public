@@ -209,6 +209,9 @@ class WatchedOption(_Model):
     ret_flights: list[str] = Field(default_factory=list)
 
 
+Days = tuple[date, date]  # the first and last day a flight may leave; the same day twice when it is exact
+
+
 class TourPlace(_Model):
     """One stop of a trip with several."""
 
@@ -216,6 +219,12 @@ class TourPlace(_Model):
     nights: int = Field(ge=0, le=60)    # at least
     by: Literal["fly", "own"] = "fly"   # how to get here from the stop before: search a flight, or not at all
     overnight: bool = False             # only with "own": arrives the next day
+    day: date | None = None             # the day the flight here leaves. None: any day that fits. The first stop uses `leave`
+    day_until: date | None = None       # the last day it may leave, when `day` is the first of a range
+
+    @property
+    def days(self) -> Days | None:
+        return (self.day, self.day_until or self.day) if self.day else None
 
     @field_validator("place")
     @classmethod
@@ -224,6 +233,17 @@ class TourPlace(_Model):
             raise ValueError("choose a city or airport for every stop")
         return ",".join(codes)
 
+    @model_validator(mode="after")
+    def _days_of_a_flight(self) -> TourPlace:
+        if self.by == "own" or not self.day:
+            self.day = self.day_until = None
+        return self
+
+    @model_serializer(mode="wrap")
+    def _days_only_when_set(self, handler):
+        """As in TourConfig: what isn't used is left out, so a version from before it can still read the trip."""
+        return {k: v for k, v in handler(self).items() if k not in ("day", "day_until") or v is not None}
+
 
 class TourConfig(_Model):
     """Several stops in a row, from home and back. Spare nights go where the flights are cheapest. See tour.py."""
@@ -231,6 +251,8 @@ class TourConfig(_Model):
     leave: date
     back: date                # the day the flight home leaves
     flex_days: int = Field(default=0, ge=0, le=2)  # both can be this many days earlier or later
+    leave_until: date | None = None  # the last day to leave, when `leave` is the first of a range
+    back_until: date | None = None   # the same for the flight home
     places: list[TourPlace] = Field(min_length=2, max_length=6)
     any_order: bool = False
     home_by: Literal["fly", "own"] = "fly"  # own: no flight home is searched
@@ -238,10 +260,29 @@ class TourConfig(_Model):
     between: LegPrefs = Field(default_factory=LegPrefs)  # flights from stop to stop
     home: LegPrefs = Field(default_factory=LegPrefs)     # flights that come home
 
+    @model_validator(mode="after")
+    def _days_keep_the_order(self) -> TourConfig:
+        self.places[0].day = self.places[0].day_until = None
+        if any(p.day for p in self.places):  # a day belongs to one flight, and in another order that flight is gone
+            self.any_order = False
+        return self
+
+    @property
+    def leaves(self) -> Days:
+        """The first and last day to leave home."""
+        return self.leave - timedelta(days=self.flex_days), (self.leave_until or self.leave) + timedelta(days=self.flex_days)
+
+    @property
+    def backs(self) -> Days:
+        """The first and last day to leave the last stop."""
+        return self.back - timedelta(days=self.flex_days), (self.back_until or self.back) + timedelta(days=self.flex_days)
+
     @model_serializer(mode="wrap")
-    def _times_only_when_set(self, handler):
-        """Without limits the times are left out, so a version from before them can still read the trip after a rollback."""
-        return {k: v for k, v in handler(self).items() if k not in ("there", "between", "home") or getattr(self, k) != LegPrefs()}
+    def _only_what_is_set(self, handler):
+        """Without limits the times are left out, and so are the ends of ranges: a version from before them can still read the
+        trip after a rollback."""
+        return {k: v for k, v in handler(self).items() if (k not in ("there", "between", "home") or getattr(self, k) != LegPrefs())
+                and (k not in ("leave_until", "back_until") or v is not None)}
 
 
 NAME_MAX = 80  # for new names (web/api.py, assistant.py). Not checked here, so trips saved with longer ones still load

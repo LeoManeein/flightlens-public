@@ -5,10 +5,10 @@ import { Button } from "@/components/kit";
 import { AIRLINE_NAMES, airlineCode, airlineName } from "@/lib/airlines";
 import { clock, day } from "@/lib/format";
 
-export function Check({ checked, onChange, hint, children }: { checked: boolean; onChange: (on: boolean) => void; hint?: string; children: React.ReactNode }) {
+export function Check({ checked, disabled, onChange, hint, children }: { checked: boolean; disabled?: boolean; onChange: (on: boolean) => void; hint?: string; children: React.ReactNode }) {
   return (
     <label className="check">
-      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      <input type="checkbox" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
       <span>{children}{hint && <span className="hint block !mt-0.5">{hint}</span>}</span>
     </label>
   );

@@ -20,6 +20,7 @@ from playwright.sync_api import Page, expect
 from seed import ROOT, seed
 
 DESKTOP, PHONE = {"width": 1280, "height": 900}, {"width": 390, "height": 844}
+SOON = (date.today().replace(day=1) + timedelta(70)).replace(day=6)
 WIDTHS = pytest.mark.parametrize("size", [DESKTOP, PHONE], ids=["desktop", "phone"])
 
 
@@ -261,13 +262,13 @@ def test_a_trip_with_several_stops(page, size):
     page.get_by_role("button", name="Add a stop").click()
     page.get_by_role("combobox", name="Stop 2", exact=True).fill("Seattle")
     page.get_by_role("option", name="Seattle").first.click()
-    page.get_by_label("Leave", exact=True).fill("2038-03-06")
-    page.get_by_label("Fly home", exact=True).fill("2038-03-10")
+    pick_days(page, "Boston to Denver", SOON)
+    pick_days(page, "Seattle to Boston", SOON + timedelta(4))
     page.get_by_label("Trip name").fill(name)
     expect(page.get_by_text("You asked for 6 nights, but these dates leave room for 4.")).to_be_visible()
     save = page.get_by_role("button", name="Save trip")
     expect(save).to_be_disabled()
-    page.get_by_label("Fly home", exact=True).fill("2038-03-14")
+    pick_days(page, "Seattle to Boston", SOON + timedelta(8))
     expect(page.get_by_text("5 free searches, comparing 3 plans.")).to_be_visible()
     expect(page.get_by_text("2 nights can go wherever the flights are cheapest")).to_be_visible()
     fits(page)
@@ -282,6 +283,81 @@ def test_a_trip_with_several_stops(page, size):
         page.get_by_role("button", name=f"Remove {stop}").click()
     expect(page.get_by_role("combobox", name="To", exact=True)).to_have_value("DEN")
     expect(page.get_by_role("combobox", name="From", exact=True)).to_have_value("BOS")
+
+
+def pick_days(page, route: str, *days: date) -> None:
+    """One day for a flight, or the two ends of a range, from its calendar."""
+    page.get_by_role("button", name=f"Day to fly from {route}").click()
+    calendar = page.get_by_role("dialog", name=f"Days to fly from {route}")
+    for d in days:
+        while not calendar.get_by_text(f"{d:%B %Y}", exact=True).is_visible():
+            calendar.get_by_role("button", name="Month after").click()
+        calendar.get_by_role("button", name=re.compile(rf"^{d:%a, %b} {d.day}\b")).click()
+    calendar.get_by_role("button", name="Done").click()
+    expect(calendar).to_be_hidden()
+
+
+@WIDTHS
+def test_each_flight_of_several_stops_has_an_exact_day_a_range_or_any_day(page, size):
+    page.set_viewport_size(size)
+    saved = []
+    page.goto("/edit?name=west-coast")
+    form, save = page.locator(".form"), page.get_by_role("button", name="Save trip")
+    there, middle, onward, home = (page.get_by_role("button", name=f"Day to fly from {r}") for r in (
+        "Boston to Denver", "Denver to Seattle", "Seattle to Los Angeles", "Los Angeles to Boston"))
+    expect(there).to_have_text("Sat, Mar 6")
+    expect(middle).to_have_text("Any day that fits")
+    order, nights = page.get_by_role("checkbox", name=re.compile("in any order")), page.get_by_role("group", name="Nights in Denver")
+    order.check()
+
+    middle.click()  # the keyboard: into the calendar, four days on, and out again
+    calendar = page.get_by_role("dialog")
+    expect(calendar.get_by_role("button", name=re.compile("^Sat, Mar 6, another flight"))).to_be_focused()
+    fits(page)
+    for key in ("ArrowDown", "ArrowLeft", "ArrowLeft", "ArrowLeft", "Enter"):
+        page.keyboard.press(key)
+    expect(calendar).to_contain_text("Exactly Mar 10")
+    expect(middle).to_have_text("Wed, Mar 10")
+    page.keyboard.press("Escape")
+    expect(calendar).to_be_hidden()
+    expect(middle).to_be_focused()
+    expect(nights).to_contain_text("4 nights from your dates")
+    expect(order).to_be_disabled()
+    expect(order).not_to_be_checked()
+    expect(form).to_contain_text("Off while Denver to Seattle has its own day")
+    expect(save).to_be_enabled()
+
+    pick_days(page, "Denver to Seattle", date(2038, 3, 12))
+    expect(page.get_by_role("alert").filter(has_text="night")).to_contain_text("leave 1 night in Los Angeles, and you asked for at least 3")
+    expect(save).to_be_disabled()
+
+    pick_days(page, "Denver to Seattle", date(2038, 3, 8), date(2038, 3, 10))
+    expect(middle).to_have_text("Mon, Mar 8 to Wed, Mar 10")
+    expect(form).to_contain_text("3 to 4 nights in Denver, 3 to 4 nights in Seattle and 3 to 4 nights in Los Angeles.")
+    expect(form).to_contain_text("Mon, Mar 8 doesn’t fit, so it isn’t searched.")
+    pick_days(page, "Seattle to Los Angeles", date(2038, 3, 13))
+    expect(save).to_be_enabled()
+    fits(page)
+    middle.click()
+    calendar.get_by_role("button", name="Any day", exact=True).click()
+    page.get_by_role("heading", name="The days you leave and fly home").click()  # anywhere else closes it
+    expect(calendar).to_be_hidden()
+    expect(middle).to_have_text("Any day that fits")
+
+    flex = page.get_by_role("group", name="The days you leave and fly home")
+    flex.get_by_role("button", name="1 day either side").click()
+    expect(there).to_have_text("Fri, Mar 5 to Sun, Mar 7")
+    pick_days(page, "Los Angeles to Boston", date(2038, 3, 16))
+    expect(flex.get_by_role("button", pressed=True)).to_have_count(0)
+    expect(there).to_have_text("Fri, Mar 5 to Sun, Mar 7")
+    page.route("**/api/trips/west-coast", lambda r: (saved.append(r.request.post_data_json), r.fulfill(json={}))
+               if r.request.method == "PUT" else r.continue_())
+    save.click()
+    page.wait_for_url("**/trip?name=west-coast")
+    tour = saved[0]["tour"]
+    assert (tour["leave"], tour["leave_until"], tour["back"], tour["back_until"], tour["flex_days"]) == (
+        "2038-03-05", "2038-03-07", "2038-03-16", None, 0)
+    assert [p.get("day") for p in tour["places"]] == [None, None, "2038-03-13"] and not tour["any_order"]
 
 
 @WIDTHS
@@ -350,8 +426,8 @@ def test_adding_stops_to_a_saved_trip_says_what_is_lost_and_when_they_cannot_be_
     page.route("**/api/tour-plan", lambda route: route.fulfill(content_type="application/json", body="not an answer"))
     page.get_by_role("combobox", name="Stop 2", exact=True).fill("Seattle")
     page.get_by_role("option", name="Seattle").first.click()
-    page.get_by_label("Leave", exact=True).fill("2038-03-06")
-    page.get_by_label("Fly home", exact=True).fill("2038-03-14")
+    pick_days(page, "Boston to Denver", SOON)
+    pick_days(page, "Seattle to Boston", SOON + timedelta(8))
     failed = page.get_by_role("alert").filter(has_text="Couldn’t check these stops")
     expect(failed).to_be_visible()
     fits(page)
@@ -790,3 +866,66 @@ def test_the_price_calendar_fits_the_smallest_phone(page):
     assert calendar.evaluate("""e => [...e.querySelectorAll('button.d')].filter(d => d.scrollWidth > d.clientWidth)
         .map(d => `${d.innerText.replaceAll('\\n', ' ')}: ${d.scrollWidth} in ${d.clientWidth}`)""") == []
     fits(page)
+
+
+def test_the_tab_icon_follows_the_light_or_dark_setting(page: Page):
+    icon = page.locator("link[rel~=icon]")
+
+    def is_drawn(name: str, color: str):
+        expect(icon).to_have_count(1)
+        expect(icon).to_have_attribute("href", re.compile(f"icon-{name}"))
+        assert f'color="{color}"' in page.request.get(icon.evaluate("l => l.href")).text()
+
+    page.emulate_media(color_scheme="light")
+    page.goto("/")
+    expect(page.locator("header .logo")).to_be_visible()
+    is_drawn("light", "#161616")
+    page.emulate_media(color_scheme="dark")  # the computer turns dark in the evening, with the tab still open
+    is_drawn("dark", "#f2f2f0")
+    page.locator("header").get_by_role("link", name="Settings").click()
+    page.wait_for_url("**/settings")
+    page.get_by_label("Theme").first.select_option("day")  # the app's own theme doesn't change the tab
+    is_drawn("dark", "#f2f2f0")
+
+
+@WIDTHS
+def test_a_plan_that_is_not_the_cheapest_can_be_watched_and_found_again(page, size):
+    page.set_viewport_size(size)
+    page.goto("/trip?name=west-coast")
+    plans, watched = page.get_by_role("group", name="Ways to spend your nights"), page.get_by_role("region", name="The plan you watch")
+    expect(plans.get_by_role("button", pressed=True)).to_contain_text("Denver 4")
+    plans.get_by_role("button", name="Denver 3, Seattle 4, Los Angeles 3").click()
+    page.get_by_role("button", name="Watch this plan").click()
+    expect(watched).to_contain_text("You’re watching this plan")
+    expect(watched).to_contain_text("$540, not confirmed by the airlines yet")
+    fits(page)
+    page.reload()
+    expect(watched).to_contain_text("You’re watching: Denver 3, Seattle 4, Los Angeles 3, Mar 6 to Mar 16")
+    expect(page.get_by_role("button", name="Watch this plan instead")).to_be_visible()
+    fits(page)
+    watched.get_by_role("button", name="Show its flights").click()
+    expect(watched).to_contain_text("You’re watching this plan")
+    expect(page.locator(".price")).to_contain_text("$540")
+    watched.get_by_role("button", name="Stop watching").click()
+    expect(watched).to_be_hidden()
+
+
+def test_the_plan_on_the_page_is_the_one_that_is_confirmed(page, server):
+    """Confirming is a paid check, so only what the page asks for is looked at."""
+    asked, done = [], {"id": 999, "job": "verify", "trip": "west-coast", "trigger": "manual", "status": "ok", "detail": "", "serp_calls": 8,
+                       "started_at": "2038-01-01T12:00:00", "finished_at": "2038-01-01T12:01:00", "run_id": None}
+    budget = httpx.get(f"{server}/api/budget").json() | {"key_configured": True, "remaining": 100, "manual_available": 100}
+    page.route("**/api/budget*", lambda route: route.fulfill(json=budget))
+    page.route("**/api/trips/west-coast/jobs", lambda route: (asked.append(route.request.post_data_json), route.fulfill(json=done)))
+    page.route("**/api/jobs/999", lambda route: route.fulfill(json=done))
+    page.goto("/trip?name=west-coast")
+    page.get_by_role("group", name="Ways to spend your nights").get_by_role("button", name="Denver 3, Seattle 4, Los Angeles 3").click()
+    expect(page.locator(".price")).to_contain_text("$540")
+    page.get_by_role("radio", name="Confirm the plan you’re looking at").check()
+    expect(page.get_by_text("so 8 for the whole plan")).to_be_visible()
+    expect(page.get_by_text("Up to 8 paid checks")).to_be_visible()
+    page.get_by_role("button", name="Confirm", exact=True).click()
+    expect(page.locator(".price")).to_contain_text("$540")  # still the plan that was picked
+    expect(page.get_by_role("button", name="Confirm", exact=True)).to_be_enabled()
+    [job] = asked
+    assert job["kind"] == "verify" and "1-4" in job["selection"]["plan"] and len(job["selection"]["tickets"]) == 4

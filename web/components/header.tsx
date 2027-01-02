@@ -34,7 +34,7 @@ export function Header() {
   );
 }
 
-/** Sunrise: the sun coming up in a plane window. The same drawing as app/icon.svg, in the theme's colors. */
+/** Sunrise: the sun coming up in a plane window. The same drawing as app/icon-light.svg, in the theme's colors. */
 function Logo() {
   return (
     <svg width="30" height="30" viewBox="0 0 32 32" fill="currentColor" aria-hidden>

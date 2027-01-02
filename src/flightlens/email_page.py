@@ -46,7 +46,7 @@ def notes(s: Story) -> list[str]:
     """What the big price is compared with."""
     out = []
     if s.was is not None:
-        out.append(f"It was {money(s.was)} at the last check. " + (f"Your best is still {money(s.beat)}." if s.beat is not None
+        out.append(f"It was {money(s.was)} {s.was_when}. " + (f"Your best is still {money(s.beat)}." if s.beat is not None
                                                                   and s.beat <= s.price else "").strip())
     elif s.beat is not None and s.price < s.beat:
         out.append(f"Your best until now: {money(s.beat)}.")

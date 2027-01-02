@@ -11,15 +11,15 @@ export const FLEX: FlexDates = { one_way: false, nights: null, months: [], leave
 export const flexOf = (t: Trip): FlexDates => t.dates.flex ?? FLEX;
 /** The flights of a trip with several stops that have their own time limits. */
 export const TOUR_FLIGHTS = [["there", "Flight from home"], ["between", "Flights between stops"], ["home", "Flight home"]] as const;
-/** Saved without the limits that aren't set. The form has them all, like those of one stay. */
-export const withTimes = (tour: Tour): Tour => ({ ...tour, ...Object.fromEntries(TOUR_FLIGHTS.map(([part]) => [part, { ...ANY_TIME, ...tour[part] }])) });
+/** Saved without the limits and days that aren't set. The form has them all, like those of one stay. */
+export const withTimes = (tour: Tour): Tour => ({ ...tour, leave_until: tour.leave_until ?? null, back_until: tour.back_until ?? null, ...Object.fromEntries(TOUR_FLIGHTS.map(([part]) => [part, { ...ANY_TIME, ...tour[part] }])) });
 /** One field the assistant filled in. */
 export type Change = { field: string; from: unknown; to: unknown };
 
 const LABELS: Record<string, string> = {
   name: "Trip name", origin: "From", destination: "To", target_price: "Target price", date_mode: "Flexible or known dates",
   outbound_dates: "One-way dates going", inbound_dates: "One-way dates coming back",
-  tour: "Several stops", "tour.places": "Stops", "tour.leave": "Leave", "tour.back": "Fly home", "tour.flex_days": "Days can move", "tour.any_order": "Stops in any order",
+  tour: "Several stops", "tour.places": "Stops", "tour.leave": "Leave", "tour.back": "Fly home", "tour.leave_until": "Leave by", "tour.back_until": "Fly home by", "tour.flex_days": "Days can move", "tour.any_order": "Stops in any order",
   "tour.home_by": "Getting home",
   ...Object.fromEntries(TOUR_FLIGHTS.flatMap(([part, name]) => { const s = part === "between" ? "" : "s"; return [
     [`tour.${part}.depart_between`, `${name} leave${s}`], [`tour.${part}.arrive_between`, `${name} land${s}`], [`tour.${part}.arrive_same_day`, `${name} land${s} the same day`]]; })),
@@ -57,12 +57,13 @@ const NO_LIMIT = ["prefs.max_duration_hours", "prefs.min_hours_at_destination"];
 export const monthName = (m: string) => new Date(`${m}-01T12:00:00`).toLocaleDateString("en-US", { month: "long", ...(m.slice(0, 4) === String(new Date().getFullYear()) ? {} : { year: "numeric" }) });
 export const nightsText = (n: [number, number] | null) => (!n ? "weekends" : n[0] === n[1] ? plural(n[0], "night") : `${n[0]} to ${n[1]} nights`);
 
-const stopsText = (places: TourPlace[]) => places.map((p) => `${list(p.place.split(",").filter(Boolean)) || "?"} ${plural(p.nights, "night")}${p.by === "own" ? ", on your own" : ""}`).join(places.some((p) => p.by === "own") ? "; " : ", ");
+const stopsText = (places: TourPlace[]) => places.map((p) => `${list(p.place.split(",").filter(Boolean)) || "?"} ${plural(p.nights, "night")}${p.by === "own" ? ", on your own" : p.day ? `, flying there ${date(p.day)}${p.day_until ? ` to ${date(p.day_until)}` : ""}` : ""}`).join(places.some((p) => p.by === "own" || p.day) ? "; " : ", ");
 
 /** A field's value in everyday words, for "was → now". */
 export function show(field: string, value: unknown): string {
   if (field.endsWith("_between")) return windowText(value as Window);
   if (field === "tour" && !value) return "one stay";
+  if (field === "tour.leave_until" || field === "tour.back_until") return value ? date(value as string) : "one exact day";
   if (field === "monitor.weekday") return everyText(value as string | null);
   if (field === "dates.flex.nights") return nightsText(value as [number, number] | null);
   if ((field === "dates.flex.leave_on" || field === "dates.flex.home_on") && !(value as string[])?.length) return "any day";
@@ -76,7 +77,7 @@ export function show(field: string, value: unknown): string {
       const said = [l.depart_between && `leave${s} ${windowText(l.depart_between)}`, l.arrive_between && `land${s} ${windowText(l.arrive_between)}`, l.arrive_same_day && `land${s} the same day`].filter(Boolean);
       return said.length ? [`${name} ${said.join(" and ")}`] : [];
     });
-    return [stopsText(t.places) + (t.home_by === "own" ? "; home on your own" : ""), t.leave && t.back && `${date(t.leave)} to ${date(t.back)}`, ...times].filter(Boolean).join(". ");
+    return [stopsText(t.places) + (t.home_by === "own" ? "; home on your own" : ""), t.leave && t.back && `${date(t.leave)}${t.leave_until ? ` (or up to ${date(t.leave_until)})` : ""} to ${date(t.back)}${t.back_until ? ` (or up to ${date(t.back_until)})` : ""}`, ...times].filter(Boolean).join(". ");
   }
   if (field === "tour.places") return stopsText(value as TourPlace[]);
   if (field === "tour.leave" || field === "tour.back") return date(value as string);

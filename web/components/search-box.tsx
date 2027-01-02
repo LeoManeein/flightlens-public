@@ -7,8 +7,9 @@ import { JobKind, leftOut, ownerPays, paidSearches, runText } from "@/lib/jobs";
 
 /** The one place that starts a search. Each choice says what it does and what it can cost; the free one is preselected.
  *  A friend's searches are paid too, so theirs show the number they use and what the trip's limit leaves out. */
-export function SearchBox({ trip, budget, cost: price, home, lastSearch, hasOptions, dates, checks, job, done, error, busy, onRun }: {
-  trip: Trip; budget: Budget | null; cost: SearchCost | null | undefined; home: boolean | null; lastSearch: string | null; hasOptions: boolean; dates: number; checks?: number;  // for a trip with several stops: paid checks to confirm one plan
+export function SearchBox({ trip, budget, cost: price, home, lastSearch, hasOptions, dates, checks, plan, job, done, error, busy, onRun }: {
+  trip: Trip; budget: Budget | null; cost: SearchCost | null | undefined; home: boolean | null; lastSearch: string | null; hasOptions: boolean; dates: number; checks?: number;  // for a trip with several stops: paid checks to confirm the cheapest plan and the watched one
+  plan?: { checks: number; watching: boolean; shown: boolean };  // the plan on the page: what confirming it takes, and whether it can be
   job: Job | null; done: RunSummary | null; error: string | null; busy: boolean; onRun: (kind: JobKind) => void;
 }) {
   const [mode, setMode] = useState<JobKind>("search");
@@ -17,8 +18,9 @@ export function SearchBox({ trip, budget, cost: price, home, lastSearch, hasOpti
   const most = extra && Math.min(trip.monitor.max_calls_per_run, budget?.manual_available ?? 0);
   const short = extra && budget && extra.estimates > (most ?? 0) ? `${budget.manual_available < extra.estimates ? "Not enough paid searches are left this month" : `This trip allows ${trip.monitor.max_calls_per_run || "no"} paid searches a run`}, and estimating which dates are cheapest takes ${extra.estimates}.` : null;
   const tour = !!trip.tour, what = tour ? "plan" : "date choice", best = trip.monitor.verify_top;
-  const chosenOnes = tour ? "the cheapest plan" : `the best ${best}`;
-  const each = tour ? `Each flight takes 2 paid checks${checks ? `, so ${checks} for the whole plan` : ""}.` : "Each option takes 2 to 4 paid checks.";
+  const confirms = plan?.shown ? plan.checks : checks;
+  const chosenOnes = tour ? `the cheapest plan${plan?.watching ? " and the one you watch" : ""}` : `the best ${best}`;
+  const each = (n?: number) => tour ? `Each flight takes 2 paid checks${n ? `, so ${n} for ${plan?.watching && n === checks ? "both plans" : "the whole plan"}` : ""}.` : "Each option takes 2 to 4 paid checks.";
   const limit = Math.min(trip.monitor.max_calls_per_run, budget?.manual_available ?? 0);
   const noPaid = !budget ? "Checking how many paid checks are left." : !budget.key_configured ? "Paid checks aren’t set up on this computer."
     : budget.manual_available < 2 ? "No paid checks left this month." : best < 1 ? "This trip is set to confirm no prices. You can change that in Edit trip."
@@ -29,15 +31,16 @@ export function SearchBox({ trip, budget, cost: price, home, lastSearch, hasOpti
   const cannot = paid === undefined ? "Checking what this costs." : !paid || paid.search.covered || !paid.search.dates ? null
     : `Searching one ${what} takes at least 2 paid searches, and this run may use ${paid.search.limit}. ${budget && budget.manual_available < 2 ? "Your SerpApi plan renews monthly." : "You can raise that in Edit trip."}`;
   // Each run asks first about the flights that have no airline price yet (services.tour_evaluations).
-  const partly = (left: number) => tour && checks && left < checks ? ` This run has up to ${left} for that, so it can’t confirm every flight. Confirm again for the rest${checks > trip.monitor.max_calls_per_run ? ", or raise the limit in Edit trip" : ""}.` : "";
+  const partly = (left: number, checks?: number) => tour && checks && left < checks ? ` This run has up to ${left} for that, so it can’t confirm every flight. Confirm again for the rest${checks > trip.monitor.max_calls_per_run ? ", or raise the limit in Edit trip" : ""}.` : "";
   const modes: { kind: JobKind; name: string; cost: string; text: string; off: string | null; go: string }[] = [
     { kind: "search", name: "Search only", cost: paid === undefined ? "" : paid ? paidSearches(paid.search.uses) : pays ? paidSearches(pays) : "Free",
       off: cannot ?? short ?? (home === false ? "Free searches run on your home computer, which isn’t connected. Wake it up to use this." : null), go: "Search",
       text: paid ? [uses(paid.search), leftOut(paid.search, what), "Who sells them stays unconfirmed."].filter(Boolean).join(" ") : `New prices for ${dates ? "every flight" : "the cheapest dates"}${!dates ? "" : tour ? `, in ${dates} ${dates === 1 ? "search" : "searches"}` : ` on ${dates > 1 ? `${dates === 2 ? "both" : `all ${dates}`} date choices` : "these dates"}`}. ${why && `${why} `}${extra && extra.long > (most ?? 0) ? `This run may use ${most}, so some long trips are only partly checked. ` : ""}Who sells them stays unconfirmed.` },
     { kind: "track", name: `Search and confirm ${chosenOnes}`, cost, off: cannot ?? short ?? noPaid, go: "Search and confirm",
-      text: paid ? [`Uses ${paid.track.uses} to search and the rest to ask the airlines for their own price.`, leftOut(paid.track, what), tour ? "Confirming a flight takes 2." : "Confirming an option takes 2 to 4."].filter(Boolean).join(" ") + partly(limit - paid.track.uses) : `Also asks the airlines for their own price${trip.prefs.carry_on_required ? " with a carry-on" : ""}. ${home === false ? `Your home computer isn’t connected, so up to ${fill} of the ${limit} go to searching.` : `If a free search fails, up to ${fill} of the ${limit} fill the gaps.`} ${why && `${why} These come out of the same limit. `}${each}${partly(limit)}` },
-    { kind: "verify", name: `Confirm ${chosenOnes} from the last search`, cost, go: "Confirm",
-      off: noPaid ?? (hasOptions ? null : "Nothing to confirm yet. Search first."), text: `No new search. Uses the prices found ${ago(lastSearch)}. ${each}${partly(limit)}` },
+      text: paid ? [`Uses ${paid.track.uses} to search and the rest to ask the airlines for their own price.`, leftOut(paid.track, what), tour ? "Confirming a flight takes 2." : "Confirming an option takes 2 to 4."].filter(Boolean).join(" ") + partly(limit - paid.track.uses, checks) : `Also asks the airlines for their own price${trip.prefs.carry_on_required ? " with a carry-on" : ""}. ${home === false ? `Your home computer isn’t connected, so up to ${fill} of the ${limit} go to searching.` : `If a free search fails, up to ${fill} of the ${limit} fill the gaps.`} ${why && `${why} These come out of the same limit. `}${each(checks)}${partly(limit, checks)}` },
+    { kind: "verify", name: plan?.shown ? "Confirm the plan you’re looking at" : `Confirm ${chosenOnes} from the last search`, go: "Confirm",
+      cost: plan?.shown && !noPaid ? `Up to ${paid ? paidSearches(Math.min(limit, plan.checks)) : plural(Math.min(limit, plan.checks), "paid check")}` : cost,
+      off: noPaid ?? (hasOptions ? null : "Nothing to confirm yet. Search first."), text: `No new search. Uses the prices found ${ago(lastSearch)}. ${each(confirms)}${partly(limit, confirms)}` },
   ];
   const chosen = modes.find((m) => m.kind === mode && !m.off) ?? modes[0], blocked = !!chosen.off;
   const working = job?.job === "verify" ? "Asking the airlines for their prices…"

@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, problems, api, Job, RunCost, RunSummary, SearchCost, startJob, waitForJob } from "@/lib/api";
+import { ApiError, problems, api, Job, RunCost, PickedPlan, RunSummary, SearchCost, startJob, waitForJob } from "@/lib/api";
 import { grouped, money, plural } from "@/lib/format";
 
 export type JobKind = "search" | "verify" | "track";
@@ -33,12 +33,12 @@ export function useTripJob(onDone?: () => void) {
     }
   }, [onDone]);
 
-  const run = useCallback(async (trip: string, kind: JobKind) => {
+  const run = useCallback(async (trip: string, kind: JobKind, selection?: PickedPlan) => {
     setStarting(true);
     setDone(null);
     setError(null);
     try {
-      const j = await startJob(trip, kind);
+      const j = await startJob(trip, kind, { selection });
       setStarting(false);
       await follow(j);
     } catch (e) {
@@ -104,6 +104,7 @@ export function runText(r: RunSummary): string {
   if (r.status === "skipped") return "Skipped, because another search for this trip was already running";
   if (r.status === "failed") {
     if (r.detail?.includes("no saved search")) return "Nothing to confirm yet. Search first";
+    if (r.detail?.includes("not in the latest search any more")) return "Nothing was confirmed, because the latest search found other flights. Look at the plan again";
     if (r.detail?.includes("SerpApi no longer accepts")) return "Nothing was searched. SerpApi no longer accepts your key, so add a new one in Settings";
     return r.detail?.includes("interrupted") ? "Stopped before it finished" : "Something went wrong, so prices weren’t checked";
   }

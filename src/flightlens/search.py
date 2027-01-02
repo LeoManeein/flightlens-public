@@ -91,12 +91,13 @@ def _whole(choices: list[set], limit: int) -> set:
     return keys
 
 
-def plan_paid(trip: TripConfig, limit: int, *, today: date | None = None, cal: WorkCalendar | None = None) -> PaidPlan:
+def plan_paid(trip: TripConfig, limit: int, *, today: date | None = None, cal: WorkCalendar | None = None,
+              first: set = frozenset()) -> PaidPlan:
     """The searches that fit `limit`: whole date choices (or plans, for a trip with several stops) first, earliest
     first, so nothing is spent on half of one. Round trips are added only if they fit for every date, since
-    prices with and without them don't compare."""
+    prices with and without them don't compare. `first`: the flights of a watched plan (tour.paid_choices)."""
     if trip.tour:
-        choices, extra = paid_choices(trip, today or date.today())
+        choices, extra = paid_choices(trip, today or date.today(), first)
         keys, everything = _whole(choices, limit), set().union(extra, *choices)
         needs = sum(h.paid for h in everything)
         covered = sum(c <= keys for c in choices)

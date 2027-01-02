@@ -129,7 +129,7 @@ def upcoming(trip: TripConfig, today: date) -> list[Choice]:
 def needs_paid(trip: TripConfig, today: date | None = None) -> bool:
     """The owner's own searches of this trip cost something: estimates, or round trips the free search can't price in full."""
     if trip.tour:
-        return trip.tour.home_by == "fly" and (trip.tour.back - trip.tour.leave).days + 2 * trip.tour.flex_days > LONG_NIGHTS
+        return trip.tour.home_by == "fly" and (trip.tour.backs[1] - trip.tour.leaves[0]).days > LONG_NIGHTS
     return bool(trip.dates.flex and trip.dates.flex.estimate) or any(
         is_long(tuple(p)) and p[0] >= (today or date.today()) for p in trip.dates.pairs)
 

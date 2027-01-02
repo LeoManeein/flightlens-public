@@ -45,10 +45,20 @@ HOME_ROUTES = re.compile(r"/api/home/(next|searches/[0-9a-f]{32})")  # all a ser
 UI_DIR = Path(__file__).parents[3] / "web" / "out"
 
 
+class PlanIn(BaseModel):
+    """A plan of a trip with several stops as its page shows it."""
+    plan: str = Field(max_length=120)
+    tickets: list[Annotated[str, Field(max_length=800)]] = Field(min_length=1, max_length=8)
+
+    def picked(self) -> services.PickedPlan:
+        return services.PickedPlan(self.plan, tuple(self.tickets))
+
+
 class JobRequest(BaseModel):
     kind: Literal["search", "verify", "track"] = "track"
     verify_top: int | None = None
     max_calls: int | None = None
+    selection: PlanIn | None = None  # with "verify": confirm this plan, not the cheapest
 
 
 class TourForm(BaseModel):
@@ -462,8 +472,10 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         t = TripConfig.model_construct(origin=form.origin, tour=form.tour)  # not checked yet: that is what `problem` is for
         why, total = tour.problem(t), tour.nights_to_spend(t)
         need = [] if why else tour.searches(t, date.today())
+        stays, left_out = (None, []) if why else tour.outlook(t)
         return {"searches": None if why else len(need), "paid": None if why else sum(h.paid for h in need),
-                "plans": None if why else len(tour.plans(t)), "nights": total, "spare": total - tour.asked_nights(t), "problem": why}
+                "plans": None if why else len(tour.plans(t)), "nights": total, "spare": total - tour.asked_nights(t), "problem": why,
+                "stays": stays, "left_out": left_out}
 
     @app.post("/api/trip-assistant")
     def trip_assistant(paths: Mine, body: assistant.ChatRequest):
@@ -846,12 +858,13 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         ranked, now = prices.ranked(prices.now), prices.now
         top, known = tour.shortlist(ranked), prices.options(now) if now else {}
         first = next((c for c in ranked if c.plan.id == plan), ranked[0])
+        w = services.watched_plan(s, t, paths, date.today(), prices)
         chosen = prices.choose(now, first.plan, set(pick)) if pick else first
 
         def stops(c: tour.Chosen) -> list[dict]:
             on_the_way = [False] * (len(c.plan.order) - 1) + [c.plan.through]
-            return [{"place": place(t.tour.places[i].place), "nights": n, "asked": 0 if thru else t.tour.places[i].nights, "through": thru}
-                    for i, n, thru in zip(c.plan.order, c.stays, on_the_way, strict=True)]
+            return [{"place": place(t.tour.places[i].place), "nights": n, "asked": least, "through": thru}
+                    for i, n, least, thru in zip(c.plan.order, c.stays, tour.least_nights(t, c.plan.order), on_the_way, strict=True)]
 
         def option(f: tour.Flight) -> dict:
             return {**offer_json(f.offer), "price": f.price, "search_price": f.offer.price, "fits": f.fits,
@@ -860,6 +873,22 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         def ends(c: tour.Chosen) -> dict:
             return {"leave": c.plan.leave.isoformat(), "back": c.plan.back.isoformat()}
 
+        def watch() -> dict:
+            """`first`: the first total the airlines confirmed since it is watched. `plan` and `picks` show it on the page."""
+            its = sorted((it for x in w.tickets for it in x.offer.itineraries), key=lambda it: it.depart)
+            before = services.watched_before(s, t, w.chosen, w.since) if w.confirmed else []
+            return {"since": w.since, "price": w.price, "confirmed": w.confirmed, "first": before[0] if before else None, "left": w.left,
+                    "conflict": bool(w.chosen and w.chosen.conflict), "checks": sum(2 * len(x.offer.itineraries) for x in w.tickets),
+                    "plan": w.plan and w.plan.id, "picks": w.picks,
+                    "stops": stops(w.chosen) if w.chosen else [],
+                    "leave": its[0].depart.date().isoformat(), "back": its[-1].depart.date().isoformat(),
+                    "tickets": [{"from": x.offer.itineraries[0].origin, "to": x.offer.itineraries[0].destination, "state": x.state,
+                                 "day": x.offer.itineraries[0].depart.date().isoformat()} for x in w.tickets]}
+
+        def checks(tickets: list[tour.Flight]) -> int:
+            return sum({f.offer.key: 2 * len(f.offer.itineraries) for f in tickets}.values())
+
+        followed = w.chosen.tickets if w and w.price is not None and not w.left else []
         legs, both = prices.legs(chosen.plan)
         rounds = known.get(both, []) if both else []
         at = [place(t.origin), *(place(t.tour.places[i].place) for i in chosen.plan.order), place(t.origin)]
@@ -879,11 +908,32 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
         ahead = ranked[0].plan.leave >= date.today()
         return {"run": now and {"id": now.id, "started_at": now.at},
                 "confirmable": ahead and (ranked[0].price is not None or bool(services.tour_evaluations(s, t, paths))),
-                "searches": prices.counts(), "n_plans": len(ranked), "n_priced": len(priced), "n_short": short,
+                "run_checks": None if ranked[0].price is None else checks(ranked[0].tickets + followed),
+                "watch": w and watch(), "searches": prices.counts(), "n_plans": len(ranked), "n_priced": len(priced), "n_short": short,
                 "highest": max(priced, default=None),
                 "plans": [{"id": c.plan.id, "price": c.price, "stops": stops(c), **ends(c)} for c in top],
-                "chosen": {"id": chosen.plan.id, "price": chosen.price, "conflict": chosen.conflict, **ends(chosen),
+                "chosen": {"id": chosen.plan.id, "watched": bool(w and w.chosen) and {f.offer.key for f in chosen.tickets} == {
+                               f.offer.key for f in w.chosen.tickets}, "price": chosen.price, "conflict": chosen.conflict, **ends(chosen),
                            "saves_through": tour.saved_through(ranked, chosen), "stays": stops(chosen), "flights": flights}}
+
+    def picked_or_409(paths: services.Paths, s, trip: TripConfig, want: PlanIn) -> tour.Chosen:
+        if found := services.picked_plan(s, trip, paths, want.picked(), date.today()):
+            return found
+        raise HTTPException(409, "These flights aren’t in the latest search any more. Reload the page to see what it found.")
+
+    @app.put("/api/trips/{name}/tour/watch")
+    def watch_plan(paths: Mine, name: str, want: PlanIn):
+        s = services.open_store(paths)
+        trip = trip_or_404(paths, s, name)
+        services.watch_plan(s, trip, paths, picked_or_409(paths, s, trip, want), datetime.now())
+        return {"ok": True}
+
+    @app.delete("/api/trips/{name}/tour/watch")
+    def stop_watching(paths: Mine, name: str):
+        s = services.open_store(paths)
+        trip_or_404(paths, s, name)
+        s.watch_plan(name, datetime.now(), [])
+        return {"ok": True}
 
     @app.get("/api/trips/{name}/history")
     def history(paths: Mine, name: str):
@@ -914,13 +964,17 @@ def create_app(owner: services.Paths, *, scheduler=None, submit: Callable[..., N
     @app.post("/api/trips/{name}/jobs")
     def start_job(paths: Mine, name: str, req: JobRequest):
         s = services.open_store(paths)
-        trip_or_404(paths, s, name)
+        trip = trip_or_404(paths, s, name)
         require_key(paths)
+        if req.selection:
+            if req.kind != "verify" or not trip.tour:
+                raise HTTPException(422, "Only confirming a trip with several stops takes a plan.")
+            picked_or_409(paths, s, trip, req.selection)
         if req.kind == "search" and not paths.person and home.on_server() and not home.QUEUE.online():
             raise HTTPException(409, "Free searches run on your home computer, which isn’t connected. Wake it up, then try again.")
         job_id = s.start_job(req.kind, name, "manual")
         submit(services.run_job, paths, req.kind, name, "manual", job_id=job_id,
-               verify_top=req.verify_top, max_calls=req.max_calls)
+               verify_top=req.verify_top, max_calls=req.max_calls, plan=req.selection and req.selection.picked())
         return s.job_run(job_id)
 
     @app.get("/api/trips/{name}/search-cost")

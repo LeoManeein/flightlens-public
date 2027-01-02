@@ -95,7 +95,7 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
   const picks: FlexTrip[] = !dates ? [] : one ? dates.outbound_dates.map((depart) => ({ depart, ret: null })) : pairs.map(([depart, ret]) => ({ depart, ret }));
   const preview = useTripDates(!dates || trip?.tour ? null : flexible ? dates.dates : pairs.length && !one ? { ...dates.dates, pairs } : null, picks.map((t) => [t.depart, t.ret ?? t.depart]));
 
-  const { plan, retry } = useTourPlan(trip?.origin ?? "", trip?.tour ?? null);
+  const { plan, retry, stays } = useTourPlan(trip?.origin ?? "", trip?.tour ?? null);
   const cities = useCities();
 
   if (!trip || !form || !dates) return <p className="page text-muted">{errors[0] ?? "Loading…"}</p>;
@@ -253,7 +253,7 @@ function Editor({ name, at }: { name: string | null; at: string | null }) {
       {!chatOpen && <ChangeStrip changes={highlighted} onClear={() => setLastChanges([])} />}
 
       {tour ? (
-        <StopsEditor origin={trip.origin} tour={tour} plan={plan} retry={retry} friend={friend} cities={cities} homeRule={homeRule} onOrigin={(origin) => set({ origin })} onChange={(tour) => set({ tour })}
+        <StopsEditor origin={trip.origin} tour={tour} plan={plan} stays={stays} retry={retry} friend={friend} cities={cities} homeRule={homeRule} onOrigin={(origin) => set({ origin })} onChange={(tour) => set({ tour })}
           onOne={(destination) => morph(() => set({ tour: null, destination, outbound: tour.there ?? trip.outbound, return: tour.home ?? trip.return }))} />
       ) : (
       <div className="route">

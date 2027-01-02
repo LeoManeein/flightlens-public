@@ -2,12 +2,14 @@
 of invented flights. A mistake in one of them shows up as a disagreement. The live half is scripts/check_accuracy.py."""
 import random
 from datetime import date, datetime, timedelta
-from itertools import product
+from itertools import pairwise, product
 
 import pytest
+from pydantic import ValidationError
 from test_api import env  # noqa: F401
 from test_tour import app, body  # noqa: F401
 
+from flightlens import tour
 from flightlens.carry_on import CarryOnRules
 from flightlens.config import DateSpec, TripConfig
 from flightlens.dates import possible
@@ -167,6 +169,44 @@ def test_the_cheapest_several_stop_trip_agrees_with_trying_everything(app, seed)
     assert totals
     chosen = c.get("/api/trips/west-loop/tour").json()["chosen"]
     assert chosen["price"] == min(totals)
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_the_days_of_each_flight_are_the_ones_the_form_describes(seed):
+    """Home, Denver, Seattle, Miami and back, with an exact day, a range or any day for each flight: every set of days in two and
+    a half weeks is tried. Exact days on both sides of a stop settle its nights; otherwise it gets at least the nights asked for."""
+    rng, first = random.Random(seed), date(2038, 2, 1)
+    every = [first + timedelta(days=n) for n in range(18)]
+
+    def some(a: int, b: int, always: bool) -> tuple[date, date] | None:
+        kind = rng.choice(["exact", "range"] if always else ["exact", "range", "any"])
+        day = every[rng.randint(a, b)]
+        return None if kind == "any" else (day, day if kind == "exact" else day + timedelta(days=rng.randint(1, 3)))
+    asked = [rng.randint(0, 4) for _ in range(3)]
+    days = [some(0, 2, True), some(3, 5, False), some(6, 9, False), some(10, 13, True)]
+    exact = [d is not None and d[0] == d[1] for d in days]
+
+    def fits(chosen):
+        return all(d is None or d[0] <= x <= d[1] for d, x in zip(days, chosen, strict=True)) and all(
+            (b - a).days >= (0 if exact[n] and exact[n + 1] else asked[n]) for n, (a, b) in enumerate(pairwise(chosen)))
+    want = {c for c in product(*([x for x in every if d is None or d[0] <= x <= d[1]] for d in days)) if fits(c)}
+    places = [{"place": p, "nights": n, **({"day": d[0], "day_until": d[1]} if d else {})}
+              for p, n, d in zip(("DEN", "SEA", "MIA"), asked, [None, *days[1:3]], strict=True)]
+    stops = {"leave": days[0][0], "leave_until": days[0][1], "back": days[3][0], "back_until": days[3][1], "places": places}
+    form = {"name": "t", "origin": "BOS", "destination": "DEN", "dates": {}, "tour": stops}
+    if not want:
+        with pytest.raises(ValidationError):
+            TripConfig.model_validate(form)
+        return
+    t = TripConfig.model_validate(form)
+    got = {(p.leave, a := p.leave + timedelta(days=p.nights[0]), a + timedelta(days=p.nights[1]), p.back) for p in tour.plans(t)}
+    assert got == want
+    route = list(pairwise(["BOS", "DEN", "SEA", "MIA", "BOS"]))
+    assert {(h.frm, h.to, h.day) for h in tour.searches(t)} == {(*route[n], c[n]) for c in want for n in range(4)}
+    stays, left_out = tour.outlook(t)
+    assert stays == [(min(gone), max(gone)) for gone in ([(c[n + 1] - c[n]).days for c in want] for n in range(3))]
+    assert left_out == sorted({d for n, r in enumerate(days) if r for d in every if r[0] <= d <= r[1]
+                               and all(c[n] != d for c in want)})
 
 
 DAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]

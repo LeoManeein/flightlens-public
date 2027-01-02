@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS estimates (trip TEXT PRIMARY KEY, at TEXT NOT NULL, a
 CREATE TABLE IF NOT EXISTS one_way_prices (run_id INTEGER PRIMARY KEY, price REAL, failed INTEGER, missed INTEGER);
 CREATE TABLE IF NOT EXISTS tour_totals (
   id INTEGER PRIMARY KEY, trip TEXT, at TEXT, needs TEXT, depart TEXT, ret TEXT, price REAL, flights TEXT);
+CREATE TABLE IF NOT EXISTS watched_plans (trip TEXT PRIMARY KEY, at TEXT NOT NULL, tickets TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS offers_run ON offers (run_id, depart, ret);
 CREATE INDEX IF NOT EXISTS pair_results_run ON pair_results (run_id);
 CREATE INDEX IF NOT EXISTS searches_run ON searches (run_id);
@@ -250,7 +251,7 @@ class Store:
             self.db.execute("UPDATE trips SET name = ?, body = ?, updated_at = ? WHERE name = ?",
                             (new, json.dumps(body), datetime.now().isoformat(timespec="seconds"), old))
             for table in ("runs", "pair_results", "verifications", "oneway_verifications", "job_runs", "quotes", "alerts",
-                          "tour_totals", "estimates"):
+                          "tour_totals", "estimates", "watched_plans"):
                 self.db.execute(f"UPDATE {table} SET trip = ? WHERE trip = ?", (new, old))  # noqa: S608 — fixed table names
             # Alert keys (alerts.py) hold the trip's name too. Left as they were, the same deal would alert again.
             self.db.execute("UPDATE OR REPLACE alerts SET key = kind || ':' || :new || substr(key, length(kind || ':' || :old) + 1) "
@@ -261,6 +262,7 @@ class Store:
         with self.db:
             self.db.execute("DELETE FROM trips WHERE name = ?", (name,))
             self.db.execute("DELETE FROM estimates WHERE trip = ?", (name,))
+            self.db.execute("DELETE FROM watched_plans WHERE trip = ?", (name,))
 
     # ---- SerpApi cache + ledger --------------------------------------------------------------
     def serp_cache(self, ttl: timedelta) -> _SerpCache:
@@ -378,6 +380,19 @@ class Store:
 
     def tour_totals(self, trip: str) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM tour_totals WHERE trip = ? ORDER BY id", (trip,))]
+
+    def watch_plan(self, trip: str, at: datetime, tickets: list[CashOffer]) -> None:
+        """Watch these flights of a trip with several stops, instead of any it watched before. None: stop watching."""
+        with self.db:
+            self.db.execute("DELETE FROM watched_plans WHERE trip = ?", (trip,))
+            if tickets:
+                self.db.execute("INSERT INTO watched_plans VALUES (?,?,?)", (
+                    trip, at.isoformat(timespec="seconds"), json.dumps([o.model_dump(mode="json") for o in tickets])))
+
+    def watched_plan(self, trip: str) -> tuple[str, list[CashOffer]] | None:
+        """Since when, and the tickets."""
+        r = self.db.execute("SELECT at, tickets FROM watched_plans WHERE trip = ?", (trip,)).fetchone()
+        return (r["at"], [CashOffer.model_validate(o) for o in json.loads(r["tickets"])]) if r else None
 
     def save_estimates(self, trip: str, at: str, asked: str, body: dict) -> None:
         with self.db:
